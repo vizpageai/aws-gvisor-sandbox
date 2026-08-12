@@ -36,9 +36,15 @@ dev = [
   "ruff>=0.9,<1",
   "twine>=6,<7",
 ]
+chatgpt-app = [
+  "boto3>=1.35,<2",
+  "mcp[cli]>=1.29,<2",
+  "PyJWT[crypto]>=2.10,<3",
+]
 
 [project.scripts]
 gvisor-sandbox = "gvisor_sandbox.cli:main"
+gvisor-chatgpt-app = "gvisor_chatgpt_app.server:main"
 
 [project.urls]
 Homepage = "https://github.com/vizpageai/aws-gvisor-sandbox"

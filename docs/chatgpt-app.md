@@ -1,0 +1,95 @@
+# ChatGPT App for AWS gVisor sandboxes
+
+This project includes a headless ChatGPT App implemented as a streamable-HTTP
+MCP server. It lets ChatGPT create a tenant-scoped sandbox, run generated code,
+and retain artifacts in EBS or S3 rather than relying on ChatGPT's built-in
+execution environment.
+
+The app does not disable or replace OpenAI's internal tools globally. When a
+conversation enables this app, its tool descriptions tell ChatGPT to use the
+AWS gVisor tools for code execution and persistent artifacts.
+
+## Security model
+
+- OAuth `issuer + subject` is hashed into an opaque tenant ID.
+- Kubernetes resource names and S3 prefixes are derived server-side; callers
+  cannot supply another tenant's identifiers.
+- CPU execution uses `RuntimeClass/gvisor`; GPU support remains available in
+  the platform but is not exposed by the initial ChatGPT App.
+- Every sandbox gets persistent EBS at `/workspace`. S3 credentials stay out of
+  untrusted workloads; MCP persistence tools enforce the prefix
+  `users/<tenant>/sandboxes/<sandbox>` before accessing S3.
+- Deleting compute retains storage. EBS deletion is a separate destructive
+  tool requiring an exact sandbox-name confirmation. S3 deletion is not
+  exposed.
+- Command execution accepts argv rather than a shell string. Python source,
+  output, time, EBS size, and text artifact sizes are bounded.
+- Sandbox images are restricted by `GVISOR_APP_ALLOWED_IMAGES`; production
+  deployments should list only reviewed, digest-pinned images.
+
+For mutually hostile tenants, deploy separate AWS accounts or clusters. gVisor
+reduces kernel attack surface but is not an absolute security boundary.
+
+## Install and run locally
+
+```powershell
+python -m pip install -e ".[chatgpt-app]"
+$env:GVISOR_APP_RESOURCE_URL = "http://127.0.0.1:8000"
+$env:GVISOR_APP_DEV_TOKEN = "replace-with-a-long-random-development-token"
+$env:GVISOR_APP_STORAGE_CLASS = "gp2"
+$env:GVISOR_APP_S3_BUCKET = "your-sandbox-bucket"
+gvisor-chatgpt-app
+```
+
+The MCP URL is `http://127.0.0.1:8000/mcp`. Use MCP Inspector for local tool
+testing. ChatGPT needs a public HTTPS URL or Secure MCP Tunnel in developer
+mode; localhost is not directly reachable from ChatGPT.
+
+## Production authentication
+
+Configure an established OAuth 2.1/OIDC provider. The resource server validates
+the JWT signature, issuer, audience, lifetime, and scopes on every request.
+
+```text
+GVISOR_APP_RESOURCE_URL=https://sandbox.example.com
+GVISOR_APP_OAUTH_ISSUER=https://YOUR_TENANT.auth0.com
+GVISOR_APP_OAUTH_AUDIENCE=https://sandbox.example.com
+```
+
+Configure scopes `sandbox:read` and `sandbox:write`, and ensure the provider
+supports the MCP OAuth resource indicator and PKCE requirements. Do not use
+`GVISOR_APP_DEV_TOKEN` in production.
+
+## Deploy
+
+Build and push the included container image, replace the placeholders in
+`examples/chatgpt_app_k8s.yaml`, and apply it:
+
+```bash
+docker build -f Dockerfile.chatgpt-app -t YOUR_REGISTRY/gvisor-chatgpt-app:0.1.0 .
+docker push YOUR_REGISTRY/gvisor-chatgpt-app:0.1.0
+kubectl apply -f examples/chatgpt_app_k8s.yaml
+```
+
+Terminate HTTPS
+at an ingress or public proxy and route `/mcp` to the service. The MCP endpoint
+must be stable and publicly reachable for a published ChatGPT App.
+
+The MCP service account can manage sandbox Deployments, pods, events, and PVCs
+only in its namespace. Attach an IRSA role to the MCP service account that is
+limited to the configured artifact bucket. Sandbox workload identities receive
+no S3 credentials, preventing generated code from bypassing server-enforced
+tenant prefixes. The repository's default shared sandbox IRSA role is suitable
+for a single trusted tenant, not a public multi-tenant app.
+
+## Connect from ChatGPT
+
+1. In ChatGPT, open **Settings → Security and login** and enable developer mode.
+2. Open ChatGPT Plugins and add a connection.
+3. Enter `https://sandbox.example.com/mcp`.
+4. Complete OAuth linking and review the discovered tools.
+5. Enable the app in a new conversation and ask: “Create sandbox `analysis`,
+   run this Python code in my AWS gVisor sandbox, and save the output under
+   `/workspace/results/`.”
+
+Refresh the connection after changing tool schemas or metadata.

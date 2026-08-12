@@ -106,6 +106,8 @@ gvisor-sandbox exec gpu-agent -- `
 - [Contributing](CONTRIBUTING.md): development checks and pull-request rules.
 - [Release guide](docs/releasing.md): build, tag, PyPI, and GitHub release steps.
 - [Changelog](CHANGELOG.md): version history.
+- [ChatGPT App](docs/chatgpt-app.md): connect ChatGPT to tenant-scoped AWS
+  gVisor execution with persistent EBS and S3 artifacts.
 
 ## Install only the client
 
