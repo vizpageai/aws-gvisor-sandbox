@@ -4,8 +4,8 @@ metadata:
   name: gvisor-chatgpt-app
   namespace: default
   annotations:
-    # Replace with an IRSA role limited to the configured artifact bucket.
-    eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/gvisor-chatgpt-app-artifacts
+    # IRSA role limited to this deployment's tenant-scoped artifact bucket.
+    eks.amazonaws.com/role-arn: arn:aws:iam::045064753427:role/gvisor-chatgpt-app
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -16,6 +16,9 @@ rules:
 - apiGroups: ["apps"]
   resources: ["deployments"]
   verbs: ["create", "get", "list", "patch", "delete"]
+- apiGroups: ["apps"]
+  resources: ["deployments/scale"]
+  verbs: ["get", "patch"]
 - apiGroups: [""]
   resources: ["pods", "pods/log", "persistentvolumeclaims", "events", "serviceaccounts"]
   verbs: ["create", "get", "list", "watch", "delete"]
@@ -57,28 +60,30 @@ spec:
         runtime.gvisor.dev/enabled: "true"
       containers:
       - name: mcp
-        # Build and push this repository before applying; pin a digest in production.
-        image: YOUR_REGISTRY/gvisor-chatgpt-app:0.1.0
+        # Updated to the release digest after the production image is pushed.
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app:0.1.0-750e9fb-amd64
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
           containerPort: 8000
         env:
         - name: GVISOR_APP_RESOURCE_URL
-          value: https://sandbox.example.com
+          value: https://sandbox.vizpageai.com
         - name: GVISOR_APP_OAUTH_ISSUER
-          value: https://YOUR_TENANT.auth0.com/
+          value: https://cognito-idp.us-east-1.amazonaws.com/us-east-1_hT4ArhIzL
         - name: GVISOR_APP_OAUTH_AUDIENCE
-          value: https://sandbox.example.com
+          value: https://sandbox.vizpageai.com
         - name: GVISOR_APP_S3_BUCKET
-          value: REPLACE_WITH_SANDBOX_BUCKET
+          value: gvisor-chatgpt-artifacts-045064753427-us-east-1
         - name: GVISOR_APP_STORAGE_CLASS
-          value: gp3
-        - name: GVISOR_APP_SANDBOX_SERVICE_ACCOUNT
-          value: gvisor-sandbox
+          value: gp2
         - name: GVISOR_APP_ALLOWED_IMAGES
           # Pin production entries by digest.
           value: python:3.12-slim
+        - name: GVISOR_APP_READ_SCOPE
+          value: https://sandbox.vizpageai.com/read
+        - name: GVISOR_APP_WRITE_SCOPE
+          value: https://sandbox.vizpageai.com/write
         readinessProbe:
           tcpSocket:
             port: 8000
@@ -100,10 +105,16 @@ kind: Service
 metadata:
   name: gvisor-chatgpt-app
   namespace: default
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-ssl-cert: arn:aws:acm:us-east-1:045064753427:certificate/8bfa5c59-8c07-428d-aea2-aa59749c7aac
+    service.beta.kubernetes.io/aws-load-balancer-backend-protocol: http
+    service.beta.kubernetes.io/aws-load-balancer-ssl-ports: "443"
+    service.beta.kubernetes.io/aws-load-balancer-connection-idle-timeout: "3600"
 spec:
+  type: LoadBalancer
   selector:
     app: gvisor-chatgpt-app
   ports:
-  - name: http
-    port: 80
+  - name: https
+    port: 443
     targetPort: 8000

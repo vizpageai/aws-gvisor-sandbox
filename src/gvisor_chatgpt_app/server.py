@@ -21,8 +21,6 @@ APP_VERSION = "0.1.0"
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
-READ_AUTH = {"securitySchemes": [{"type": "oauth2", "scopes": ["sandbox:read"]}]}
-WRITE_AUTH = {"securitySchemes": [{"type": "oauth2", "scopes": ["sandbox:read", "sandbox:write"]}]}
 MAX_CODE_BYTES = 256_000
 MAX_TEXT_BYTES = 1_000_000
 MAX_OUTPUT_CHARS = 100_000
@@ -93,6 +91,14 @@ def _require_scope(scope: str) -> None:
         raise PermissionError(f"OAuth scope {scope!r} is required")
 
 
+def _read_scope() -> str:
+    return os.getenv("GVISOR_APP_READ_SCOPE", "sandbox:read")
+
+
+def _write_scope() -> str:
+    return os.getenv("GVISOR_APP_WRITE_SCOPE", "sandbox:write")
+
+
 def _safe_alias(alias: str) -> str:
     normalized = alias.strip().lower()
     if not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]{0,28}[a-z0-9])?", normalized):
@@ -134,9 +140,10 @@ def _allowed_image(image: str) -> str:
 
 
 def _platform() -> SandboxPlatform:
+    service_account = os.getenv("GVISOR_APP_SANDBOX_SERVICE_ACCOUNT") or None
     return SandboxPlatform(
         namespace=os.getenv("GVISOR_APP_NAMESPACE", "default"),
-        service_account_name=os.getenv("GVISOR_APP_SANDBOX_SERVICE_ACCOUNT", "gvisor-sandbox"),
+        service_account_name=service_account,
         gpu_node_selector={"accelerator": os.getenv("GVISOR_APP_GPU_LABEL", "nvidia-gpu")},
     )
 
@@ -164,13 +171,17 @@ def _auth() -> tuple[TokenVerifier, AuthSettings]:
     settings = AuthSettings(
         issuer_url=TypeAdapter(AnyHttpUrl).validate_python(issuer_url),
         resource_server_url=TypeAdapter(AnyHttpUrl).validate_python(resource),
-        required_scopes=["sandbox:read", "sandbox:write"],
+        required_scopes=[_read_scope(), _write_scope()],
     )
     return verifier, settings
 
 
 def create_app() -> FastMCP:
     verifier, auth = _auth()
+    read_auth = {"securitySchemes": [{"type": "oauth2", "scopes": [_read_scope()]}]}
+    write_auth = {
+        "securitySchemes": [{"type": "oauth2", "scopes": [_read_scope(), _write_scope()]}]
+    }
     app = FastMCP(
         "AWS gVisor Sandbox",
         instructions=(
@@ -185,10 +196,10 @@ def create_app() -> FastMCP:
         json_response=True,
     )
 
-    @app.tool(title="List sandboxes", annotations=READ_ONLY, meta=READ_AUTH, structured_output=True)
+    @app.tool(title="List sandboxes", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     def list_sandboxes() -> dict[str, Any]:
         """List this user's AWS gVisor sandboxes and their lifecycle state."""
-        _require_scope("sandbox:read")
+        _require_scope(_read_scope())
         prefix = f"cgpt-{_tenant_id()}-"
         sandboxes = []
         for status in _platform().list():
@@ -196,13 +207,13 @@ def create_app() -> FastMCP:
                 sandboxes.append(_status_payload(status, status.name.removeprefix(prefix)))
         return {"sandboxes": sandboxes}
 
-    @app.tool(title="Get sandbox status", annotations=READ_ONLY, meta=READ_AUTH, structured_output=True)
+    @app.tool(title="Get sandbox status", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     def get_sandbox(sandbox: str) -> dict[str, Any]:
         """Inspect one sandbox before running code or changing its lifecycle."""
-        _require_scope("sandbox:read")
+        _require_scope(_read_scope())
         return _status_payload(_platform().status(_sandbox_name(sandbox)), _safe_alias(sandbox))
 
-    @app.tool(title="Create sandbox", annotations=WRITE, meta=WRITE_AUTH, structured_output=True)
+    @app.tool(title="Create sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
     def create_sandbox(
         sandbox: str,
         image: str = "python:3.12-slim",
@@ -210,7 +221,7 @@ def create_app() -> FastMCP:
         start: bool = True,
     ) -> dict[str, Any]:
         """Create a tenant-scoped CPU sandbox with persistent EBS workspace and optional S3 artifact access."""
-        _require_scope("sandbox:write")
+        _require_scope(_write_scope())
         if not 1 <= ebs_size_gib <= int(os.getenv("GVISOR_APP_MAX_EBS_GIB", "50")):
             raise ValueError("ebs_size_gib is outside the configured limit")
         alias = _safe_alias(sandbox)
@@ -218,7 +229,7 @@ def create_app() -> FastMCP:
             image=_allowed_image(image),
             ebs=EBSBlockStorage(
                 size_gib=ebs_size_gib,
-                storage_class_name=os.getenv("GVISOR_APP_STORAGE_CLASS", "gp3"),
+                storage_class_name=os.getenv("GVISOR_APP_STORAGE_CLASS", "gp2"),
             ),
             labels={"gvisor-sandbox/owner": _tenant_id(), "gvisor-sandbox/source": "chatgpt"},
             ttl_seconds=int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400")),
@@ -228,27 +239,27 @@ def create_app() -> FastMCP:
         )
         return _status_payload(handle.status(), alias)
 
-    @app.tool(title="Start sandbox", annotations=WRITE, meta=WRITE_AUTH, structured_output=True)
+    @app.tool(title="Start sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
     def start_sandbox(sandbox: str) -> dict[str, Any]:
         """Start an existing sandbox while keeping its EBS and S3 data."""
-        _require_scope("sandbox:write")
+        _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
         status = _platform().start(
             _sandbox_name(alias), timeout_seconds=int(os.getenv("GVISOR_APP_START_TIMEOUT", "900"))
         )
         return _status_payload(status, alias)
 
-    @app.tool(title="Stop sandbox", annotations=WRITE, meta=WRITE_AUTH, structured_output=True)
+    @app.tool(title="Stop sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
     def stop_sandbox(sandbox: str) -> dict[str, Any]:
         """Stop sandbox compute while preserving its EBS workspace and S3 artifacts."""
-        _require_scope("sandbox:write")
+        _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
         return _status_payload(_platform().stop(_sandbox_name(alias)), alias)
 
-    @app.tool(title="Run Python code", annotations=WRITE, meta=WRITE_AUTH, structured_output=True)
+    @app.tool(title="Run Python code", annotations=WRITE, meta=write_auth, structured_output=True)
     def run_python(sandbox: str, code: str, timeout_seconds: int = 300) -> dict[str, Any]:
         """Run AI-generated Python inside the user's gVisor sandbox and return bounded stdout, stderr, and exit status."""
-        _require_scope("sandbox:write")
+        _require_scope(_write_scope())
         if len(code.encode()) > MAX_CODE_BYTES:
             raise ValueError("code exceeds 256 KB")
         if not 1 <= timeout_seconds <= int(os.getenv("GVISOR_APP_MAX_RUN_SECONDS", "900")):
@@ -258,10 +269,10 @@ def create_app() -> FastMCP:
         truncated = len(output) > MAX_OUTPUT_CHARS
         return {"exit_code": result.exit_code, "output": output[:MAX_OUTPUT_CHARS], "truncated": truncated}
 
-    @app.tool(title="Run command", annotations=WRITE, meta=WRITE_AUTH, structured_output=True)
+    @app.tool(title="Run command", annotations=WRITE, meta=write_auth, structured_output=True)
     def run_command(sandbox: str, argv: list[str], timeout_seconds: int = 300) -> dict[str, Any]:
         """Run an argument-vector command without a shell inside the user's gVisor sandbox."""
-        _require_scope("sandbox:write")
+        _require_scope(_write_scope())
         if not argv or len(argv) > 128 or any(len(item) > 8192 for item in argv):
             raise ValueError("argv must contain 1-128 bounded arguments")
         result = _platform().sandbox(_sandbox_name(sandbox)).run(argv, timeout_seconds=timeout_seconds)
@@ -272,30 +283,30 @@ def create_app() -> FastMCP:
             "truncated": len(output) > MAX_OUTPUT_CHARS,
         }
 
-    @app.tool(title="Write workspace file", annotations=WRITE, meta=WRITE_AUTH, structured_output=True)
+    @app.tool(title="Write workspace file", annotations=WRITE, meta=write_auth, structured_output=True)
     def write_workspace_file(sandbox: str, path: str, content: str) -> dict[str, Any]:
         """Write a UTF-8 artifact into the user's persistent EBS workspace."""
-        _require_scope("sandbox:write")
+        _require_scope(_write_scope())
         if len(content.encode()) > MAX_TEXT_BYTES:
             raise ValueError("content exceeds 1 MB")
         remote_path = _workspace_path(path)
         _platform().sandbox(_sandbox_name(sandbox)).put_text(remote_path, content)
         return {"path": remote_path, "bytes": len(content.encode())}
 
-    @app.tool(title="Read workspace file", annotations=READ_ONLY, meta=READ_AUTH, structured_output=True)
+    @app.tool(title="Read workspace file", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     def read_workspace_file(sandbox: str, path: str) -> dict[str, Any]:
         """Read a UTF-8 artifact from the user's persistent EBS workspace."""
-        _require_scope("sandbox:read")
+        _require_scope(_read_scope())
         remote_path = _workspace_path(path)
         content = _platform().sandbox(_sandbox_name(sandbox)).get_text(remote_path)
         if len(content.encode()) > MAX_TEXT_BYTES:
             raise ValueError("file exceeds 1 MB; store large artifacts in S3")
         return {"path": remote_path, "content": content}
 
-    @app.tool(title="List S3 artifacts", annotations=READ_ONLY, meta=READ_AUTH, structured_output=True)
+    @app.tool(title="List S3 artifacts", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     def list_s3_artifacts(sandbox: str, prefix: str = "") -> dict[str, Any]:
         """List this sandbox's artifacts in the tenant-scoped S3 prefix."""
-        _require_scope("sandbox:read")
+        _require_scope(_read_scope())
         import boto3
 
         bucket = os.environ["GVISOR_APP_S3_BUCKET"]
@@ -310,10 +321,10 @@ def create_app() -> FastMCP:
         ]
         return {"bucket": bucket, "prefix": base, "artifacts": artifacts, "truncated": response.get("IsTruncated", False)}
 
-    @app.tool(title="Save workspace file to S3", annotations=WRITE, meta=WRITE_AUTH, structured_output=True)
+    @app.tool(title="Save workspace file to S3", annotations=WRITE, meta=write_auth, structured_output=True)
     def save_workspace_file_to_s3(sandbox: str, workspace_path: str, artifact_key: str) -> dict[str, Any]:
         """Copy a bounded workspace file to this user's server-enforced S3 artifact prefix."""
-        _require_scope("sandbox:write")
+        _require_scope(_write_scope())
         import boto3
 
         remote_path = _workspace_path(workspace_path)
@@ -339,10 +350,10 @@ def create_app() -> FastMCP:
         )
         return {"artifact_key": relative_key, "bytes": len(content), "bucket": bucket}
 
-    @app.tool(title="Read S3 text artifact", annotations=READ_ONLY, meta=READ_AUTH, structured_output=True)
+    @app.tool(title="Read S3 text artifact", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     def read_s3_text_artifact(sandbox: str, artifact_key: str) -> dict[str, Any]:
         """Read a UTF-8 S3 artifact from this user's server-enforced prefix."""
-        _require_scope("sandbox:read")
+        _require_scope(_read_scope())
         import boto3
 
         relative_key = _artifact_prefix(artifact_key)
@@ -358,17 +369,17 @@ def create_app() -> FastMCP:
             raise ValueError("artifact exceeds 1 MB text-read limit")
         return {"artifact_key": relative_key, "content": content.decode("utf-8"), "bytes": len(content)}
 
-    @app.tool(title="Delete sandbox", annotations=WRITE, meta=WRITE_AUTH, structured_output=True)
+    @app.tool(title="Delete sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
     def delete_sandbox(sandbox: str) -> dict[str, Any]:
         """Delete sandbox compute but retain its EBS PVC and S3 artifacts."""
-        _require_scope("sandbox:write")
+        _require_scope(_write_scope())
         _platform().delete(_sandbox_name(sandbox), delete_storage=False)
         return {"sandbox": _safe_alias(sandbox), "compute_deleted": True, "storage_deleted": False}
 
-    @app.tool(title="Delete sandbox and EBS", annotations=DELETE, meta=WRITE_AUTH, structured_output=True)
+    @app.tool(title="Delete sandbox and EBS", annotations=DELETE, meta=write_auth, structured_output=True)
     def delete_sandbox_storage(sandbox: str, confirm_sandbox: str) -> dict[str, Any]:
         """Permanently delete sandbox compute and EBS workspace. Use only after explicit user confirmation. S3 is retained."""
-        _require_scope("sandbox:write")
+        _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
         if confirm_sandbox != alias:
             raise ValueError("confirm_sandbox must exactly match sandbox")

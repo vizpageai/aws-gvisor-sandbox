@@ -75,3 +75,14 @@ class ChatGptAppTests(unittest.TestCase):
             self.assertRaises(RuntimeError),
         ):
             server._auth()
+
+    def test_custom_oauth_scopes(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "GVISOR_APP_READ_SCOPE": "https://sandbox.example/read",
+                "GVISOR_APP_WRITE_SCOPE": "https://sandbox.example/write",
+            },
+        ):
+            self.assertEqual(server._read_scope(), "https://sandbox.example/read")
+            self.assertEqual(server._write_scope(), "https://sandbox.example/write")

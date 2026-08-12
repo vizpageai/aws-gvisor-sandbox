@@ -51,18 +51,25 @@ Configure an established OAuth 2.1/OIDC provider. The resource server validates
 the JWT signature, issuer, audience, lifetime, and scopes on every request.
 
 ```text
-GVISOR_APP_RESOURCE_URL=https://sandbox.example.com
-GVISOR_APP_OAUTH_ISSUER=https://YOUR_TENANT.auth0.com
-GVISOR_APP_OAUTH_AUDIENCE=https://sandbox.example.com
+GVISOR_APP_RESOURCE_URL=https://sandbox.vizpageai.com
+GVISOR_APP_OAUTH_ISSUER=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_hT4ArhIzL
+GVISOR_APP_OAUTH_AUDIENCE=https://sandbox.vizpageai.com
+GVISOR_APP_READ_SCOPE=https://sandbox.vizpageai.com/read
+GVISOR_APP_WRITE_SCOPE=https://sandbox.vizpageai.com/write
 ```
 
 Configure scopes `sandbox:read` and `sandbox:write`, and ensure the provider
 supports the MCP OAuth resource indicator and PKCE requirements. Do not use
 `GVISOR_APP_DEV_TOKEN` in production.
 
+Providers such as Amazon Cognito namespace custom scopes with the resource
+server identifier. Set `GVISOR_APP_READ_SCOPE` and `GVISOR_APP_WRITE_SCOPE` to
+the exact strings placed in access tokens, for example
+`https://sandbox.vizpageai.com/read` and `/write`.
+
 ## Deploy
 
-Build and push the included container image, replace the placeholders in
+Build and push the included container image, pin its ECR digest in
 `examples/chatgpt_app_k8s.yaml`, and apply it:
 
 ```bash
@@ -71,9 +78,9 @@ docker push YOUR_REGISTRY/gvisor-chatgpt-app:0.1.0
 kubectl apply -f examples/chatgpt_app_k8s.yaml
 ```
 
-Terminate HTTPS
-at an ingress or public proxy and route `/mcp` to the service. The MCP endpoint
-must be stable and publicly reachable for a published ChatGPT App.
+The included service terminates HTTPS on an AWS load balancer with the ACM
+certificate for `sandbox.vizpageai.com` and routes `/mcp` to the application.
+The Cloudflare CNAME should be DNS-only so ACM remains the TLS endpoint.
 
 The MCP service account can manage sandbox Deployments, pods, events, and PVCs
 only in its namespace. Attach an IRSA role to the MCP service account that is
@@ -82,11 +89,15 @@ no S3 credentials, preventing generated code from bypassing server-enforced
 tenant prefixes. The repository's default shared sandbox IRSA role is suitable
 for a single trusted tenant, not a public multi-tenant app.
 
+`GVISOR_APP_STORAGE_CLASS` defaults to `gp2` for the current EKS deployment.
+Set `GVISOR_APP_SANDBOX_SERVICE_ACCOUNT` only when a dedicated workload service
+account exists; generated-code pods do not need Kubernetes or S3 credentials.
+
 ## Connect from ChatGPT
 
 1. In ChatGPT, open **Settings → Security and login** and enable developer mode.
 2. Open ChatGPT Plugins and add a connection.
-3. Enter `https://sandbox.example.com/mcp`.
+3. Enter `https://sandbox.vizpageai.com/mcp`.
 4. Complete OAuth linking and review the discovered tools.
 5. Enable the app in a new conversation and ask: “Create sandbox `analysis`,
    run this Python code in my AWS gVisor sandbox, and save the output under
