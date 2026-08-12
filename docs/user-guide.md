@@ -230,6 +230,26 @@ pinned CUDA-enabled llama.cpp image, verifies its response, and deletes the
 job. Allow time for node startup, GPU Operator initialization, image pulling,
 and the model download. Set `MUSE_GLIMMER_PROMPT` to test another prompt.
 
+Deploy Muse Glimmer as a persistent OpenAI-compatible inference endpoint:
+
+```powershell
+python examples/muse_glimmer_llama_api.py --scale-up --port-forward
+```
+
+The server caches the 16.8 GB model on an encrypted EBS PVC and exposes
+`http://127.0.0.1:8080/v1` while the port-forward is running. From inside the
+cluster, use `http://muse-glimmer-llama.default.svc.cluster.local:8080/v1`.
+The generated client example is written to
+`artifacts/muse-glimmer/openai_client_example.py`.
+
+Delete compute while retaining the model cache, then scale the GPU group down:
+
+```powershell
+python examples/muse_glimmer_llama_api.py --delete --scale-down
+```
+
+Add `--delete-cache` to also delete the PVC and cached model weights.
+
 Submit a one-off Python job:
 
 ```powershell
