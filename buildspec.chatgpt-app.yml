@@ -1,0 +1,12 @@
+version: 0.2
+
+phases:
+  pre_build:
+    commands:
+      - aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin 045064753427.dkr.ecr.us-east-1.amazonaws.com
+  build:
+    commands:
+      - docker build --platform linux/amd64 --provenance=false --sbom=false -f Dockerfile.chatgpt-app -t "$IMAGE_URI" .
+  post_build:
+    commands:
+      - docker push "$IMAGE_URI"
