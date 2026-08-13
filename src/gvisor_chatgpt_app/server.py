@@ -15,7 +15,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl, TypeAdapter
 
-from gvisor_sandbox import EBSBlockStorage, SandboxPlatform, SandboxSpec
+from gvisor_sandbox import GPU, ComputeResources, EBSBlockStorage, SandboxPlatform, SandboxSpec
 
 APP_VERSION = "0.1.0"
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
@@ -139,6 +139,33 @@ def _allowed_image(image: str) -> str:
     return image
 
 
+def _allowed_gpu_image(image: str) -> str:
+    allowed = {
+        value.strip()
+        for value in os.getenv(
+            "GVISOR_APP_ALLOWED_GPU_IMAGES",
+            "pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime",
+        ).split(",")
+        if value.strip()
+    }
+    if image not in allowed:
+        raise ValueError(f"GPU image is not allowed; choose one of: {', '.join(sorted(allowed))}")
+    return image
+
+
+def _sandbox_storage(ebs_size_gib: int) -> EBSBlockStorage:
+    if not 1 <= ebs_size_gib <= int(os.getenv("GVISOR_APP_MAX_EBS_GIB", "50")):
+        raise ValueError("ebs_size_gib is outside the configured limit")
+    return EBSBlockStorage(
+        size_gib=ebs_size_gib,
+        storage_class_name=os.getenv("GVISOR_APP_STORAGE_CLASS", "gp2"),
+    )
+
+
+def _sandbox_labels() -> dict[str, str]:
+    return {"gvisor-sandbox/owner": _tenant_id(), "gvisor-sandbox/source": "chatgpt"}
+
+
 def _platform() -> SandboxPlatform:
     service_account = os.getenv("GVISOR_APP_SANDBOX_SERVICE_ACCOUNT") or None
     return SandboxPlatform(
@@ -222,20 +249,53 @@ def create_app() -> FastMCP:
     ) -> dict[str, Any]:
         """Create a tenant-scoped CPU sandbox with persistent EBS workspace and optional S3 artifact access."""
         _require_scope(_write_scope())
-        if not 1 <= ebs_size_gib <= int(os.getenv("GVISOR_APP_MAX_EBS_GIB", "50")):
-            raise ValueError("ebs_size_gib is outside the configured limit")
         alias = _safe_alias(sandbox)
         spec = SandboxSpec(
             image=_allowed_image(image),
-            ebs=EBSBlockStorage(
-                size_gib=ebs_size_gib,
-                storage_class_name=os.getenv("GVISOR_APP_STORAGE_CLASS", "gp2"),
-            ),
-            labels={"gvisor-sandbox/owner": _tenant_id(), "gvisor-sandbox/source": "chatgpt"},
+            ebs=_sandbox_storage(ebs_size_gib),
+            labels=_sandbox_labels(),
             ttl_seconds=int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400")),
         )
         handle = _platform().create(
             _sandbox_name(alias), spec, start=start, timeout_seconds=int(os.getenv("GVISOR_APP_START_TIMEOUT", "900"))
+        )
+        return _status_payload(handle.status(), alias)
+
+    @app.tool(title="Create GPU sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
+    def create_gpu_sandbox(
+        sandbox: str,
+        image: str = "pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime",
+        ebs_size_gib: int = 20,
+        start: bool = True,
+    ) -> dict[str, Any]:
+        """Create a one-GPU sandbox isolated by gVisor nvproxy, with persistent EBS storage.
+
+        GPU capacity can take several minutes to schedule when the autoscaling GPU node group starts from zero.
+        Use run_python afterward to verify torch.cuda or run_command with nvidia-smi.
+        """
+        _require_scope(_write_scope())
+        if os.getenv("GVISOR_APP_GPU_ENABLED", "false").lower() not in {"1", "true", "yes"}:
+            raise PermissionError("GPU sandbox creation is disabled by the service administrator")
+        alias = _safe_alias(sandbox)
+        spec = SandboxSpec(
+            image=_allowed_gpu_image(image),
+            gpu=GPU.from_type(os.getenv("GVISOR_APP_GPU_TYPE", "nvidia-gpu"), count=1),
+            resources=ComputeResources(
+                cpu=os.getenv("GVISOR_APP_GPU_CPU_REQUEST", "2"),
+                memory=os.getenv("GVISOR_APP_GPU_MEMORY_REQUEST", "8Gi"),
+                ephemeral_storage=os.getenv("GVISOR_APP_GPU_EPHEMERAL_STORAGE", "20Gi"),
+                cpu_limit=os.getenv("GVISOR_APP_GPU_CPU_LIMIT", "4"),
+                memory_limit=os.getenv("GVISOR_APP_GPU_MEMORY_LIMIT", "12Gi"),
+            ),
+            ebs=_sandbox_storage(ebs_size_gib),
+            labels={**_sandbox_labels(), "gvisor-sandbox/accelerator": "nvidia"},
+            ttl_seconds=int(os.getenv("GVISOR_APP_GPU_SANDBOX_TTL", "7200")),
+        )
+        handle = _platform().create(
+            _sandbox_name(alias),
+            spec,
+            start=start,
+            timeout_seconds=int(os.getenv("GVISOR_APP_GPU_START_TIMEOUT", "1800")),
         )
         return _status_payload(handle.status(), alias)
 

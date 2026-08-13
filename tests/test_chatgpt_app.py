@@ -57,6 +57,21 @@ class ChatGptAppTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server._allowed_image("untrusted/image:latest")
 
+    def test_gpu_image_allowlist(self) -> None:
+        image = "pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime"
+        with patch.dict(os.environ, {"GVISOR_APP_ALLOWED_GPU_IMAGES": image}):
+            self.assertEqual(server._allowed_gpu_image(image), image)
+            with self.assertRaises(ValueError):
+                server._allowed_gpu_image("untrusted/gpu:latest")
+
+    def test_sandbox_storage_limits_size(self) -> None:
+        with patch.dict(os.environ, {"GVISOR_APP_MAX_EBS_GIB": "20", "GVISOR_APP_STORAGE_CLASS": "gp2"}):
+            storage = server._sandbox_storage(20)
+            self.assertEqual(storage.size_gib, 20)
+            self.assertEqual(storage.storage_class_name, "gp2")
+            with self.assertRaises(ValueError):
+                server._sandbox_storage(21)
+
     @patch("gvisor_chatgpt_app.server.get_access_token")
     def test_scope_enforcement(self, get_token) -> None:
         get_token.return_value = AccessToken(

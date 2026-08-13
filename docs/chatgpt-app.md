@@ -14,8 +14,8 @@ AWS gVisor tools for code execution and persistent artifacts.
 - OAuth `issuer + subject` is hashed into an opaque tenant ID.
 - Kubernetes resource names and S3 prefixes are derived server-side; callers
   cannot supply another tenant's identifiers.
-- CPU execution uses `RuntimeClass/gvisor`; GPU support remains available in
-  the platform but is not exposed by the initial ChatGPT App.
+- CPU execution uses `RuntimeClass/gvisor`. The separate GPU creation tool
+  requests exactly one NVIDIA device and uses `RuntimeClass/gvisor-nvproxy`.
 - Every sandbox gets persistent EBS at `/workspace`. S3 credentials stay out of
   untrusted workloads; MCP persistence tools enforce the prefix
   `users/<tenant>/sandboxes/<sandbox>` before accessing S3.
@@ -26,6 +26,9 @@ AWS gVisor tools for code execution and persistent artifacts.
   output, time, EBS size, and text artifact sizes are bounded.
 - Sandbox images are restricted by `GVISOR_APP_ALLOWED_IMAGES`; production
   deployments should list only reviewed, digest-pinned images.
+- GPU images use the separate `GVISOR_APP_ALLOWED_GPU_IMAGES` allowlist. GPU
+  sandboxes default to a two-hour compute TTL and still require explicit stop
+  or deletion to release their GPU allocation immediately.
 
 For mutually hostile tenants, deploy separate AWS accounts or clusters. gVisor
 reduces kernel attack surface but is not an absolute security boundary.
@@ -92,6 +95,22 @@ for a single trusted tenant, not a public multi-tenant app.
 `GVISOR_APP_STORAGE_CLASS` defaults to `gp2` for the current EKS deployment.
 Set `GVISOR_APP_SANDBOX_SERVICE_ACCOUNT` only when a dedicated workload service
 account exists; generated-code pods do not need Kubernetes or S3 credentials.
+
+## GPU sandboxes
+
+Set `GVISOR_APP_GPU_ENABLED=true` to expose `create_gpu_sandbox`. The tool
+creates a one-GPU reusable sandbox through gVisor nvproxy and the configured
+GPU selector (by default `accelerator=nvidia-gpu`). Use `run_python` or
+`run_command` on the returned sandbox, then stop it promptly to release the
+billable GPU node while preserving EBS and S3 data.
+
+Example ChatGPT request:
+
+```text
+Create GPU sandbox gpu-test, verify that its runtime is gvisor-nvproxy, run
+PyTorch to print the CUDA device name and multiply two CUDA matrices, then stop
+the sandbox while retaining storage.
+```
 
 ## Connect from ChatGPT
 
