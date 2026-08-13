@@ -51,11 +51,11 @@ Configure an established OAuth 2.1/OIDC provider. The resource server validates
 the JWT signature, issuer, audience, lifetime, and scopes on every request.
 
 ```text
-GVISOR_APP_RESOURCE_URL=https://sandbox.vizpageai.com
+GVISOR_APP_RESOURCE_URL=https://sandbox.vizpageai.com/mcp
 GVISOR_APP_OAUTH_ISSUER=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_hT4ArhIzL
-GVISOR_APP_OAUTH_AUDIENCE=https://sandbox.vizpageai.com
-GVISOR_APP_READ_SCOPE=https://sandbox.vizpageai.com/read
-GVISOR_APP_WRITE_SCOPE=https://sandbox.vizpageai.com/write
+GVISOR_APP_OAUTH_AUDIENCE=https://sandbox.vizpageai.com/mcp
+GVISOR_APP_READ_SCOPE=https://sandbox.vizpageai.com/mcp/read
+GVISOR_APP_WRITE_SCOPE=https://sandbox.vizpageai.com/mcp/write
 ```
 
 Configure scopes `sandbox:read` and `sandbox:write`, and ensure the provider
@@ -65,7 +65,7 @@ supports the MCP OAuth resource indicator and PKCE requirements. Do not use
 Providers such as Amazon Cognito namespace custom scopes with the resource
 server identifier. Set `GVISOR_APP_READ_SCOPE` and `GVISOR_APP_WRITE_SCOPE` to
 the exact strings placed in access tokens, for example
-`https://sandbox.vizpageai.com/read` and `/write`.
+`https://sandbox.vizpageai.com/mcp/read` and `/mcp/write`.
 
 ## Deploy
 

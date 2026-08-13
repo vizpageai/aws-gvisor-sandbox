@@ -68,11 +68,11 @@ spec:
           containerPort: 8000
         env:
         - name: GVISOR_APP_RESOURCE_URL
-          value: https://sandbox.vizpageai.com
+          value: https://sandbox.vizpageai.com/mcp
         - name: GVISOR_APP_OAUTH_ISSUER
           value: https://cognito-idp.us-east-1.amazonaws.com/us-east-1_hT4ArhIzL
         - name: GVISOR_APP_OAUTH_AUDIENCE
-          value: https://sandbox.vizpageai.com
+          value: https://sandbox.vizpageai.com/mcp
         - name: GVISOR_APP_S3_BUCKET
           value: gvisor-chatgpt-artifacts-045064753427-us-east-1
         - name: GVISOR_APP_STORAGE_CLASS
@@ -81,9 +81,9 @@ spec:
           # Pin production entries by digest.
           value: python:3.12-slim
         - name: GVISOR_APP_READ_SCOPE
-          value: https://sandbox.vizpageai.com/read
+          value: https://sandbox.vizpageai.com/mcp/read
         - name: GVISOR_APP_WRITE_SCOPE
-          value: https://sandbox.vizpageai.com/write
+          value: https://sandbox.vizpageai.com/mcp/write
         readinessProbe:
           tcpSocket:
             port: 8000
