@@ -29,6 +29,10 @@ AWS gVisor tools for code execution and persistent artifacts.
 - GPU images use the separate `GVISOR_APP_ALLOWED_GPU_IMAGES` allowlist. GPU
   sandboxes default to a two-hour compute TTL and still require explicit stop
   or deletion to release their GPU allocation immediately.
+- Every synchronous SDK operation runs outside the MCP event loop, so a long
+  command cannot prevent health checks or other users' tool calls. Create,
+  start, and stop are asynchronous lifecycle requests: poll `get_sandbox`
+  until the returned state reaches the requested condition.
 
 For mutually hostile tenants, deploy separate AWS accounts or clusters. gVisor
 reduces kernel attack surface but is not an absolute security boundary.
@@ -100,9 +104,11 @@ account exists; generated-code pods do not need Kubernetes or S3 credentials.
 
 Set `GVISOR_APP_GPU_ENABLED=true` to expose `create_gpu_sandbox`. The tool
 creates a one-GPU reusable sandbox through gVisor nvproxy and the configured
-GPU selector (by default `accelerator=nvidia-gpu`). Use `run_python` or
-`run_command` on the returned sandbox, then stop it promptly to release the
-billable GPU node while preserving EBS and S3 data.
+GPU selector (by default `accelerator=nvidia-gpu`). The create call returns
+while Kubernetes and the node autoscaler continue in the background. Poll
+`get_sandbox` until `ready` is `true`, use `run_python` or `run_command`, then
+stop it promptly to release the billable GPU node while preserving EBS and S3
+data.
 
 Example ChatGPT request:
 

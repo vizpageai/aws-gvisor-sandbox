@@ -87,8 +87,6 @@ spec:
         - name: GVISOR_APP_ALLOWED_GPU_IMAGES
           # Review and pin GPU images by digest before opening the service to untrusted tenants.
           value: pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime
-        - name: GVISOR_APP_GPU_START_TIMEOUT
-          value: "1800"
         - name: GVISOR_APP_GPU_SANDBOX_TTL
           value: "7200"
         - name: GVISOR_APP_READ_SCOPE

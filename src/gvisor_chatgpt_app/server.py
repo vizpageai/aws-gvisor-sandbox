@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
+import functools
 import hashlib
 import os
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, ParamSpec, TypeVar
 
 import jwt
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -17,13 +20,29 @@ from pydantic import AnyHttpUrl, TypeAdapter
 
 from gvisor_sandbox import GPU, ComputeResources, EBSBlockStorage, SandboxPlatform, SandboxSpec
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 MAX_CODE_BYTES = 256_000
 MAX_TEXT_BYTES = 1_000_000
 MAX_OUTPUT_CHARS = 100_000
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def _offload(function: Callable[P, R]) -> Callable[P, Awaitable[R]]:
+    """Run a blocking tool without blocking FastMCP's asyncio event loop.
+
+    asyncio.to_thread copies the request context into the worker, so the OAuth
+    access token remains available to tenant and scope enforcement helpers.
+    """
+
+    @functools.wraps(function)
+    async def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        return await asyncio.to_thread(function, *args, **kwargs)
+
+    return wrapped
 
 
 class JwtTokenVerifier(TokenVerifier):
@@ -213,7 +232,9 @@ def create_app() -> FastMCP:
         "AWS gVisor Sandbox",
         instructions=(
             "Use these tools when the user asks to run generated code or retain artifacts in their AWS sandbox. "
-            "Create or inspect a sandbox before execution. Never delete persistent storage unless explicitly requested."
+            "Create and lifecycle tools return promptly while Kubernetes completes work in the background. "
+            "Poll get_sandbox until ready is true before running code. "
+            "Never delete persistent storage unless explicitly requested."
         ),
         token_verifier=verifier,
         auth=auth,
@@ -224,6 +245,7 @@ def create_app() -> FastMCP:
     )
 
     @app.tool(title="List sandboxes", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
     def list_sandboxes() -> dict[str, Any]:
         """List this user's AWS gVisor sandboxes and their lifecycle state."""
         _require_scope(_read_scope())
@@ -235,19 +257,21 @@ def create_app() -> FastMCP:
         return {"sandboxes": sandboxes}
 
     @app.tool(title="Get sandbox status", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
     def get_sandbox(sandbox: str) -> dict[str, Any]:
-        """Inspect one sandbox before running code or changing its lifecycle."""
+        """Inspect one sandbox. Poll this after create/start until ready is true before running code."""
         _require_scope(_read_scope())
         return _status_payload(_platform().status(_sandbox_name(sandbox)), _safe_alias(sandbox))
 
     @app.tool(title="Create sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
     def create_sandbox(
         sandbox: str,
         image: str = "python:3.12-slim",
         ebs_size_gib: int = 8,
         start: bool = True,
     ) -> dict[str, Any]:
-        """Create a tenant-scoped CPU sandbox with persistent EBS workspace and optional S3 artifact access."""
+        """Begin creating a tenant-scoped CPU sandbox and return promptly. Poll get_sandbox until ready is true."""
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
         spec = SandboxSpec(
@@ -257,11 +281,12 @@ def create_app() -> FastMCP:
             ttl_seconds=int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400")),
         )
         handle = _platform().create(
-            _sandbox_name(alias), spec, start=start, timeout_seconds=int(os.getenv("GVISOR_APP_START_TIMEOUT", "900"))
+            _sandbox_name(alias), spec, start=start, wait=False
         )
         return _status_payload(handle.status(), alias)
 
     @app.tool(title="Create GPU sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
     def create_gpu_sandbox(
         sandbox: str,
         image: str = "pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime",
@@ -270,8 +295,9 @@ def create_app() -> FastMCP:
     ) -> dict[str, Any]:
         """Create a one-GPU sandbox isolated by gVisor nvproxy, with persistent EBS storage.
 
-        GPU capacity can take several minutes to schedule when the autoscaling GPU node group starts from zero.
-        Use run_python afterward to verify torch.cuda or run_command with nvidia-smi.
+        This returns promptly because GPU capacity can take several minutes to schedule when the autoscaling GPU
+        node group starts from zero. Poll get_sandbox until ready is true, then use run_python to verify torch.cuda
+        or run_command with nvidia-smi.
         """
         _require_scope(_write_scope())
         if os.getenv("GVISOR_APP_GPU_ENABLED", "false").lower() not in {"1", "true", "yes"}:
@@ -295,28 +321,29 @@ def create_app() -> FastMCP:
             _sandbox_name(alias),
             spec,
             start=start,
-            timeout_seconds=int(os.getenv("GVISOR_APP_GPU_START_TIMEOUT", "1800")),
+            wait=False,
         )
         return _status_payload(handle.status(), alias)
 
     @app.tool(title="Start sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
     def start_sandbox(sandbox: str) -> dict[str, Any]:
-        """Start an existing sandbox while keeping its EBS and S3 data."""
+        """Begin starting a sandbox and return promptly. Poll get_sandbox until ready is true."""
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
-        status = _platform().start(
-            _sandbox_name(alias), timeout_seconds=int(os.getenv("GVISOR_APP_START_TIMEOUT", "900"))
-        )
+        status = _platform().start(_sandbox_name(alias), wait=False)
         return _status_payload(status, alias)
 
     @app.tool(title="Stop sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
     def stop_sandbox(sandbox: str) -> dict[str, Any]:
-        """Stop sandbox compute while preserving its EBS workspace and S3 artifacts."""
+        """Begin stopping sandbox compute and return promptly while preserving EBS and S3 data."""
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
-        return _status_payload(_platform().stop(_sandbox_name(alias)), alias)
+        return _status_payload(_platform().stop(_sandbox_name(alias), wait=False), alias)
 
     @app.tool(title="Run Python code", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
     def run_python(sandbox: str, code: str, timeout_seconds: int = 300) -> dict[str, Any]:
         """Run AI-generated Python inside the user's gVisor sandbox and return bounded stdout, stderr, and exit status."""
         _require_scope(_write_scope())
@@ -330,6 +357,7 @@ def create_app() -> FastMCP:
         return {"exit_code": result.exit_code, "output": output[:MAX_OUTPUT_CHARS], "truncated": truncated}
 
     @app.tool(title="Run command", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
     def run_command(sandbox: str, argv: list[str], timeout_seconds: int = 300) -> dict[str, Any]:
         """Run an argument-vector command without a shell inside the user's gVisor sandbox."""
         _require_scope(_write_scope())
@@ -344,6 +372,7 @@ def create_app() -> FastMCP:
         }
 
     @app.tool(title="Write workspace file", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
     def write_workspace_file(sandbox: str, path: str, content: str) -> dict[str, Any]:
         """Write a UTF-8 artifact into the user's persistent EBS workspace."""
         _require_scope(_write_scope())
@@ -354,6 +383,7 @@ def create_app() -> FastMCP:
         return {"path": remote_path, "bytes": len(content.encode())}
 
     @app.tool(title="Read workspace file", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
     def read_workspace_file(sandbox: str, path: str) -> dict[str, Any]:
         """Read a UTF-8 artifact from the user's persistent EBS workspace."""
         _require_scope(_read_scope())
@@ -364,6 +394,7 @@ def create_app() -> FastMCP:
         return {"path": remote_path, "content": content}
 
     @app.tool(title="List S3 artifacts", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
     def list_s3_artifacts(sandbox: str, prefix: str = "") -> dict[str, Any]:
         """List this sandbox's artifacts in the tenant-scoped S3 prefix."""
         _require_scope(_read_scope())
@@ -382,6 +413,7 @@ def create_app() -> FastMCP:
         return {"bucket": bucket, "prefix": base, "artifacts": artifacts, "truncated": response.get("IsTruncated", False)}
 
     @app.tool(title="Save workspace file to S3", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
     def save_workspace_file_to_s3(sandbox: str, workspace_path: str, artifact_key: str) -> dict[str, Any]:
         """Copy a bounded workspace file to this user's server-enforced S3 artifact prefix."""
         _require_scope(_write_scope())
@@ -411,6 +443,7 @@ def create_app() -> FastMCP:
         return {"artifact_key": relative_key, "bytes": len(content), "bucket": bucket}
 
     @app.tool(title="Read S3 text artifact", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
     def read_s3_text_artifact(sandbox: str, artifact_key: str) -> dict[str, Any]:
         """Read a UTF-8 S3 artifact from this user's server-enforced prefix."""
         _require_scope(_read_scope())
@@ -430,6 +463,7 @@ def create_app() -> FastMCP:
         return {"artifact_key": relative_key, "content": content.decode("utf-8"), "bytes": len(content)}
 
     @app.tool(title="Delete sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
     def delete_sandbox(sandbox: str) -> dict[str, Any]:
         """Delete sandbox compute but retain its EBS PVC and S3 artifacts."""
         _require_scope(_write_scope())
@@ -437,6 +471,7 @@ def create_app() -> FastMCP:
         return {"sandbox": _safe_alias(sandbox), "compute_deleted": True, "storage_deleted": False}
 
     @app.tool(title="Delete sandbox and EBS", annotations=DELETE, meta=write_auth, structured_output=True)
+    @_offload
     def delete_sandbox_storage(sandbox: str, confirm_sandbox: str) -> dict[str, Any]:
         """Permanently delete sandbox compute and EBS workspace. Use only after explicit user confirmation. S3 is retained."""
         _require_scope(_write_scope())

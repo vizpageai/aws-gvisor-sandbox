@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import asyncio
+import inspect
 import os
+import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from mcp.server.auth.provider import AccessToken
 
 from gvisor_chatgpt_app import server
+from gvisor_sandbox import SandboxStatus
 
 
 class ChatGptAppTests(unittest.TestCase):
@@ -101,3 +105,97 @@ class ChatGptAppTests(unittest.TestCase):
         ):
             self.assertEqual(server._read_scope(), "https://sandbox.example/read")
             self.assertEqual(server._write_scope(), "https://sandbox.example/write")
+
+
+class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
+    def _status(self, phase: str = "Pending", ready: bool = False) -> SandboxStatus:
+        return SandboxStatus(
+            name="internal-name",
+            namespace="default",
+            phase=phase,
+            ready=ready,
+            node_name=None,
+            runtime_class_name="gvisor",
+            image="python:3.12-slim",
+        )
+
+    async def test_offload_preserves_signature_and_uses_worker_thread(self) -> None:
+        main_thread = threading.get_ident()
+
+        def blocking(value: str, count: int = 1) -> tuple[str, int, int]:
+            return value, count, threading.get_ident()
+
+        wrapped = server._offload(blocking)
+
+        self.assertTrue(inspect.iscoroutinefunction(wrapped))
+        self.assertEqual(inspect.signature(wrapped), inspect.signature(blocking))
+        value, count, worker_thread = await wrapped("ok", count=2)
+        self.assertEqual((value, count), ("ok", 2))
+        self.assertNotEqual(worker_thread, main_thread)
+
+    async def test_offloaded_work_does_not_block_event_loop(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocking() -> str:
+            started.set()
+            if not release.wait(timeout=2):
+                raise TimeoutError("test worker was not released")
+            return "done"
+
+        task = asyncio.create_task(server._offload(blocking)())
+        for _ in range(100):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.001)
+        self.assertTrue(started.is_set())
+
+        # This coroutine can still run while the synchronous worker is paused.
+        await asyncio.wait_for(asyncio.sleep(0), timeout=0.1)
+        self.assertFalse(task.done())
+        release.set()
+        self.assertEqual(await task, "done")
+
+    async def test_every_registered_tool_is_async(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"GVISOR_APP_RESOURCE_URL": "https://sandbox.example", "GVISOR_APP_DEV_TOKEN": "secret"},
+            clear=True,
+        ):
+            app = server.create_app()
+
+        for tool in app._tool_manager.list_tools():
+            with self.subTest(tool=tool.name):
+                self.assertTrue(tool.is_async)
+                self.assertTrue(inspect.iscoroutinefunction(tool.fn))
+
+    async def test_lifecycle_tools_do_not_wait_for_kubernetes(self) -> None:
+        platform = MagicMock()
+        platform.create.return_value.status.return_value = self._status()
+        platform.start.return_value = self._status()
+        platform.stop.return_value = self._status(phase="Stopped")
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+
+        with (
+            patch.dict(
+                os.environ,
+                {"GVISOR_APP_RESOURCE_URL": "https://sandbox.example", "GVISOR_APP_DEV_TOKEN": "secret"},
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_platform", return_value=platform),
+        ):
+            app = server.create_app()
+            await app.call_tool("create_sandbox", {"sandbox": "test"})
+            await app.call_tool("start_sandbox", {"sandbox": "test"})
+            await app.call_tool("stop_sandbox", {"sandbox": "test"})
+
+        self.assertFalse(platform.create.call_args.kwargs["wait"])
+        self.assertFalse(platform.start.call_args.kwargs["wait"])
+        self.assertFalse(platform.stop.call_args.kwargs["wait"])
