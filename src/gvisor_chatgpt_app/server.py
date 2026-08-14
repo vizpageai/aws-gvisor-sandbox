@@ -27,6 +27,7 @@ DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint
 MAX_CODE_BYTES = 256_000
 MAX_TEXT_BYTES = 1_000_000
 MAX_OUTPUT_CHARS = 100_000
+DEFAULT_GPU_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:c0002fce939def52def3d00a8bf9c3e9cd0d26f1ae89b215db64c50123b5dd2c"
 P = ParamSpec("P")
 R = TypeVar("R")
 
@@ -163,7 +164,7 @@ def _allowed_gpu_image(image: str) -> str:
         value.strip()
         for value in os.getenv(
             "GVISOR_APP_ALLOWED_GPU_IMAGES",
-            "pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime",
+            DEFAULT_GPU_IMAGE,
         ).split(",")
         if value.strip()
     }
@@ -289,7 +290,7 @@ def create_app() -> FastMCP:
     @_offload
     def create_gpu_sandbox(
         sandbox: str,
-        image: str = "pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime",
+        image: str = DEFAULT_GPU_IMAGE,
         ebs_size_gib: int = 20,
         start: bool = True,
     ) -> dict[str, Any]:

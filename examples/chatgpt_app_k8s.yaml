@@ -85,8 +85,7 @@ spec:
         - name: GVISOR_APP_GPU_TYPE
           value: nvidia-gpu
         - name: GVISOR_APP_ALLOWED_GPU_IMAGES
-          # Review and pin GPU images by digest before opening the service to untrusted tenants.
-          value: pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:c0002fce939def52def3d00a8bf9c3e9cd0d26f1ae89b215db64c50123b5dd2c
         - name: GVISOR_APP_GPU_SANDBOX_TTL
           value: "7200"
         - name: GVISOR_APP_READ_SCOPE

@@ -130,6 +130,10 @@ allowlists:
   CUDA 12.8 development libraries, and `nvcc`; use only with
   `create_gpu_sandbox` and gVisor nvproxy.
 
+The production GPU tool defaults to the digest-pinned private ECR build of
+`Dockerfile.sandbox-cuda-devel`, so CUDA source can be compiled with `nvcc`
+without installing a compiler into each sandbox.
+
 Both Dockerfiles pin their upstream image indexes by SHA-256 digest. The final
 ECR images must also be referenced by digest in `GVISOR_APP_ALLOWED_IMAGES`
 and `GVISOR_APP_ALLOWED_GPU_IMAGES`. Language package installations made in
