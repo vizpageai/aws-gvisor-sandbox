@@ -342,6 +342,55 @@ resource "aws_eks_node_group" "gpu" {
   tags = local.tags
 }
 
+# Keep Spot and On-Demand capacity in separate managed node groups. Cluster
+# Autoscaler prefers this group and falls back to aws_eks_node_group.gpu when
+# Spot capacity cannot register a node within gpu_spot_fallback_timeout.
+resource "aws_eks_node_group" "gpu_spot" {
+  count = var.enable_gpu_node_group && var.enable_gpu_spot_node_group ? 1 : 0
+
+  cluster_name    = module.eks.cluster_name
+  node_group_name = "${var.name}-gpu-nvproxy-spot"
+  node_role_arn   = aws_iam_role.gpu_node[0].arn
+  subnet_ids      = module.vpc.private_subnets
+
+  instance_types = var.gpu_spot_node_instance_types
+  capacity_type  = "SPOT"
+
+  scaling_config {
+    desired_size = var.gpu_spot_desired_size
+    min_size     = var.gpu_spot_min_size
+    max_size     = var.gpu_spot_max_size
+  }
+
+  update_config {
+    max_unavailable = 1
+  }
+
+  launch_template {
+    id      = aws_launch_template.gpu_node[0].id
+    version = aws_launch_template.gpu_node[0].latest_version
+  }
+
+  labels = {
+    accelerator = var.gpu_accelerator_label
+  }
+
+  lifecycle {
+    # Cluster Autoscaler owns desired_size after the node group is created.
+    create_before_destroy = true
+    ignore_changes        = [scaling_config[0].desired_size]
+  }
+
+  depends_on = [
+    module.eks,
+    aws_iam_role_policy_attachment.gpu_node_worker,
+    aws_iam_role_policy_attachment.gpu_node_cni,
+    aws_iam_role_policy_attachment.gpu_node_registry
+  ]
+
+  tags = local.tags
+}
+
 resource "kubernetes_runtime_class_v1" "gvisor" {
   metadata {
     name = "gvisor"

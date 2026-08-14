@@ -11,6 +11,8 @@ the test. GPU verification can take tens of minutes when scaling from zero.
 
 - Confirm EKS control-plane and VPC flow logs are arriving in CloudWatch.
 - Check `cluster-autoscaler` logs for failed scale-ups and exhausted quotas.
+- Confirm GPU nodes normally use `eks.amazonaws.com/capacityType=SPOT`, and
+  alert if repeated Spot failures force sustained On-Demand usage.
 - Check GPU Operator ClusterPolicy status and validator pods.
 - Confirm GPU pods report `runtimeClassName: gvisor-nvproxy`; alert on native
   GPU pods unless they are explicitly approved compatibility workloads.

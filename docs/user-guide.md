@@ -115,8 +115,8 @@ Set `PUBLIC_IP` to override address discovery or
 - An EKS 1.36 control plane with a private endpoint and restricted public
   endpoint.
 - One Ubuntu 24.04 CPU node by default, with gVisor installed.
-- An Ubuntu 24.04 GPU node group with gVisor nvproxy and desired/minimum size
-  zero.
+- Ubuntu 24.04 Spot and On-Demand GPU node groups with gVisor nvproxy and
+  desired/minimum size zero. Spot is preferred and On-Demand is the fallback.
 - Cluster Autoscaler, NVIDIA GPU Operator, EBS CSI, and VPC CNI network policy.
 - An encrypted/versioned S3 bucket, IRSA role, and encrypted `gp3` storage.
 - CloudWatch control-plane logs and VPC flow logs.
@@ -136,6 +136,10 @@ Useful settings:
 | `gpu_min_size` | `0` | Permits zero idle GPU nodes |
 | `gpu_max_size` | `1` | Maximum automatically provisioned GPU nodes |
 | `gpu_node_instance_types` | `["g5.xlarge", "g4dn.xlarge", "g6.xlarge"]` | nvproxy-supported GPU EC2 types, ordered by preference |
+| `enable_gpu_spot_node_group` | `true` | Prefer a separate Spot GPU pool while retaining On-Demand fallback |
+| `gpu_spot_node_instance_types` | `["g5.xlarge", "g4dn.xlarge", "g6.xlarge"]` | Equivalent GPU types used to diversify Spot capacity |
+| `gpu_spot_max_size` | `1` | Maximum automatically provisioned Spot GPU nodes |
+| `gpu_spot_fallback_timeout` | `5m` | Time allowed for Spot provisioning before Cluster Autoscaler tries On-Demand |
 | `gpu_driver_version` | `590.48.01` | Driver ABI pinned to the gVisor release |
 | `enable_cluster_autoscaler` | `true` | Pod-driven node scaling |
 | `enable_sandbox_s3` | `true` | S3 and sandbox IRSA integration |
@@ -164,6 +168,17 @@ kubectl get runtimeclass gvisor gvisor-nvproxy
 kubectl get deployment cluster-autoscaler -n kube-system
 kubectl get pods -n gpu-operator
 ```
+
+For an unschedulable GPU pod, Cluster Autoscaler first scales
+`gvisor-eks-gpu-nvproxy-spot`. If no Spot node registers within the configured
+fallback timeout, it retries with `gvisor-eks-gpu-nvproxy`. EKS drains Spot
+nodes when EC2 sends an interruption notice; sandbox storage must remain on EBS
+or S3 because the pod and node filesystem can be interrupted.
+
+The regional EC2 **All G and VT Spot Instance Requests** quota must be at least
+4 vCPUs for one default `xlarge` GPU Spot node. Check quota code `L-3819A6DF`
+in Service Quotas before enabling the Spot group. The On-Demand group remains
+usable while a quota-increase request is pending.
 
 ## Use CPU sandboxes
 

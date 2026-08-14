@@ -19,8 +19,13 @@ output "gvisor_node_group_name" {
 }
 
 output "gpu_node_group_name" {
-  description = "Managed GPU node group configured for gVisor nvproxy workloads."
+  description = "On-Demand managed GPU node group used as the gVisor nvproxy fallback."
   value       = try(aws_eks_node_group.gpu[0].node_group_name, null)
+}
+
+output "gpu_spot_node_group_name" {
+  description = "Preferred Spot managed GPU node group configured for gVisor nvproxy workloads."
+  value       = try(aws_eks_node_group.gpu_spot[0].node_group_name, null)
 }
 
 output "gpu_runtime_class_name" {

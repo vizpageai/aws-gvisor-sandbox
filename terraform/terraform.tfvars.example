@@ -23,6 +23,12 @@ gpu_desired_size        = 0
 gpu_min_size            = 0
 gpu_max_size            = 1
 gpu_accelerator_label   = "nvidia-gpu"
+enable_gpu_spot_node_group = true
+gpu_spot_node_instance_types = ["g5.xlarge", "g4dn.xlarge", "g6.xlarge"]
+gpu_spot_desired_size      = 0
+gpu_spot_min_size          = 0
+gpu_spot_max_size          = 1
+gpu_spot_fallback_timeout  = "5m"
 gpu_operator_chart_version = "v26.3.3"
 gpu_driver_version         = "590.48.01"
 

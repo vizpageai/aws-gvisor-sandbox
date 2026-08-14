@@ -134,6 +134,52 @@ variable "gpu_max_size" {
   default     = 1
 }
 
+variable "enable_gpu_spot_node_group" {
+  description = "Create a preferred Spot GPU node group alongside the On-Demand fallback group."
+  type        = bool
+  default     = true
+}
+
+variable "gpu_spot_node_instance_types" {
+  description = "EC2 instance types for the Spot GPU node group. Multiple equivalent GPU types improve Spot availability."
+  type        = list(string)
+  default     = ["g5.xlarge", "g4dn.xlarge", "g6.xlarge"]
+
+  validation {
+    condition     = length(var.gpu_spot_node_instance_types) > 1
+    error_message = "gpu_spot_node_instance_types must contain at least two equivalent GPU instance types for Spot capacity diversification."
+  }
+}
+
+variable "gpu_spot_desired_size" {
+  description = "Desired Spot GPU node count."
+  type        = number
+  default     = 0
+}
+
+variable "gpu_spot_min_size" {
+  description = "Minimum Spot GPU node count."
+  type        = number
+  default     = 0
+}
+
+variable "gpu_spot_max_size" {
+  description = "Maximum Spot GPU node count."
+  type        = number
+  default     = 1
+}
+
+variable "gpu_spot_fallback_timeout" {
+  description = "How long Cluster Autoscaler waits for a Spot GPU node before trying the On-Demand GPU group."
+  type        = string
+  default     = "5m"
+
+  validation {
+    condition     = can(regex("^[1-9][0-9]*[smh]$", var.gpu_spot_fallback_timeout))
+    error_message = "gpu_spot_fallback_timeout must be a positive duration such as 5m."
+  }
+}
+
 variable "gpu_accelerator_label" {
   description = "Accelerator label applied to GPU nodes."
   type        = string
