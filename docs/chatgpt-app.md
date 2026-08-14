@@ -112,6 +112,24 @@ PyTorch to print the CUDA device name and multiply two CUDA matrices, then stop
 the sandbox while retaining storage.
 ```
 
+## Curated language environments
+
+Do not allow arbitrary Docker Hub repositories. Build the included curated
+images into private ECR and add only their immutable digests to the MCP image
+allowlists:
+
+- `Dockerfile.sandbox-polyglot`: Python 3.12/pip, C/C++ via GCC/G++, Rust
+  1.91/Cargo, and Node.js 24/npm.
+- `Dockerfile.sandbox-cuda-devel`: the same language toolchains plus PyTorch,
+  CUDA 12.8 development libraries, and `nvcc`; use only with
+  `create_gpu_sandbox` and gVisor nvproxy.
+
+Both Dockerfiles pin their upstream image indexes by SHA-256 digest. The final
+ECR images must also be referenced by digest in `GVISOR_APP_ALLOWED_IMAGES`
+and `GVISOR_APP_ALLOWED_GPU_IMAGES`. Language package installations made in
+the container layer are ephemeral; install project dependencies under
+`/workspace` when they must survive a stop/start cycle.
+
 ## Connect from ChatGPT
 
 1. In ChatGPT, open **Settings → Security and login** and enable developer mode.

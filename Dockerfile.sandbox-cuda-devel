@@ -1,0 +1,31 @@
+ARG NODE_BASE=public.ecr.aws/docker/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03
+ARG RUST_BASE=public.ecr.aws/docker/library/rust@sha256:8514999d4786ef12efe89239e86b3d0a021b94b9d35108c8efe6c79ca7dc1a65
+ARG CUDA_BASE=docker.io/pytorch/pytorch@sha256:3d614dfd422b7e43647491cbf07d6acc516c032fc49c594a94afdebd52552fb9
+
+FROM ${NODE_BASE} AS node
+FROM ${RUST_BASE} AS rust
+FROM ${CUDA_BASE}
+
+ENV PATH=/usr/local/cargo/bin:/usr/local/cuda/bin:/opt/conda/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --from=rust /usr/local/cargo /usr/local/cargo
+COPY --from=rust /usr/local/rustup /usr/local/rustup
+
+RUN set -eux; \
+    ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm; \
+    ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends build-essential ca-certificates git pkg-config; \
+    rm -rf /var/lib/apt/lists/*; \
+    python --version; pip --version; \
+    gcc --version; g++ --version; \
+    rustc --version; cargo --version; \
+    node --version; npm --version; \
+    nvcc --version
+
+WORKDIR /workspace
+CMD ["sh", "-lc", "trap 'exit 0' TERM INT; while true; do sleep 3600; done"]

@@ -7,6 +7,10 @@ phases:
   build:
     commands:
       - docker build --platform linux/amd64 --provenance=false --sbom=false --build-arg BASE_IMAGE=public.ecr.aws/docker/library/python:3.12-slim -f Dockerfile.chatgpt-app -t "$IMAGE_URI" .
+      - if [ -n "$POLYGLOT_IMAGE_URI" ]; then docker build --platform linux/amd64 --provenance=false --sbom=false -f Dockerfile.sandbox-polyglot -t "$POLYGLOT_IMAGE_URI" .; fi
+      - if [ -n "$CUDA_IMAGE_URI" ]; then docker build --platform linux/amd64 --provenance=false --sbom=false -f Dockerfile.sandbox-cuda-devel -t "$CUDA_IMAGE_URI" .; fi
   post_build:
     commands:
       - docker push "$IMAGE_URI"
+      - if [ -n "$POLYGLOT_IMAGE_URI" ]; then docker push "$POLYGLOT_IMAGE_URI"; fi
+      - if [ -n "$CUDA_IMAGE_URI" ]; then docker push "$CUDA_IMAGE_URI"; fi
