@@ -27,5 +27,13 @@ resource "helm_release" "gpu_operator" {
     value = "true"
   }
 
+  # GPU Operator 25.10+ no longer makes the NVIDIA runtime the default. NRI is
+  # the supported way to inject CDI devices into its management containers
+  # without changing the default runtime used by untrusted workloads.
+  set {
+    name  = "cdi.nriPluginEnabled"
+    value = "true"
+  }
+
   depends_on = [aws_eks_node_group.gpu]
 }
