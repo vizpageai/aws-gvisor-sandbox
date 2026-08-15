@@ -248,4 +248,5 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spec.env["CODEX_HOME"], "/workspace/.codex")
         self.assertEqual(spec.env["HOME"], "/workspace")
         self.assertEqual(spec.security_profile.value, "restricted")
+        self.assertRegex(spec.ebs.pvc_name, r"^cgpt-[0-9a-f]{16}-codex-codex$")
         self.assertFalse(platform.create.call_args.kwargs["wait"])

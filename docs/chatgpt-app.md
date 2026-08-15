@@ -106,7 +106,9 @@ for a single trusted tenant, not a public multi-tenant app.
 Production uses the `gvisor-gp3-encrypted` EBS CSI StorageClass. This is required
 for Codex because its refreshable login cache lives under `/workspace/.codex`.
 Existing unencrypted PVCs are not converted automatically; create a new Codex
-sandbox on the encrypted class. Set `GVISOR_APP_SANDBOX_SERVICE_ACCOUNT` only
+sandbox on the encrypted class. Codex uses a dedicated `<sandbox>-codex` PVC,
+so reusing an alias cannot silently attach a legacy language-sandbox volume.
+Set `GVISOR_APP_SANDBOX_SERVICE_ACCOUNT` only
 when a dedicated workload service account exists; generated-code pods do not
 need Kubernetes or S3 credentials.
 

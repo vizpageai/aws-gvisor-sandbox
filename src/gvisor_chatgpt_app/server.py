@@ -381,7 +381,9 @@ def create_app() -> FastMCP:
         """
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
+        internal_name = _sandbox_name(alias)
         image = _allowed_codex_image(os.getenv("GVISOR_APP_CODEX_IMAGE", DEFAULT_CODEX_IMAGE))
+        storage = _sandbox_storage(ebs_size_gib)
         spec = SandboxSpec(
             image=image,
             security_profile=security_profile,
@@ -392,11 +394,16 @@ def create_app() -> FastMCP:
                 "TERM": "xterm-256color",
                 "COLORTERM": "truecolor",
             },
-            ebs=_sandbox_storage(ebs_size_gib),
+            ebs=EBSBlockStorage(
+                size_gib=storage.size_gib,
+                storage_class_name=storage.storage_class_name,
+                mount_path=storage.mount_path,
+                pvc_name=f"{internal_name}-codex",
+            ),
             labels={**_sandbox_labels(), "gvisor-sandbox/environment": "codex"},
             ttl_seconds=int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400")),
         )
-        handle = _platform().create(_sandbox_name(alias), spec, start=start, wait=False)
+        handle = _platform().create(internal_name, spec, start=start, wait=False)
         return _status_payload(handle.status(), alias)
 
     @app.tool(title="Create GPU sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
