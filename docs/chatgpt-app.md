@@ -24,6 +24,12 @@ AWS gVisor tools for code execution and persistent artifacts.
   exposed.
 - Command execution accepts argv rather than a shell string. Python source,
   output, time, EBS size, and text artifact sizes are bounded.
+- Interactive commands run in tenant-local tmux PTYs. The MCP service performs
+  bounded attach/read/write operations, so MCP restarts do not own or sever the
+  terminal process. Each sandbox is limited to four sessions by default.
+- Codex uses device-code login and an EBS-backed `CODEX_HOME`. MCP file and S3
+  artifact tools explicitly reject `.codex/auth.json`, preventing credential
+  export through those interfaces.
 - Sandbox images are restricted by `GVISOR_APP_ALLOWED_IMAGES`; production
   deployments should list only reviewed, digest-pinned images.
 - GPU images use the separate `GVISOR_APP_ALLOWED_GPU_IMAGES` allowlist. GPU
@@ -43,7 +49,7 @@ reduces kernel attack surface but is not an absolute security boundary.
 python -m pip install -e ".[chatgpt-app]"
 $env:GVISOR_APP_RESOURCE_URL = "http://127.0.0.1:8000"
 $env:GVISOR_APP_DEV_TOKEN = "replace-with-a-long-random-development-token"
-$env:GVISOR_APP_STORAGE_CLASS = "gp2"
+$env:GVISOR_APP_STORAGE_CLASS = "gvisor-gp3-encrypted"
 $env:GVISOR_APP_S3_BUCKET = "your-sandbox-bucket"
 gvisor-chatgpt-app
 ```
@@ -80,8 +86,9 @@ Build and push the included container image, pin its ECR digest in
 `examples/chatgpt_app_k8s.yaml`, and apply it:
 
 ```bash
-docker build -f Dockerfile.chatgpt-app -t YOUR_REGISTRY/gvisor-chatgpt-app:0.1.0 .
-docker push YOUR_REGISTRY/gvisor-chatgpt-app:0.1.0
+docker build -f Dockerfile.chatgpt-app -t YOUR_REGISTRY/gvisor-chatgpt-app:0.6.0 .
+docker push YOUR_REGISTRY/gvisor-chatgpt-app:0.6.0
+kubectl apply -f examples/encrypted_gp3_storageclass.yaml
 kubectl apply -f examples/chatgpt_app_k8s.yaml
 ```
 
@@ -96,9 +103,12 @@ no S3 credentials, preventing generated code from bypassing server-enforced
 tenant prefixes. The repository's default shared sandbox IRSA role is suitable
 for a single trusted tenant, not a public multi-tenant app.
 
-`GVISOR_APP_STORAGE_CLASS` defaults to `gp2` for the current EKS deployment.
-Set `GVISOR_APP_SANDBOX_SERVICE_ACCOUNT` only when a dedicated workload service
-account exists; generated-code pods do not need Kubernetes or S3 credentials.
+Production uses the `gvisor-gp3-encrypted` EBS CSI StorageClass. This is required
+for Codex because its refreshable login cache lives under `/workspace/.codex`.
+Existing unencrypted PVCs are not converted automatically; create a new Codex
+sandbox on the encrypted class. Set `GVISOR_APP_SANDBOX_SERVICE_ACCOUNT` only
+when a dedicated workload service account exists; generated-code pods do not
+need Kubernetes or S3 credentials.
 
 ## GPU sandboxes
 
@@ -129,6 +139,9 @@ allowlists:
 - `Dockerfile.sandbox-cuda-devel`: the same language toolchains plus PyTorch,
   CUDA 12.8 development libraries, and `nvcc`; use only with
   `create_gpu_sandbox` and gVisor nvproxy.
+- `Dockerfile.sandbox-codex`: Node.js, a version-pinned official Codex CLI,
+  tmux, Git, OpenSSH client, curl, jq, and ripgrep. It remains a separate image
+  rather than replacing the language-specific Docker Hub environments.
 
 The production GPU tool defaults to the digest-pinned private ECR build of
 `Dockerfile.sandbox-cuda-devel`, so CUDA source can be compiled with `nvcc`
@@ -146,11 +159,40 @@ is required. It restores `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `SETGID`,
 Packages installed into the container root filesystem are lost when the pod is recreated;
 use a reviewed image or the EBS workspace for persistent dependencies.
 
-Both Dockerfiles pin their upstream image indexes by SHA-256 digest. The final
+All curated Dockerfiles pin their upstream image indexes by SHA-256 digest. The final
 ECR images must also be referenced by digest in `GVISOR_APP_ALLOWED_IMAGES`
-and `GVISOR_APP_ALLOWED_GPU_IMAGES`. Language package installations made in
+and the dedicated GPU/Codex allowlists. Language package installations made in
 the container layer are ephemeral; install project dependencies under
 `/workspace` when they must survive a stop/start cycle.
+
+## Interactive Codex sessions
+
+The production flow does not keep a Kubernetes exec WebSocket in MCP server
+memory. Instead, tmux owns the PTY inside the user's sandbox. This permits
+interactive input, control keys, resizing, full-screen applications, and
+reattachment after an MCP rollout. Sessions end when the sandbox pod is stopped;
+the workspace and Codex login cache remain on encrypted EBS.
+
+Recommended ChatGPT workflow:
+
+1. Call `create_codex_sandbox` with the default `restricted` profile, or choose
+   `developer` only if Codex needs `apt-get`.
+2. Poll `get_sandbox` until `ready` is true.
+3. Call `start_codex_device_login`. It runs `codex login --device-auth` in a PTY
+   and returns the official browser URL and one-time code.
+4. The user opens the URL and completes the browser flow. ChatGPT must never ask
+   for an API key, access token, or `auth.json` content.
+5. Call `read_terminal_session` until login completes, then
+   `get_codex_login_status`.
+6. Call `start_codex_session`, followed by `write_terminal_session` and
+   `read_terminal_session`. Use `resize_terminal_session` for full-screen UI and
+   `close_terminal_session` when finished.
+
+Terminal names are tenant-local and validated. Text input is limited to 64 KiB
+per call, output is bounded, control keys are allowlisted, terminal count is
+limited by `GVISOR_APP_MAX_TERMINALS`, and the sandbox TTL remains the ultimate
+session lifetime. The design deliberately exposes no public SSH port and accepts
+no shared OpenAI credential at the MCP boundary.
 
 ## Connect from ChatGPT
 

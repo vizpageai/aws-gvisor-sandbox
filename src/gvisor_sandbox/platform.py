@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from kubernetes.stream import stream
 
@@ -27,6 +27,7 @@ from .types import (
     SandboxStatus,
     SchedulingError,
     SecurityProfile,
+    TerminalStatus,
 )
 
 MANAGED_LABEL = "sandbox.platform/managed"
@@ -35,6 +36,8 @@ KIND_LABEL = "sandbox.platform/kind"
 SPEC_ANNOTATION = "sandbox.platform/spec"
 EXPIRES_ANNOTATION = "sandbox.platform/expires-at"
 DEVELOPER_CAPABILITIES = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETGID", "SETUID", "SETFCAP"]
+TERMINAL_KEY_NAMES = {"Enter", "Tab", "Escape", "BSpace", "Up", "Down", "Left", "Right", "C-c", "C-d", "C-z"}
+TMUX_SOCKET_NAME = "gvisor-mcp"
 
 
 class SandboxPlatform:
@@ -651,23 +654,217 @@ class SandboxHandle:
             timeout_seconds=timeout_seconds,
         )
 
+    @staticmethod
+    def _terminal_name(terminal: str) -> str:
+        normalized = terminal.strip().lower()
+        if not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]{0,28}[a-z0-9])?", normalized):
+            raise ValueError("terminal must be 1-30 lowercase letters, numbers, or hyphens")
+        return f"gvs-{normalized}"
+
+    @staticmethod
+    def _terminal_status(output: str) -> TerminalStatus:
+        name, created, command, columns, rows = output.rstrip("\r\n").split("\t", 4)
+        return TerminalStatus(
+            terminal=name.removeprefix("gvs-"),
+            created_at=int(created),
+            current_command=command,
+            columns=int(columns),
+            rows=int(rows),
+        )
+
+    @staticmethod
+    def _tmux(*arguments: str) -> list[str]:
+        return ["tmux", "-L", TMUX_SOCKET_NAME, *arguments]
+
+    def list_terminals(self, *, timeout_seconds: int = 30) -> list[TerminalStatus]:
+        result = self.run(
+            self._tmux(
+                "list-sessions",
+                "-F",
+                "#{session_name}\t#{session_created}\t#{pane_current_command}\t#{window_width}\t#{window_height}",
+            ),
+            timeout_seconds=timeout_seconds,
+        )
+        if not result.ok:
+            empty_server_messages = ("no server running", "no sessions", "error connecting", "no such file or directory")
+            if any(message in result.output.lower() for message in empty_server_messages):
+                return []
+            raise RuntimeError(result.output)
+        return [
+            self._terminal_status(line)
+            for line in result.output.splitlines()
+            if line.startswith("gvs-")
+        ]
+
+    def terminal_status(self, terminal: str, *, timeout_seconds: int = 30) -> TerminalStatus:
+        name = self._terminal_name(terminal)
+        result = self.run(
+            self._tmux(
+                "display-message",
+                "-p",
+                "-t",
+                name,
+                "#{session_name}\t#{session_created}\t#{pane_current_command}\t#{window_width}\t#{window_height}",
+            ),
+            timeout_seconds=timeout_seconds,
+        )
+        if not result.ok:
+            raise KeyError(f"terminal {terminal!r} is not running")
+        return self._terminal_status(result.output)
+
+    def start_terminal(
+        self,
+        terminal: str,
+        command: Sequence[str],
+        *,
+        working_dir: str = "/workspace",
+        columns: int = 120,
+        rows: int = 30,
+        history_lines: int = 5000,
+        max_sessions: int = 4,
+        timeout_seconds: int = 30,
+    ) -> TerminalStatus:
+        name = self._terminal_name(terminal)
+        if not command:
+            raise ValueError("terminal command cannot be empty")
+        if not PurePosixPath(working_dir).is_absolute():
+            raise ValueError("terminal working_dir must be absolute")
+        if not 40 <= columns <= 300 or not 10 <= rows <= 120:
+            raise ValueError("terminal size is outside the supported range")
+        if not 100 <= history_lines <= 20_000:
+            raise ValueError("terminal history_lines is outside the supported range")
+        probe = self.run(["tmux", "-V"], timeout_seconds=timeout_seconds)
+        if not probe.ok:
+            raise RuntimeError("tmux is not installed in this sandbox; use the codex environment")
+        if any(item.terminal == terminal.strip().lower() for item in self.list_terminals()):
+            raise ValueError(f"terminal {terminal!r} already exists")
+        if len(self.list_terminals()) >= max_sessions:
+            raise ValueError(f"sandbox already has the maximum of {max_sessions} terminal sessions")
+        shell_command = shlex.join(list(command))
+        script = (
+            f"{shell_command}; status=$?; "
+            "printf '\\n[process exited with status %s]\\n' \"$status\"; exec sh"
+        )
+        result = self.run(
+            self._tmux(
+                "new-session",
+                "-d",
+                "-s",
+                name,
+                "-x",
+                str(columns),
+                "-y",
+                str(rows),
+                "-c",
+                working_dir,
+                "sh",
+                "-c",
+                script,
+            ),
+            timeout_seconds=timeout_seconds,
+        )
+        if not result.ok:
+            raise RuntimeError(result.output)
+        history = self.run(
+            self._tmux("set-option", "-w", "-t", name, "history-limit", str(history_lines)),
+            timeout_seconds=timeout_seconds,
+        )
+        if not history.ok:
+            self.run(self._tmux("kill-session", "-t", name), timeout_seconds=timeout_seconds)
+            raise RuntimeError(history.output)
+        return self.terminal_status(terminal, timeout_seconds=timeout_seconds)
+
+    def read_terminal(self, terminal: str, *, lines: int = 500, timeout_seconds: int = 30) -> str:
+        name = self._terminal_name(terminal)
+        if not 1 <= lines <= 2000:
+            raise ValueError("lines must be between 1 and 2000")
+        result = self.run(
+            self._tmux("capture-pane", "-p", "-J", "-t", name, "-S", f"-{lines}"),
+            timeout_seconds=timeout_seconds,
+        )
+        if not result.ok:
+            raise KeyError(f"terminal {terminal!r} is not running")
+        return result.output
+
+    def write_terminal(
+        self,
+        terminal: str,
+        text: str = "",
+        *,
+        press_enter: bool = False,
+        key: str | None = None,
+        timeout_seconds: int = 30,
+    ) -> TerminalStatus:
+        name = self._terminal_name(terminal)
+        if len(text.encode("utf-8")) > 65_536:
+            raise ValueError("terminal input exceeds 64 KiB")
+        if key is not None and key not in TERMINAL_KEY_NAMES:
+            raise ValueError(f"unsupported terminal key; choose one of: {', '.join(sorted(TERMINAL_KEY_NAMES))}")
+        self.terminal_status(terminal, timeout_seconds=timeout_seconds)
+        if text:
+            buffer_name = f"input-{uuid.uuid4().hex}"
+            buffered = self.run(
+                self._tmux("set-buffer", "-b", buffer_name, "--", text),
+                timeout_seconds=timeout_seconds,
+            )
+            if not buffered.ok:
+                raise RuntimeError(buffered.output)
+            pasted = self.run(
+                self._tmux("paste-buffer", "-d", "-b", buffer_name, "-t", name),
+                timeout_seconds=timeout_seconds,
+            )
+            if not pasted.ok:
+                raise RuntimeError(pasted.output)
+        keys = [item for item in (key, "Enter" if press_enter else None) if item is not None]
+        if keys:
+            sent = self.run(self._tmux("send-keys", "-t", name, *keys), timeout_seconds=timeout_seconds)
+            if not sent.ok:
+                raise RuntimeError(sent.output)
+        return self.terminal_status(terminal, timeout_seconds=timeout_seconds)
+
+    def resize_terminal(
+        self, terminal: str, *, columns: int, rows: int, timeout_seconds: int = 30
+    ) -> TerminalStatus:
+        name = self._terminal_name(terminal)
+        if not 40 <= columns <= 300 or not 10 <= rows <= 120:
+            raise ValueError("terminal size is outside the supported range")
+        result = self.run(
+            self._tmux("resize-window", "-t", name, "-x", str(columns), "-y", str(rows)),
+            timeout_seconds=timeout_seconds,
+        )
+        if not result.ok:
+            raise KeyError(f"terminal {terminal!r} is not running")
+        return self.terminal_status(terminal, timeout_seconds=timeout_seconds)
+
+    def close_terminal(self, terminal: str, *, timeout_seconds: int = 30) -> str:
+        name = self._terminal_name(terminal)
+        output = self.read_terminal(terminal, timeout_seconds=timeout_seconds)
+        self.run(self._tmux("send-keys", "-t", name, "C-c"), timeout_seconds=timeout_seconds)
+        time.sleep(0.1)
+        result = self.run(self._tmux("kill-session", "-t", name), timeout_seconds=timeout_seconds)
+        if not result.ok:
+            raise RuntimeError(result.output)
+        return output
+
     def put_bytes(self, path: str, content: bytes, *, timeout_seconds: int = 300) -> None:
         encoded = base64.b64encode(content).decode("ascii")
-        code = (
-            "import base64, pathlib; "
-            f"p=pathlib.Path({path!r}); p.parent.mkdir(parents=True, exist_ok=True); "
-            f"p.write_bytes(base64.b64decode('{encoded}'))"
+        parent = str(PurePosixPath(path).parent)
+        script = (
+            f"umask 077; mkdir -p -- {shlex.quote(parent)}; "
+            f"printf %s {shlex.quote(encoded)} | base64 -d > {shlex.quote(path)}"
         )
-        result = self.run(["python", "-c", code], timeout_seconds=timeout_seconds)
+        result = self.run(["sh", "-c", script], timeout_seconds=timeout_seconds)
         if not result.ok:
             raise RuntimeError(result.output)
 
     def get_bytes(self, path: str, *, timeout_seconds: int = 300) -> bytes:
-        encoded = self.exec(
-            ["python", "-c", f"import base64, pathlib; print(base64.b64encode(pathlib.Path({path!r}).read_bytes()).decode())"],
+        result = self.run(
+            ["sh", "-c", f"base64 < {shlex.quote(path)}"],
             timeout_seconds=timeout_seconds,
         )
-        return base64.b64decode(encoded.strip())
+        if not result.ok:
+            raise RuntimeError(result.output)
+        return base64.b64decode(result.output.strip(), validate=True)
 
     def put_text(self, path: str, content: str, *, timeout_seconds: int = 300) -> None:
         self.put_bytes(path, content.encode("utf-8"), timeout_seconds=timeout_seconds)

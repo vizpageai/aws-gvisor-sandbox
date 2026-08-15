@@ -1,0 +1,28 @@
+ARG NODE_BASE=public.ecr.aws/docker/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03
+FROM ${NODE_BASE}
+
+ARG CODEX_VERSION=0.147.0
+
+ENV CODEX_HOME=/workspace/.codex \
+    HOME=/workspace \
+    TERM=xterm-256color \
+    COLORTERM=truecolor
+
+RUN set -eux; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        git \
+        jq \
+        openssh-client \
+        ripgrep \
+        tmux; \
+    npm install --global "@openai/codex@${CODEX_VERSION}"; \
+    npm cache clean --force; \
+    rm -rf /var/lib/apt/lists/*; \
+    codex --version; \
+    tmux -V
+
+WORKDIR /workspace
+CMD ["sh", "-c", "trap 'exit 0' TERM INT; while true; do sleep 3600; done"]

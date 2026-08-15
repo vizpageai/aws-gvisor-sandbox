@@ -40,6 +40,10 @@ class ChatGptAppTests(unittest.TestCase):
         self.assertEqual(server._workspace_path("reports/result.txt"), "/workspace/reports/result.txt")
         with self.assertRaises(ValueError):
             server._workspace_path("../secret")
+        with self.assertRaises(PermissionError):
+            server._workspace_path(".codex/auth.json")
+        with self.assertRaises(PermissionError):
+            server._workspace_path(".codex/auth.json.tmp")
 
     def test_alias_validation(self) -> None:
         self.assertEqual(server._safe_alias("valid-123"), "valid-123")
@@ -210,3 +214,31 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(platform.create.call_args.args[1].security_profile.value, "developer")
         self.assertFalse(platform.start.call_args.kwargs["wait"])
         self.assertFalse(platform.stop.call_args.kwargs["wait"])
+
+    async def test_codex_sandbox_uses_persistent_codex_home(self) -> None:
+        platform = MagicMock()
+        platform.create.return_value.status.return_value = self._status()
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {"GVISOR_APP_RESOURCE_URL": "https://sandbox.example", "GVISOR_APP_DEV_TOKEN": "secret"},
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_platform", return_value=platform),
+        ):
+            app = server.create_app()
+            await app.call_tool("create_codex_sandbox", {"sandbox": "codex"})
+
+        spec = platform.create.call_args.args[1]
+        self.assertEqual(spec.env["CODEX_HOME"], "/workspace/.codex")
+        self.assertEqual(spec.env["HOME"], "/workspace")
+        self.assertEqual(spec.security_profile.value, "restricted")
+        self.assertFalse(platform.create.call_args.kwargs["wait"])

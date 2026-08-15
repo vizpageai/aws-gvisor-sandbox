@@ -13,10 +13,11 @@ from .types import (
     SandboxStatus,
     SchedulingError,
     SecurityProfile,
+    TerminalStatus,
     UnsupportedConfiguration,
 )
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "AwsSandbox",
@@ -35,6 +36,7 @@ __all__ = [
     "SandboxSpec",
     "SandboxStatus",
     "SchedulingError",
+    "TerminalStatus",
     "UnsupportedConfiguration",
     "__version__",
 ]

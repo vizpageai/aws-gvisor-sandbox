@@ -1,6 +1,13 @@
 # Changelog
 
-## 0.5.0 - Unreleased
+## 0.6.0 - Unreleased
+
+- Added encrypted, persistent Codex sandboxes with official device-code login.
+- Added durable tmux-backed MCP terminal sessions with bounded read, write,
+  resize, control-key, list, and close operations.
+- Protected the Codex credential cache from MCP file and S3 artifact tools.
+
+## 0.5.0 - 2026-08-15
 
 - Run GPU sandboxes with gVisor nvproxy by default through a dedicated
   `gvisor-nvproxy` RuntimeClass.

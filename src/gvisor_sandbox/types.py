@@ -176,6 +176,17 @@ class CommandResult:
 
 
 @dataclass(frozen=True)
+class TerminalStatus:
+    """State for one durable PTY session hosted by tmux inside a sandbox."""
+
+    terminal: str
+    created_at: int
+    current_command: str
+    columns: int
+    rows: int
+
+
+@dataclass(frozen=True)
 class SandboxStatus:
     name: str
     namespace: str

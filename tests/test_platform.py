@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from gvisor_sandbox import (
     GPU,
+    CommandResult,
     EBSBlockStorage,
     RuntimeMode,
     S3ObjectStorage,
@@ -144,6 +145,58 @@ class AgentHandleTests(unittest.TestCase):
         self.assertEqual(result.output, "hello")
         self.assertEqual(result.exit_code, 7)
         self.assertFalse(result.ok)
+
+    def test_start_terminal_uses_detached_tmux_pty_and_bounded_history(self) -> None:
+        handle = SandboxHandle(SimpleNamespace(), "agent")
+        no_server = CommandResult(
+            output="error connecting to /tmp/tmux-0/gvisor-mcp (No such file or directory)", exit_code=1
+        )
+        status = "gvs-codex\t1700000000\tcodex\t120\t30"
+        responses = [
+            CommandResult(output="tmux 3.4", exit_code=0),
+            no_server,
+            no_server,
+            CommandResult(output="", exit_code=0),
+            CommandResult(output="", exit_code=0),
+            CommandResult(output=status, exit_code=0),
+        ]
+        with patch.object(handle, "run", side_effect=responses) as run_mock:
+            terminal = handle.start_terminal("codex", ["codex", "login", "--device-auth"])
+
+        self.assertEqual(terminal.terminal, "codex")
+        new_session = run_mock.call_args_list[3].args[0]
+        self.assertIn("new-session", new_session)
+        self.assertIn("-d", new_session)
+        self.assertIn("codex login --device-auth", new_session[-1])
+        history = run_mock.call_args_list[4].args[0]
+        self.assertEqual(history[-4:], ["-t", "gvs-codex", "history-limit", "5000"])
+
+    def test_terminal_input_is_passed_as_a_literal_tmux_buffer(self) -> None:
+        handle = SandboxHandle(SimpleNamespace(), "agent")
+        status = "gvs-shell\t1700000000\tsh\t120\t30"
+        responses = [
+            CommandResult(output=status, exit_code=0),
+            CommandResult(output="", exit_code=0),
+            CommandResult(output="", exit_code=0),
+            CommandResult(output="", exit_code=0),
+            CommandResult(output=status, exit_code=0),
+        ]
+        literal = "$(touch /tmp/not-executed); hello"
+        with patch.object(handle, "run", side_effect=responses) as run_mock:
+            handle.write_terminal("shell", literal, press_enter=True)
+
+        set_buffer = run_mock.call_args_list[1].args[0]
+        self.assertEqual(set_buffer[-2:], ["--", literal])
+        self.assertIn("paste-buffer", run_mock.call_args_list[2].args[0])
+        self.assertEqual(run_mock.call_args_list[3].args[0][-1], "Enter")
+
+    def test_workspace_transfer_does_not_require_python(self) -> None:
+        handle = SandboxHandle(SimpleNamespace(), "agent")
+        with patch.object(handle, "run", return_value=CommandResult(output="", exit_code=0)) as run_mock:
+            handle.put_bytes("/workspace/file.bin", b"hello")
+        command = run_mock.call_args.args[0]
+        self.assertEqual(command[:2], ["sh", "-c"])
+        self.assertIn("base64 -d", command[2])
 
 
 class CliParsingTests(unittest.TestCase):

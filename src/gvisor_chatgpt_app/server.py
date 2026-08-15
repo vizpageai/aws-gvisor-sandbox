@@ -5,6 +5,7 @@ import functools
 import hashlib
 import os
 import re
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from pathlib import PurePosixPath
@@ -20,7 +21,7 @@ from pydantic import AnyHttpUrl, TypeAdapter
 
 from gvisor_sandbox import GPU, ComputeResources, EBSBlockStorage, SandboxPlatform, SandboxSpec
 
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.6.0"
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
@@ -41,6 +42,22 @@ CPU_IMAGE_TAG_ALIASES = {
 }
 DEFAULT_CPU_IMAGE = CPU_IMAGE_ALIASES["python"]
 DEFAULT_GPU_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:c0002fce939def52def3d00a8bf9c3e9cd0d26f1ae89b215db64c50123b5dd2c"
+DEFAULT_CODEX_IMAGE = (
+    "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments:codex-0.147.0-amd64"
+)
+TERMINAL_KEYS = {
+    "enter": "Enter",
+    "tab": "Tab",
+    "escape": "Escape",
+    "backspace": "BSpace",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "ctrl-c": "C-c",
+    "ctrl-d": "C-d",
+    "ctrl-z": "C-z",
+}
 P = ParamSpec("P")
 R = TypeVar("R")
 
@@ -144,7 +161,10 @@ def _sandbox_name(alias: str) -> str:
 
 
 def _workspace_path(path: str) -> str:
-    candidate = PurePosixPath("/workspace") / path.lstrip("/")
+    relative = PurePosixPath(path.lstrip("/"))
+    if len(relative.parts) >= 2 and relative.parts[0] == ".codex" and relative.parts[1].startswith("auth.json"):
+        raise PermissionError("Codex credentials cannot be accessed through MCP file or artifact tools")
+    candidate = PurePosixPath("/workspace") / relative
     if ".." in candidate.parts or not str(candidate).startswith("/workspace/"):
         raise ValueError("path must stay within /workspace")
     return str(candidate)
@@ -189,12 +209,23 @@ def _allowed_gpu_image(image: str) -> str:
     return image
 
 
+def _allowed_codex_image(image: str) -> str:
+    allowed = {
+        value.strip()
+        for value in os.getenv("GVISOR_APP_ALLOWED_CODEX_IMAGES", DEFAULT_CODEX_IMAGE).split(",")
+        if value.strip()
+    }
+    if image not in allowed:
+        raise ValueError("Codex image is not allowed")
+    return image
+
+
 def _sandbox_storage(ebs_size_gib: int) -> EBSBlockStorage:
     if not 1 <= ebs_size_gib <= int(os.getenv("GVISOR_APP_MAX_EBS_GIB", "50")):
         raise ValueError("ebs_size_gib is outside the configured limit")
     return EBSBlockStorage(
         size_gib=ebs_size_gib,
-        storage_class_name=os.getenv("GVISOR_APP_STORAGE_CLASS", "gp2"),
+        storage_class_name=os.getenv("GVISOR_APP_STORAGE_CLASS", "gvisor-gp3-encrypted"),
     )
 
 
@@ -216,6 +247,30 @@ def _status_payload(status: Any, alias: str) -> dict[str, Any]:
     data["sandbox"] = alias
     data.pop("name", None)
     return data
+
+
+def _terminal_payload(status: Any, output: str | None = None) -> dict[str, Any]:
+    data = asdict(status)
+    if output is not None:
+        data["output"] = output[:MAX_OUTPUT_CHARS]
+        data["truncated"] = len(output) > MAX_OUTPUT_CHARS
+    return data
+
+
+def _prepare_codex(handle: Any) -> str:
+    script = (
+        "umask 077; mkdir -p /workspace/.codex; chmod 700 /workspace/.codex; "
+        "touch /workspace/.codex/config.toml; chmod 600 /workspace/.codex/config.toml; "
+        "grep -q '^cli_auth_credentials_store[[:space:]]*=' /workspace/.codex/config.toml || "
+        "printf '\\ncli_auth_credentials_store = \"file\"\\n' >> /workspace/.codex/config.toml"
+    )
+    prepared = handle.run(["sh", "-c", script], timeout_seconds=30)
+    if not prepared.ok:
+        raise RuntimeError(prepared.output)
+    version = handle.run(["codex", "--version"], timeout_seconds=30)
+    if not version.ok:
+        raise RuntimeError("Codex is not installed in this sandbox; create a codex sandbox first")
+    return version.output.strip()
 
 
 def _auth() -> tuple[TokenVerifier, AuthSettings]:
@@ -251,6 +306,8 @@ def create_app() -> FastMCP:
             "Use these tools when the user asks to run generated code or retain artifacts in their AWS sandbox. "
             "Create and lifecycle tools return promptly while Kubernetes completes work in the background. "
             "Poll get_sandbox until ready is true before running code. "
+            "For Codex, create a codex sandbox, use device-code login, and interact through durable terminal tools. "
+            "Never request, read, or transmit API keys or Codex auth.json credentials. "
             "Never delete persistent storage unless explicitly requested."
         ),
         token_verifier=verifier,
@@ -307,6 +364,39 @@ def create_app() -> FastMCP:
         handle = _platform().create(
             _sandbox_name(alias), spec, start=start, wait=False
         )
+        return _status_payload(handle.status(), alias)
+
+    @app.tool(title="Create Codex sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
+    def create_codex_sandbox(
+        sandbox: str,
+        security_profile: Literal["restricted", "developer"] = "restricted",
+        ebs_size_gib: int = 20,
+        start: bool = True,
+    ) -> dict[str, Any]:
+        """Create a Codex CLI and tmux-ready gVisor sandbox with encrypted persistent workspace storage.
+
+        The restricted profile is safest. Select developer only when Codex must install Debian system packages.
+        CODEX_HOME is stored under /workspace so device-login credentials survive a pod restart.
+        """
+        _require_scope(_write_scope())
+        alias = _safe_alias(sandbox)
+        image = _allowed_codex_image(os.getenv("GVISOR_APP_CODEX_IMAGE", DEFAULT_CODEX_IMAGE))
+        spec = SandboxSpec(
+            image=image,
+            security_profile=security_profile,
+            resources=ComputeResources(cpu="1", memory="2Gi", cpu_limit="2", memory_limit="4Gi"),
+            env={
+                "CODEX_HOME": "/workspace/.codex",
+                "HOME": "/workspace",
+                "TERM": "xterm-256color",
+                "COLORTERM": "truecolor",
+            },
+            ebs=_sandbox_storage(ebs_size_gib),
+            labels={**_sandbox_labels(), "gvisor-sandbox/environment": "codex"},
+            ttl_seconds=int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400")),
+        )
+        handle = _platform().create(_sandbox_name(alias), spec, start=start, wait=False)
         return _status_payload(handle.status(), alias)
 
     @app.tool(title="Create GPU sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
@@ -394,6 +484,161 @@ def create_app() -> FastMCP:
             "output": output[:MAX_OUTPUT_CHARS],
             "truncated": len(output) > MAX_OUTPUT_CHARS,
         }
+
+    @app.tool(title="List terminal sessions", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
+    def list_terminal_sessions(sandbox: str) -> dict[str, Any]:
+        """List durable interactive PTY sessions currently running inside one sandbox."""
+        _require_scope(_read_scope())
+        handle = _platform().sandbox(_sandbox_name(sandbox))
+        return {"terminals": [asdict(item) for item in handle.list_terminals()]}
+
+    @app.tool(title="Start terminal session", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
+    def start_terminal_session(
+        sandbox: str,
+        terminal: str,
+        argv: list[str],
+        columns: int = 120,
+        rows: int = 30,
+    ) -> dict[str, Any]:
+        """Start a durable tmux-backed PTY command. Use read/write terminal tools for subsequent interaction."""
+        _require_scope(_write_scope())
+        if not argv or len(argv) > 128 or any(len(item) > 8192 for item in argv):
+            raise ValueError("argv must contain 1-128 bounded arguments")
+        handle = _platform().sandbox(_sandbox_name(sandbox))
+        status = handle.start_terminal(
+            terminal,
+            argv,
+            columns=columns,
+            rows=rows,
+            max_sessions=int(os.getenv("GVISOR_APP_MAX_TERMINALS", "4")),
+        )
+        time.sleep(0.2)
+        return _terminal_payload(status, handle.read_terminal(terminal, lines=200))
+
+    @app.tool(title="Read terminal session", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
+    def read_terminal_session(sandbox: str, terminal: str, lines: int = 500) -> dict[str, Any]:
+        """Read the current screen and bounded scrollback from a durable interactive terminal."""
+        _require_scope(_read_scope())
+        handle = _platform().sandbox(_sandbox_name(sandbox))
+        return _terminal_payload(handle.terminal_status(terminal), handle.read_terminal(terminal, lines=lines))
+
+    @app.tool(title="Write terminal session", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
+    def write_terminal_session(
+        sandbox: str,
+        terminal: str,
+        text: str = "",
+        press_enter: bool = False,
+        key: Literal[
+            "enter",
+            "tab",
+            "escape",
+            "backspace",
+            "up",
+            "down",
+            "left",
+            "right",
+            "ctrl-c",
+            "ctrl-d",
+            "ctrl-z",
+        ]
+        | None = None,
+    ) -> dict[str, Any]:
+        """Send literal text and/or one allowlisted control key to a running terminal PTY."""
+        _require_scope(_write_scope())
+        if key == "enter" and press_enter:
+            raise ValueError("choose key=enter or press_enter, not both")
+        handle = _platform().sandbox(_sandbox_name(sandbox))
+        status = handle.write_terminal(
+            terminal,
+            text,
+            press_enter=press_enter,
+            key=None if key is None else TERMINAL_KEYS[key],
+        )
+        time.sleep(0.1)
+        return _terminal_payload(status, handle.read_terminal(terminal, lines=500))
+
+    @app.tool(title="Resize terminal session", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
+    def resize_terminal_session(sandbox: str, terminal: str, columns: int, rows: int) -> dict[str, Any]:
+        """Resize a terminal PTY for full-screen programs such as Codex, editors, and debuggers."""
+        _require_scope(_write_scope())
+        handle = _platform().sandbox(_sandbox_name(sandbox))
+        return _terminal_payload(handle.resize_terminal(terminal, columns=columns, rows=rows))
+
+    @app.tool(title="Close terminal session", annotations=DELETE, meta=write_auth, structured_output=True)
+    @_offload
+    def close_terminal_session(sandbox: str, terminal: str) -> dict[str, Any]:
+        """Interrupt the foreground process, capture final output, and remove one terminal session."""
+        _require_scope(_write_scope())
+        output = _platform().sandbox(_sandbox_name(sandbox)).close_terminal(terminal)
+        return {
+            "terminal": terminal,
+            "closed": True,
+            "output": output[:MAX_OUTPUT_CHARS],
+            "truncated": len(output) > MAX_OUTPUT_CHARS,
+        }
+
+    @app.tool(title="Start Codex device login", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
+    def start_codex_device_login(sandbox: str, terminal: str = "codex-login") -> dict[str, Any]:
+        """Start the official headless Codex device-code login and return its browser URL and one-time code.
+
+        Never ask the user for an API key or auth.json. After the user completes the browser flow, read this terminal
+        again and then call get_codex_login_status.
+        """
+        _require_scope(_write_scope())
+        handle = _platform().sandbox(_sandbox_name(sandbox))
+        version = _prepare_codex(handle)
+        status = handle.start_terminal(
+            terminal,
+            ["codex", "login", "--device-auth"],
+            max_sessions=int(os.getenv("GVISOR_APP_MAX_TERMINALS", "4")),
+        )
+        output = ""
+        for _ in range(20):
+            time.sleep(0.25)
+            output = handle.read_terminal(terminal, lines=200)
+            if "http://" in output or "https://" in output or "device code" in output.lower():
+                break
+        return {
+            **_terminal_payload(status, output),
+            "codex_version": version,
+            "credential_storage": "/workspace/.codex/auth.json (EBS; blocked from MCP file tools)",
+        }
+
+    @app.tool(title="Get Codex login status", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
+    def get_codex_login_status(sandbox: str) -> dict[str, Any]:
+        """Check whether Codex has a valid cached login without returning credentials."""
+        _require_scope(_read_scope())
+        result = _platform().sandbox(_sandbox_name(sandbox)).run(["codex", "login", "status"], timeout_seconds=30)
+        return {
+            "authenticated": result.ok,
+            "output": result.output[:MAX_OUTPUT_CHARS],
+            "truncated": len(result.output) > MAX_OUTPUT_CHARS,
+        }
+
+    @app.tool(title="Start interactive Codex", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
+    def start_codex_session(sandbox: str, terminal: str = "codex") -> dict[str, Any]:
+        """Start Codex in a durable PTY after device login; use terminal read/write tools to interact with it."""
+        _require_scope(_write_scope())
+        handle = _platform().sandbox(_sandbox_name(sandbox))
+        version = _prepare_codex(handle)
+        auth_status = handle.run(["codex", "login", "status"], timeout_seconds=30)
+        if not auth_status.ok:
+            raise PermissionError("Codex is not authenticated; run start_codex_device_login first")
+        status = handle.start_terminal(
+            terminal,
+            ["codex"],
+            max_sessions=int(os.getenv("GVISOR_APP_MAX_TERMINALS", "4")),
+        )
+        time.sleep(0.5)
+        return {**_terminal_payload(status, handle.read_terminal(terminal, lines=500)), "codex_version": version}
 
     @app.tool(title="Write workspace file", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
