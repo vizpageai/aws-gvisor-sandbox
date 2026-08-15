@@ -151,11 +151,15 @@ class AgentHandleTests(unittest.TestCase):
         no_server = CommandResult(
             output="error connecting to /tmp/tmux-0/gvisor-mcp (No such file or directory)", exit_code=1
         )
-        status = "gvs-codex\t1700000000\tcodex\t120\t30"
+        status = "gvs-codex|1700000000|codex|120|30"
         responses = [
             CommandResult(output="tmux 3.4", exit_code=0),
             no_server,
             no_server,
+            CommandResult(output="", exit_code=0),
+            CommandResult(output="", exit_code=0),
+            CommandResult(output=status, exit_code=0),
+            CommandResult(output="", exit_code=0),
             CommandResult(output="", exit_code=0),
             CommandResult(output="", exit_code=0),
             CommandResult(output=status, exit_code=0),
@@ -167,13 +171,15 @@ class AgentHandleTests(unittest.TestCase):
         new_session = run_mock.call_args_list[3].args[0]
         self.assertIn("new-session", new_session)
         self.assertIn("-d", new_session)
-        self.assertIn("codex login --device-auth", new_session[-1])
+        self.assertEqual(new_session[-1], "sh")
         history = run_mock.call_args_list[4].args[0]
         self.assertEqual(history[-4:], ["-t", "gvs-codex", "history-limit", "5000"])
+        set_buffer = run_mock.call_args_list[6].args[0]
+        self.assertEqual(set_buffer[-2:], ["--", "codex login --device-auth"])
 
     def test_terminal_input_is_passed_as_a_literal_tmux_buffer(self) -> None:
         handle = SandboxHandle(SimpleNamespace(), "agent")
-        status = "gvs-shell\t1700000000\tsh\t120\t30"
+        status = "gvs-shell|1700000000|sh|120|30"
         responses = [
             CommandResult(output=status, exit_code=0),
             CommandResult(output="", exit_code=0),

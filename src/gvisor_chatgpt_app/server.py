@@ -43,7 +43,7 @@ CPU_IMAGE_TAG_ALIASES = {
 DEFAULT_CPU_IMAGE = CPU_IMAGE_ALIASES["python"]
 DEFAULT_GPU_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:c0002fce939def52def3d00a8bf9c3e9cd0d26f1ae89b215db64c50123b5dd2c"
 DEFAULT_CODEX_IMAGE = (
-    "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments:codex-0.147.0-amd64"
+    "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:ca7ee2bcd059fbeac67d706502611a1a1754f5668973b2b2e0f6e3a04bb1350f"
 )
 TERMINAL_KEYS = {
     "enter": "Enter",

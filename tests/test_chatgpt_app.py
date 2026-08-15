@@ -82,6 +82,13 @@ class ChatGptAppTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server._allowed_gpu_image("untrusted/gpu:latest")
 
+    def test_codex_image_is_digest_pinned_and_separately_allowlisted(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIn("gvisor-sandbox-environments@sha256:", server.DEFAULT_CODEX_IMAGE)
+            self.assertEqual(server._allowed_codex_image(server.DEFAULT_CODEX_IMAGE), server.DEFAULT_CODEX_IMAGE)
+            with self.assertRaises(ValueError):
+                server._allowed_codex_image(server.CPU_IMAGE_ALIASES["node"])
+
     def test_sandbox_storage_limits_size(self) -> None:
         with patch.dict(os.environ, {"GVISOR_APP_MAX_EBS_GIB": "20", "GVISOR_APP_STORAGE_CLASS": "gp2"}):
             storage = server._sandbox_storage(20)

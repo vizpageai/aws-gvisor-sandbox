@@ -9,7 +9,7 @@ import shlex
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
@@ -663,7 +663,10 @@ class SandboxHandle:
 
     @staticmethod
     def _terminal_status(output: str) -> TerminalStatus:
-        name, created, command, columns, rows = output.rstrip("\r\n").split("\t", 4)
+        fields = output.rstrip("\r\n").split("|", 4)
+        if len(fields) != 5:
+            raise RuntimeError(f"unexpected tmux status output: {output!r}")
+        name, created, command, columns, rows = fields
         return TerminalStatus(
             terminal=name.removeprefix("gvs-"),
             created_at=int(created),
@@ -681,7 +684,7 @@ class SandboxHandle:
             self._tmux(
                 "list-sessions",
                 "-F",
-                "#{session_name}\t#{session_created}\t#{pane_current_command}\t#{window_width}\t#{window_height}",
+                "#{session_name}|#{session_created}|#{pane_current_command}|#{window_width}|#{window_height}",
             ),
             timeout_seconds=timeout_seconds,
         )
@@ -704,7 +707,7 @@ class SandboxHandle:
                 "-p",
                 "-t",
                 name,
-                "#{session_name}\t#{session_created}\t#{pane_current_command}\t#{window_width}\t#{window_height}",
+                "#{session_name}|#{session_created}|#{pane_current_command}|#{window_width}|#{window_height}",
             ),
             timeout_seconds=timeout_seconds,
         )
@@ -740,11 +743,6 @@ class SandboxHandle:
             raise ValueError(f"terminal {terminal!r} already exists")
         if len(self.list_terminals()) >= max_sessions:
             raise ValueError(f"sandbox already has the maximum of {max_sessions} terminal sessions")
-        shell_command = shlex.join(list(command))
-        script = (
-            f"{shell_command}; status=$?; "
-            "printf '\\n[process exited with status %s]\\n' \"$status\"; exec sh"
-        )
         result = self.run(
             self._tmux(
                 "new-session",
@@ -758,8 +756,6 @@ class SandboxHandle:
                 "-c",
                 working_dir,
                 "sh",
-                "-c",
-                script,
             ),
             timeout_seconds=timeout_seconds,
         )
@@ -772,7 +768,15 @@ class SandboxHandle:
         if not history.ok:
             self.run(self._tmux("kill-session", "-t", name), timeout_seconds=timeout_seconds)
             raise RuntimeError(history.output)
-        return self.terminal_status(terminal, timeout_seconds=timeout_seconds)
+        initial = self.terminal_status(terminal, timeout_seconds=timeout_seconds)
+        self._paste_terminal_text(name, shlex.join(list(command)), timeout_seconds=timeout_seconds)
+        sent = self.run(self._tmux("send-keys", "-t", name, "Enter"), timeout_seconds=timeout_seconds)
+        if not sent.ok:
+            raise RuntimeError(sent.output)
+        try:
+            return self.terminal_status(terminal, timeout_seconds=timeout_seconds)
+        except KeyError:
+            return replace(initial, current_command="", running=False)
 
     def read_terminal(self, terminal: str, *, lines: int = 500, timeout_seconds: int = 30) -> str:
         name = self._terminal_name(terminal)
@@ -800,27 +804,33 @@ class SandboxHandle:
             raise ValueError("terminal input exceeds 64 KiB")
         if key is not None and key not in TERMINAL_KEY_NAMES:
             raise ValueError(f"unsupported terminal key; choose one of: {', '.join(sorted(TERMINAL_KEY_NAMES))}")
-        self.terminal_status(terminal, timeout_seconds=timeout_seconds)
+        previous = self.terminal_status(terminal, timeout_seconds=timeout_seconds)
         if text:
-            buffer_name = f"input-{uuid.uuid4().hex}"
-            buffered = self.run(
-                self._tmux("set-buffer", "-b", buffer_name, "--", text),
-                timeout_seconds=timeout_seconds,
-            )
-            if not buffered.ok:
-                raise RuntimeError(buffered.output)
-            pasted = self.run(
-                self._tmux("paste-buffer", "-d", "-b", buffer_name, "-t", name),
-                timeout_seconds=timeout_seconds,
-            )
-            if not pasted.ok:
-                raise RuntimeError(pasted.output)
+            self._paste_terminal_text(name, text, timeout_seconds=timeout_seconds)
         keys = [item for item in (key, "Enter" if press_enter else None) if item is not None]
         if keys:
             sent = self.run(self._tmux("send-keys", "-t", name, *keys), timeout_seconds=timeout_seconds)
             if not sent.ok:
                 raise RuntimeError(sent.output)
-        return self.terminal_status(terminal, timeout_seconds=timeout_seconds)
+        try:
+            return self.terminal_status(terminal, timeout_seconds=timeout_seconds)
+        except KeyError:
+            return replace(previous, current_command="", running=False)
+
+    def _paste_terminal_text(self, name: str, text: str, *, timeout_seconds: int) -> None:
+        buffer_name = f"input-{uuid.uuid4().hex}"
+        buffered = self.run(
+            self._tmux("set-buffer", "-b", buffer_name, "--", text),
+            timeout_seconds=timeout_seconds,
+        )
+        if not buffered.ok:
+            raise RuntimeError(buffered.output)
+        pasted = self.run(
+            self._tmux("paste-buffer", "-d", "-b", buffer_name, "-t", name),
+            timeout_seconds=timeout_seconds,
+        )
+        if not pasted.ok:
+            raise RuntimeError(pasted.output)
 
     def resize_terminal(
         self, terminal: str, *, columns: int, rows: int, timeout_seconds: int = 30

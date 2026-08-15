@@ -184,6 +184,7 @@ class TerminalStatus:
     current_command: str
     columns: int
     rows: int
+    running: bool = True
 
 
 @dataclass(frozen=True)
