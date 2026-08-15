@@ -20,13 +20,14 @@ from pydantic import AnyHttpUrl, TypeAdapter
 
 from gvisor_sandbox import GPU, ComputeResources, EBSBlockStorage, SandboxPlatform, SandboxSpec
 
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 MAX_CODE_BYTES = 256_000
 MAX_TEXT_BYTES = 1_000_000
 MAX_OUTPUT_CHARS = 100_000
+DEFAULT_CPU_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:44ee224346f103405a09a3d7acaf6bd8c8b1bb86b2e33a8b9f0981aa7e911eda"
 DEFAULT_GPU_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:c0002fce939def52def3d00a8bf9c3e9cd0d26f1ae89b215db64c50123b5dd2c"
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -151,7 +152,7 @@ def _artifact_prefix(prefix: str) -> str:
 def _allowed_image(image: str) -> str:
     allowed = {
         value.strip()
-        for value in os.getenv("GVISOR_APP_ALLOWED_IMAGES", "python:3.12-slim").split(",")
+        for value in os.getenv("GVISOR_APP_ALLOWED_IMAGES", DEFAULT_CPU_IMAGE).split(",")
         if value.strip()
     }
     if image not in allowed:
@@ -268,11 +269,15 @@ def create_app() -> FastMCP:
     @_offload
     def create_sandbox(
         sandbox: str,
-        image: str = "python:3.12-slim",
+        image: str = DEFAULT_CPU_IMAGE,
         ebs_size_gib: int = 8,
         start: bool = True,
     ) -> dict[str, Any]:
-        """Begin creating a tenant-scoped CPU sandbox and return promptly. Poll get_sandbox until ready is true."""
+        """Create a CPU sandbox with Python, Node.js/npm, GCC/G++, and Rust/Cargo.
+
+        The curated, digest-pinned polyglot image is used by default. Creation returns promptly; poll get_sandbox
+        until ready is true before using run_command or run_python.
+        """
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
         spec = SandboxSpec(

@@ -20,6 +20,9 @@ COPY --from=rust /usr/local/rustup /usr/local/rustup
 RUN set -eux; \
     ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm; \
     ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx; \
+    ln -s /usr/local/cargo/bin/rustc /usr/local/bin/rustc; \
+    ln -s /usr/local/cargo/bin/cargo /usr/local/bin/cargo; \
+    ln -s /usr/local/cargo/bin/rustup /usr/local/bin/rustup; \
     apt-get update; \
     apt-get install -y --no-install-recommends build-essential ca-certificates git pkg-config; \
     rm -rf /var/lib/apt/lists/*; \

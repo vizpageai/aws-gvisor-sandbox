@@ -61,6 +61,11 @@ class ChatGptAppTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server._allowed_image("untrusted/image:latest")
 
+    def test_default_cpu_image_is_digest_pinned_polyglot(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIn("gvisor-sandbox-environments@sha256:", server.DEFAULT_CPU_IMAGE)
+            self.assertEqual(server._allowed_image(server.DEFAULT_CPU_IMAGE), server.DEFAULT_CPU_IMAGE)
+
     def test_gpu_image_allowlist(self) -> None:
         image = "pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime"
         with patch.dict(os.environ, {"GVISOR_APP_ALLOWED_GPU_IMAGES": image}):

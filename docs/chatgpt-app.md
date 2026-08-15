@@ -134,6 +134,10 @@ The production GPU tool defaults to the digest-pinned private ECR build of
 `Dockerfile.sandbox-cuda-devel`, so CUDA source can be compiled with `nvcc`
 without installing a compiler into each sandbox.
 
+The production CPU `create_sandbox` tool defaults to the digest-pinned private
+ECR build of `Dockerfile.sandbox-polyglot`, so Python, Node.js, C/C++, and Rust
+work without selecting a different image.
+
 Both Dockerfiles pin their upstream image indexes by SHA-256 digest. The final
 ECR images must also be referenced by digest in `GVISOR_APP_ALLOWED_IMAGES`
 and `GVISOR_APP_ALLOWED_GPU_IMAGES`. Language package installations made in
