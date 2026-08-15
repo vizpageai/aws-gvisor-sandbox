@@ -121,9 +121,10 @@ class AgentHandleTests(unittest.TestCase):
         handle = SandboxHandle(SimpleNamespace(), "agent")
         with (
             patch("gvisor_sandbox.platform.uuid.uuid4", return_value=SimpleNamespace(hex="abc")),
-            patch.object(handle, "exec", return_value="hello\n__SANDBOX_EXIT_abc__7\n"),
+            patch.object(handle, "exec", return_value="hello\n__SANDBOX_EXIT_abc__7\n") as exec_mock,
         ):
             result = handle.run(["sh", "-c", "exit 7"])
+        self.assertEqual(exec_mock.call_args.args[0][:2], ["sh", "-c"])
         self.assertEqual(result.output, "hello")
         self.assertEqual(result.exit_code, 7)
         self.assertFalse(result.ok)

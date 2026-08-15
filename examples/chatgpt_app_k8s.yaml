@@ -78,7 +78,7 @@ spec:
         - name: GVISOR_APP_STORAGE_CLASS
           value: gp2
         - name: GVISOR_APP_ALLOWED_IMAGES
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:44ee224346f103405a09a3d7acaf6bd8c8b1bb86b2e33a8b9f0981aa7e911eda
+          value: docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65,docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03,docker.io/library/gcc@sha256:3ae15afe768b06d0c0fe088d822ba5f8045c26630bdacc8d8e7713cf5d8e7289,docker.io/library/rust@sha256:f75071363e7f4771769d4cf81b1b7b290e607f4d4459e8731f6abdcee9982dc8
         - name: GVISOR_APP_GPU_ENABLED
           value: "true"
         - name: GVISOR_APP_GPU_TYPE

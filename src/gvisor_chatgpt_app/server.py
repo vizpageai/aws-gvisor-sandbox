@@ -20,14 +20,26 @@ from pydantic import AnyHttpUrl, TypeAdapter
 
 from gvisor_sandbox import GPU, ComputeResources, EBSBlockStorage, SandboxPlatform, SandboxSpec
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 MAX_CODE_BYTES = 256_000
 MAX_TEXT_BYTES = 1_000_000
 MAX_OUTPUT_CHARS = 100_000
-DEFAULT_CPU_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:44ee224346f103405a09a3d7acaf6bd8c8b1bb86b2e33a8b9f0981aa7e911eda"
+CPU_IMAGE_ALIASES = {
+    "python": "docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65",
+    "node": "docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03",
+    "cpp": "docker.io/library/gcc@sha256:3ae15afe768b06d0c0fe088d822ba5f8045c26630bdacc8d8e7713cf5d8e7289",
+    "rust": "docker.io/library/rust@sha256:f75071363e7f4771769d4cf81b1b7b290e607f4d4459e8731f6abdcee9982dc8",
+}
+CPU_IMAGE_TAG_ALIASES = {
+    "python:3.12-slim": "python",
+    "node:24-slim": "node",
+    "gcc:15.2.0": "cpp",
+    "rust:1.91-slim": "rust",
+}
+DEFAULT_CPU_IMAGE = CPU_IMAGE_ALIASES["python"]
 DEFAULT_GPU_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:c0002fce939def52def3d00a8bf9c3e9cd0d26f1ae89b215db64c50123b5dd2c"
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -150,14 +162,17 @@ def _artifact_prefix(prefix: str) -> str:
 
 
 def _allowed_image(image: str) -> str:
+    requested = image.strip().lower()
+    alias = CPU_IMAGE_TAG_ALIASES.get(requested, requested)
+    resolved = CPU_IMAGE_ALIASES.get(alias, image.strip())
     allowed = {
         value.strip()
-        for value in os.getenv("GVISOR_APP_ALLOWED_IMAGES", DEFAULT_CPU_IMAGE).split(",")
+        for value in os.getenv("GVISOR_APP_ALLOWED_IMAGES", ",".join(CPU_IMAGE_ALIASES.values())).split(",")
         if value.strip()
     }
-    if image not in allowed:
-        raise ValueError(f"image is not allowed; choose one of: {', '.join(sorted(allowed))}")
-    return image
+    if resolved not in allowed:
+        raise ValueError(f"image is not allowed; choose one of: {', '.join(CPU_IMAGE_ALIASES)}")
+    return resolved
 
 
 def _allowed_gpu_image(image: str) -> str:
@@ -269,14 +284,14 @@ def create_app() -> FastMCP:
     @_offload
     def create_sandbox(
         sandbox: str,
-        image: str = DEFAULT_CPU_IMAGE,
+        image: str = "python",
         ebs_size_gib: int = 8,
         start: bool = True,
     ) -> dict[str, Any]:
-        """Create a CPU sandbox with Python, Node.js/npm, GCC/G++, and Rust/Cargo.
+        """Create a CPU sandbox using one official language container from Docker Hub.
 
-        The curated, digest-pinned polyglot image is used by default. Creation returns promptly; poll get_sandbox
-        until ready is true before using run_command or run_python.
+        Set image to python (default), node, cpp, or rust. The service resolves these friendly names to reviewed,
+        digest-pinned official images. Creation returns promptly; poll get_sandbox until ready is true.
         """
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)

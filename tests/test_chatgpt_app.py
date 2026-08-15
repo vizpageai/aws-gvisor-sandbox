@@ -57,14 +57,19 @@ class ChatGptAppTests(unittest.TestCase):
 
     def test_image_allowlist(self) -> None:
         with patch.dict(os.environ, {"GVISOR_APP_ALLOWED_IMAGES": "python:3.12-slim,python:3.13-slim"}):
-            self.assertEqual(server._allowed_image("python:3.12-slim"), "python:3.12-slim")
+            self.assertEqual(server._allowed_image("python:3.13-slim"), "python:3.13-slim")
             with self.assertRaises(ValueError):
                 server._allowed_image("untrusted/image:latest")
 
-    def test_default_cpu_image_is_digest_pinned_polyglot(self) -> None:
+    def test_cpu_language_aliases_resolve_to_digest_pinned_official_images(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
-            self.assertIn("gvisor-sandbox-environments@sha256:", server.DEFAULT_CPU_IMAGE)
-            self.assertEqual(server._allowed_image(server.DEFAULT_CPU_IMAGE), server.DEFAULT_CPU_IMAGE)
+            for alias, image in server.CPU_IMAGE_ALIASES.items():
+                with self.subTest(alias=alias):
+                    self.assertIn("docker.io/library/", image)
+                    self.assertIn("@sha256:", image)
+                    self.assertEqual(server._allowed_image(alias), image)
+
+            self.assertEqual(server._allowed_image("node:24-slim"), server.CPU_IMAGE_ALIASES["node"])
 
     def test_gpu_image_allowlist(self) -> None:
         image = "pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime"

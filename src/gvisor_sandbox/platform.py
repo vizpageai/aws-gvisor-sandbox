@@ -629,7 +629,7 @@ class SandboxHandle:
         marker = f"__SANDBOX_EXIT_{uuid.uuid4().hex}__"
         shell_command = shlex.join(list(command))
         output = self.exec(
-            ["sh", "-lc", f"{shell_command}; code=$?; printf '\\n{marker}%s\\n' \"$code\""],
+            ["sh", "-c", f"{shell_command}; code=$?; printf '\\n{marker}%s\\n' \"$code\""],
             timeout_seconds=timeout_seconds,
         )
         before, separator, after = output.rpartition(marker)
