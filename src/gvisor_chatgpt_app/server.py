@@ -8,7 +8,7 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from pathlib import PurePosixPath
-from typing import Any, ParamSpec, TypeVar
+from typing import Any, Literal, ParamSpec, TypeVar
 
 import jwt
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -20,7 +20,7 @@ from pydantic import AnyHttpUrl, TypeAdapter
 
 from gvisor_sandbox import GPU, ComputeResources, EBSBlockStorage, SandboxPlatform, SandboxSpec
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
@@ -285,18 +285,21 @@ def create_app() -> FastMCP:
     def create_sandbox(
         sandbox: str,
         image: str = "python",
+        security_profile: Literal["restricted", "developer"] = "restricted",
         ebs_size_gib: int = 8,
         start: bool = True,
     ) -> dict[str, Any]:
         """Create a CPU sandbox using one official language container from Docker Hub.
 
-        Set image to python (default), node, cpp, or rust. The service resolves these friendly names to reviewed,
-        digest-pinned official images. Creation returns promptly; poll get_sandbox until ready is true.
+        Set image to python (default), node, cpp, or rust. Use restricted by default, or developer to permit apt-get
+        with a limited capability set. Runtime system-package installs are ephemeral. Creation returns promptly;
+        poll get_sandbox until ready is true.
         """
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
         spec = SandboxSpec(
             image=_allowed_image(image),
+            security_profile=security_profile,
             ebs=_sandbox_storage(ebs_size_gib),
             labels=_sandbox_labels(),
             ttl_seconds=int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400")),

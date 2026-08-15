@@ -139,6 +139,13 @@ Docker Hub images. Select `python`, `node`, `cpp`, or `rust`; only the selected
 language image is pulled for that sandbox. The private polyglot build is not in
 the production CPU allowlist.
 
+CPU sandboxes default to the `restricted` security profile, which drops every
+Linux capability. Select `developer` only when runtime system-package installation
+is required. It restores `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `SETGID`,
+`SETUID`, and `SETFCAP` inside gVisor while retaining `allowPrivilegeEscalation: false`.
+Packages installed into the container root filesystem are lost when the pod is recreated;
+use a reviewed image or the EBS workspace for persistent dependencies.
+
 Both Dockerfiles pin their upstream image indexes by SHA-256 digest. The final
 ECR images must also be referenced by digest in `GVISOR_APP_ALLOWED_IMAGES`
 and `GVISOR_APP_ALLOWED_GPU_IMAGES`. Language package installations made in

@@ -21,6 +21,13 @@ class RuntimeMode(str, Enum):
     NATIVE = "native"
 
 
+class SecurityProfile(str, Enum):
+    """Container privilege profile for code running inside a sandbox."""
+
+    RESTRICTED = "restricted"
+    DEVELOPER = "developer"
+
+
 @dataclass(frozen=True)
 class GPU:
     """Kubernetes GPU resource declaration.
@@ -127,6 +134,7 @@ class SandboxSpec:
 
     image: str = "python:3.12-slim"
     runtime: RuntimeMode | str = RuntimeMode.AUTO
+    security_profile: SecurityProfile | str = SecurityProfile.RESTRICTED
     gpu: GPU | None = None
     resources: ComputeResources = field(default_factory=ComputeResources)
     node_selector: dict[str, str] = field(default_factory=dict)
@@ -141,6 +149,7 @@ class SandboxSpec:
     def __post_init__(self) -> None:
         runtime = RuntimeMode(self.runtime)
         object.__setattr__(self, "runtime", runtime)
+        object.__setattr__(self, "security_profile", SecurityProfile(self.security_profile))
         if runtime == RuntimeMode.GVISOR and self.gpu is not None:
             raise UnsupportedConfiguration(
                 "runtime='gvisor' is CPU-only. Use runtime='auto' or "
@@ -175,6 +184,7 @@ class SandboxStatus:
     node_name: str | None
     runtime_class_name: str | None
     image: str
+    security_profile: SecurityProfile = SecurityProfile.RESTRICTED
     s3: S3ObjectStorage | None = None
     ebs: EBSBlockStorage | None = None
     gpu: GPU | None = None

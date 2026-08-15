@@ -11,6 +11,7 @@ from gvisor_sandbox import (
     S3ObjectStorage,
     SandboxPlatform,
     SandboxSpec,
+    SecurityProfile,
     UnsupportedConfiguration,
 )
 from gvisor_sandbox.cli import _key_values
@@ -34,6 +35,19 @@ class PlatformResourceTests(unittest.TestCase):
         self.assertFalse(pod_spec.automount_service_account_token)
         self.assertFalse(pod_spec.enable_service_links)
         self.assertEqual(pod_spec.termination_grace_period_seconds, 10)
+        self.assertEqual(pod_spec.containers[0].security_context.capabilities.drop, ["ALL"])
+        self.assertIsNone(pod_spec.containers[0].security_context.capabilities.add)
+
+    def test_developer_profile_adds_only_package_manager_capabilities(self) -> None:
+        deployment = self.platform._deployment(
+            "developer-agent", SandboxSpec(security_profile="developer"), replicas=1
+        )
+        capabilities = deployment.spec.template.spec.containers[0].security_context.capabilities
+        self.assertEqual(capabilities.drop, ["ALL"])
+        self.assertEqual(
+            capabilities.add,
+            ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETGID", "SETUID", "SETFCAP"],
+        )
 
     def test_job_has_server_side_deadline(self) -> None:
         job = self.platform._job(
@@ -94,6 +108,7 @@ class PlatformResourceTests(unittest.TestCase):
     def test_spec_annotation_round_trips(self) -> None:
         original = SandboxSpec(
             runtime="native",
+            security_profile="developer",
             gpu=GPU.from_type("nvidia-tesla-t4"),
             s3=S3ObjectStorage.from_uri("s3://bucket/prefix"),
             ebs=EBSBlockStorage(size_gib=12),
@@ -101,6 +116,7 @@ class PlatformResourceTests(unittest.TestCase):
         )
         restored = self.platform._stored_spec(self.platform._annotations(original))
         self.assertEqual(restored, original)
+        self.assertEqual(restored.security_profile, SecurityProfile.DEVELOPER)
 
     def test_reserved_labels_cannot_be_overridden(self) -> None:
         labels = self.platform._labels("safe", "sandbox", {"sandbox.platform/name": "bad"})

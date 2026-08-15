@@ -12,6 +12,7 @@ from .types import (
     SandboxSpec,
     SandboxStatus,
     SchedulingError,
+    SecurityProfile,
     UnsupportedConfiguration,
 )
 
@@ -27,6 +28,7 @@ __all__ = [
     "JobHandle",
     "RunResult",
     "RuntimeMode",
+    "SecurityProfile",
     "S3ObjectStorage",
     "SandboxHandle",
     "SandboxPlatform",

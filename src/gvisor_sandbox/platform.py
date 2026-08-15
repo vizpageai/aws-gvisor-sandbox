@@ -26,6 +26,7 @@ from .types import (
     SandboxSpec,
     SandboxStatus,
     SchedulingError,
+    SecurityProfile,
 )
 
 MANAGED_LABEL = "sandbox.platform/managed"
@@ -33,6 +34,7 @@ NAME_LABEL = "sandbox.platform/name"
 KIND_LABEL = "sandbox.platform/kind"
 SPEC_ANNOTATION = "sandbox.platform/spec"
 EXPIRES_ANNOTATION = "sandbox.platform/expires-at"
+DEVELOPER_CAPABILITIES = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETGID", "SETUID", "SETFCAP"]
 
 
 class SandboxPlatform:
@@ -120,6 +122,7 @@ class SandboxPlatform:
             node_name=None if pod is None else pod.spec.node_name,
             runtime_class_name=self._runtime_class(stored_spec),
             image=stored_spec.image,
+            security_profile=SecurityProfile(stored_spec.security_profile),
             s3=stored_spec.s3,
             ebs=stored_spec.ebs,
             gpu=stored_spec.gpu,
@@ -361,7 +364,10 @@ class SandboxPlatform:
             working_dir=spec.working_dir or (spec.ebs.mount_path if spec.ebs else None),
             security_context=client.V1SecurityContext(
                 allow_privilege_escalation=False,
-                capabilities=client.V1Capabilities(drop=["ALL"]),
+                capabilities=client.V1Capabilities(
+                    drop=["ALL"],
+                    add=DEVELOPER_CAPABILITIES if spec.security_profile == SecurityProfile.DEVELOPER else None,
+                ),
             ),
         )
         return client.V1PodSpec(
@@ -505,6 +511,7 @@ class SandboxPlatform:
     def _spec_payload(spec: SandboxSpec) -> dict:
         payload = asdict(spec)
         payload["runtime"] = RuntimeMode(spec.runtime).value
+        payload["security_profile"] = SecurityProfile(spec.security_profile).value
         return payload
 
     @staticmethod

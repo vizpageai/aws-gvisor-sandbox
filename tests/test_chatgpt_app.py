@@ -202,10 +202,11 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
             patch.object(server, "_platform", return_value=platform),
         ):
             app = server.create_app()
-            await app.call_tool("create_sandbox", {"sandbox": "test"})
+            await app.call_tool("create_sandbox", {"sandbox": "test", "security_profile": "developer"})
             await app.call_tool("start_sandbox", {"sandbox": "test"})
             await app.call_tool("stop_sandbox", {"sandbox": "test"})
 
         self.assertFalse(platform.create.call_args.kwargs["wait"])
+        self.assertEqual(platform.create.call_args.args[1].security_profile.value, "developer")
         self.assertFalse(platform.start.call_args.kwargs["wait"])
         self.assertFalse(platform.stop.call_args.kwargs["wait"])
