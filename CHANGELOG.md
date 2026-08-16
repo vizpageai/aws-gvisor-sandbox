@@ -6,6 +6,8 @@
 - Added durable tmux-backed MCP terminal sessions with bounded read, write,
   resize, control-key, list, and close operations.
 - Protected the Codex credential cache from MCP file and S3 artifact tools.
+- Fixed workspace-to-S3 uploads for files whose POSIX base64 output wraps
+  across multiple lines.
 
 ## 0.5.0 - 2026-08-15
 

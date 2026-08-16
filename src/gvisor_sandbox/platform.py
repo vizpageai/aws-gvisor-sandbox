@@ -874,7 +874,11 @@ class SandboxHandle:
         )
         if not result.ok:
             raise RuntimeError(result.output)
-        return base64.b64decode(result.output.strip(), validate=True)
+        # POSIX base64 implementations commonly wrap output at 76 columns.
+        # Remove ASCII whitespace introduced by wrapping, then retain strict
+        # validation so warnings or other unexpected command output still fail.
+        encoded = "".join(result.output.split())
+        return base64.b64decode(encoded, validate=True)
 
     def put_text(self, path: str, content: str, *, timeout_seconds: int = 300) -> None:
         self.put_bytes(path, content.encode("utf-8"), timeout_seconds=timeout_seconds)

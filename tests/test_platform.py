@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -203,6 +204,22 @@ class AgentHandleTests(unittest.TestCase):
         command = run_mock.call_args.args[0]
         self.assertEqual(command[:2], ["sh", "-c"])
         self.assertIn("base64 -d", command[2])
+
+    def test_workspace_download_accepts_wrapped_base64_output(self) -> None:
+        handle = SandboxHandle(SimpleNamespace(), "agent")
+        content = bytes(range(256))
+        encoded = base64.b64encode(content).decode("ascii")
+        wrapped = "\r\n".join(encoded[index : index + 76] for index in range(0, len(encoded), 76)) + "\n"
+        with patch.object(handle, "run", return_value=CommandResult(output=wrapped, exit_code=0)):
+            self.assertEqual(handle.get_bytes("/workspace/file.bin"), content)
+
+    def test_workspace_download_rejects_non_base64_output(self) -> None:
+        handle = SandboxHandle(SimpleNamespace(), "agent")
+        with (
+            patch.object(handle, "run", return_value=CommandResult(output="warning: denied\n", exit_code=0)),
+            self.assertRaises(ValueError),
+        ):
+            handle.get_bytes("/workspace/file.bin")
 
 
 class CliParsingTests(unittest.TestCase):
