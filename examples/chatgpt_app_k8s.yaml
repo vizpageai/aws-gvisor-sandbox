@@ -75,6 +75,17 @@ spec:
           value: https://sandbox.vizpageai.com/mcp
         - name: GVISOR_APP_S3_BUCKET
           value: gvisor-chatgpt-artifacts-045064753427-us-east-1
+        - name: GVISOR_APP_PUBLIC_SITE_BUCKET
+          value: gvisor-chatgpt-sites-045064753427-us-east-1
+        - name: GVISOR_APP_CLOUDFRONT_DOMAIN
+          value: dqr8e5esvkyjm.cloudfront.net
+        - name: GVISOR_APP_STORAGE_SIGNING_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: gvisor-chatgpt-app-secrets
+              key: storage-signing-secret
+        - name: GVISOR_APP_SANDBOX_STORAGE_ENDPOINT
+          value: http://gvisor-chatgpt-storage:8000/storage/v1
         - name: GVISOR_APP_STORAGE_CLASS
           value: gvisor-gp3-encrypted
         - name: GVISOR_APP_ALLOWED_IMAGES
@@ -112,6 +123,20 @@ spec:
           limits:
             cpu: "1"
             memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gvisor-chatgpt-storage
+  namespace: default
+spec:
+  type: ClusterIP
+  selector:
+    app: gvisor-chatgpt-app
+  ports:
+  - name: storage-http
+    port: 8000
+    targetPort: 8000
 ---
 apiVersion: v1
 kind: Service

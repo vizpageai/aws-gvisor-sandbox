@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from mcp.server.auth.provider import AccessToken
+from starlette.testclient import TestClient
 
 from gvisor_chatgpt_app import server
 from gvisor_sandbox import SandboxStatus
@@ -36,6 +37,37 @@ class ChatGptAppTests(unittest.TestCase):
         get_token.return_value = self.token
         self.assertRegex(server._s3_prefix("demo"), r"^users/[0-9a-f]{16}/sandboxes/demo$")
 
+    def test_internal_sandbox_prefix_and_gateway_tokens_are_scoped(self) -> None:
+        first = "cgpt-0123456789abcdef-demo"
+        second = "cgpt-0123456789abcdef-other"
+        with patch.dict(os.environ, {"GVISOR_APP_STORAGE_SIGNING_SECRET": "s" * 32}):
+            token = server._storage_token(first)
+            self.assertEqual(server._internal_s3_prefix(first), "users/0123456789abcdef/sandboxes/demo")
+            self.assertTrue(server._storage_request_allowed(first, f"Bearer {token}"))
+            self.assertFalse(server._storage_request_allowed(second, f"Bearer {token}"))
+            self.assertFalse(server._storage_request_allowed(first, None))
+        with self.assertRaises(ValueError):
+            server._internal_s3_prefix("unscoped-sandbox")
+
+    @patch("gvisor_chatgpt_app.server.get_access_token")
+    def test_sandbox_storage_environment_contains_no_aws_credentials(self, get_token) -> None:
+        get_token.return_value = self.token
+        with patch.dict(
+            os.environ,
+            {
+                "GVISOR_APP_S3_BUCKET": "artifacts",
+                "GVISOR_APP_STORAGE_SIGNING_SECRET": "s" * 32,
+                "GVISOR_APP_SANDBOX_STORAGE_ENDPOINT": "http://storage/storage/v1",
+            },
+            clear=True,
+        ):
+            env = server._sandbox_s3_env("demo")
+        self.assertEqual(env["SANDBOX_S3_URI"], "s3://artifacts/users/c2adeaed6ed66c8b/sandboxes/demo")
+        self.assertIn("/cgpt-c2adeaed6ed66c8b-demo/objects", env["SANDBOX_STORAGE_ENDPOINT"])
+        self.assertIn("SANDBOX_STORAGE_TOKEN", env)
+        self.assertNotIn("AWS_ACCESS_KEY_ID", env)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
+
     def test_workspace_path_blocks_traversal(self) -> None:
         self.assertEqual(server._workspace_path("reports/result.txt"), "/workspace/reports/result.txt")
         with self.assertRaises(ValueError):
@@ -58,6 +90,49 @@ class ChatGptAppTests(unittest.TestCase):
         for invalid in ("../other-user", "/absolute"):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 server._artifact_prefix(invalid)
+
+    def test_content_types_are_inferred_and_headers_are_validated(self) -> None:
+        self.assertEqual(server._content_type("site/index.html"), "text/html")
+        self.assertEqual(server._content_type("asset.unknown-extension"), "application/octet-stream")
+        with self.assertRaises(ValueError):
+            server._content_type("index.html", "text/html\r\nX-Evil: true")
+
+    def test_sandbox_gateway_put_is_token_and_prefix_scoped(self) -> None:
+        s3 = MagicMock()
+        sandbox_name = "cgpt-0123456789abcdef-demo"
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example/mcp",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_S3_BUCKET": "artifacts",
+                    "GVISOR_APP_STORAGE_SIGNING_SECRET": "s" * 32,
+                },
+                clear=True,
+            ),
+            patch.object(server, "_s3_client", return_value=s3),
+        ):
+            app = server.create_app()
+            token = server._storage_token(sandbox_name)
+            with TestClient(app.streamable_http_app()) as client:
+                unauthorized = client.put(
+                    f"/storage/v1/{sandbox_name}/objects/site/index.html",
+                    content=b"denied",
+                )
+                uploaded = client.put(
+                    f"/storage/v1/{sandbox_name}/objects/site/index.html",
+                    headers={"Authorization": f"Bearer {token}", "Content-Type": "text/html"},
+                    content=b"<h1>Hello</h1>",
+                )
+
+        self.assertEqual(unauthorized.status_code, 401)
+        self.assertEqual(uploaded.status_code, 200)
+        self.assertEqual(
+            s3.put_object.call_args.kwargs["Key"],
+            "users/0123456789abcdef/sandboxes/demo/site/index.html",
+        )
+        self.assertNotIn("AWS_ACCESS_KEY_ID", s3.put_object.call_args.kwargs)
 
     def test_image_allowlist(self) -> None:
         with patch.dict(os.environ, {"GVISOR_APP_ALLOWED_IMAGES": "python:3.12-slim,python:3.13-slim"}):
@@ -221,6 +296,121 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(platform.create.call_args.args[1].security_profile.value, "developer")
         self.assertFalse(platform.start.call_args.kwargs["wait"])
         self.assertFalse(platform.stop.call_args.kwargs["wait"])
+
+    async def test_new_sandbox_automatically_receives_scoped_s3_gateway(self) -> None:
+        platform = MagicMock()
+        platform.create.return_value.status.return_value = self._status()
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_S3_BUCKET": "artifacts",
+                    "GVISOR_APP_STORAGE_SIGNING_SECRET": "s" * 32,
+                },
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_platform", return_value=platform),
+        ):
+            app = server.create_app()
+            await app.call_tool("create_sandbox", {"sandbox": "stored"})
+
+        env = platform.create.call_args.args[1].env
+        self.assertEqual(env["SANDBOX_S3_BUCKET"], "artifacts")
+        self.assertRegex(env["SANDBOX_S3_PREFIX"], r"^users/[0-9a-f]{16}/sandboxes/stored$")
+        self.assertIn("SANDBOX_STORAGE_TOKEN", env)
+
+    async def test_chatgpt_can_write_sign_and_publish_s3_site(self) -> None:
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        s3 = MagicMock()
+        s3.generate_presigned_url.return_value = "https://signed.example/index.html"
+        s3.list_objects_v2.return_value = {
+            "Contents": [
+                {"Key": "users/c2adeaed6ed66c8b/sandboxes/demo/site/index.html", "ETag": '"a"', "Size": 20},
+                {"Key": "users/c2adeaed6ed66c8b/sandboxes/demo/site/app.js", "ETag": '"b"', "Size": 10},
+            ],
+            "IsTruncated": False,
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_S3_BUCKET": "private-artifacts",
+                    "GVISOR_APP_PUBLIC_SITE_BUCKET": "public-origin",
+                    "GVISOR_APP_CLOUDFRONT_DOMAIN": "sites.example.cloudfront.net",
+                    "GVISOR_APP_STORAGE_SIGNING_SECRET": "s" * 32,
+                },
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_s3_client", return_value=s3),
+        ):
+            app = server.create_app()
+            await app.call_tool(
+                "write_s3_text_artifact",
+                {"sandbox": "demo", "artifact_key": "site/index.html", "content": "<h1>Hello</h1>"},
+            )
+            await app.call_tool(
+                "create_private_s3_url",
+                {"sandbox": "demo", "artifact_key": "site/index.html", "expires_seconds": 300},
+            )
+            await app.call_tool(
+                "publish_static_website",
+                {"sandbox": "demo", "source_prefix": "site", "site": "demo-site"},
+            )
+
+        put = s3.put_object.call_args.kwargs
+        self.assertEqual(put["Bucket"], "private-artifacts")
+        self.assertEqual(put["ContentType"], "text/html")
+        self.assertEqual(s3.copy_object.call_count, 2)
+        for call in s3.copy_object.call_args_list:
+            self.assertEqual(call.kwargs["Bucket"], "public-origin")
+            self.assertRegex(call.kwargs["Key"], r"^sites/c2adeaed6ed66c8b/demo-site/[0-9a-f]{16}/")
+
+    async def test_empty_s3_list_prefix_is_slash_delimited(self) -> None:
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        s3 = MagicMock()
+        s3.list_objects_v2.return_value = {"Contents": []}
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_S3_BUCKET": "artifacts",
+                },
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_s3_client", return_value=s3),
+        ):
+            app = server.create_app()
+            await app.call_tool("list_s3_artifacts", {"sandbox": "demo"})
+
+        self.assertRegex(s3.list_objects_v2.call_args.kwargs["Prefix"], r"/sandboxes/demo/$")
 
     async def test_codex_sandbox_uses_persistent_codex_home(self) -> None:
         platform = MagicMock()

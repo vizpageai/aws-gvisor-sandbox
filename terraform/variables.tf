@@ -245,6 +245,35 @@ variable "sandbox_s3_bucket_name" {
   default     = null
 }
 
+variable "enable_chatgpt_static_sites" {
+  description = "Create a private S3 origin and CloudFront distribution for explicitly published ChatGPT static sites."
+  type        = bool
+  default     = false
+}
+
+variable "chatgpt_artifact_bucket_name" {
+  description = "Existing private ChatGPT artifact bucket read by the MCP publisher. Required when static sites are enabled."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = !var.enable_chatgpt_static_sites || (var.chatgpt_artifact_bucket_name != null && var.chatgpt_artifact_bucket_name != "")
+    error_message = "chatgpt_artifact_bucket_name is required when enable_chatgpt_static_sites is true."
+  }
+}
+
+variable "chatgpt_static_site_bucket_name" {
+  description = "Optional dedicated private S3 origin bucket for public static-site releases."
+  type        = string
+  default     = null
+}
+
+variable "chatgpt_app_iam_role_name" {
+  description = "Existing IAM role assumed by the ChatGPT MCP application."
+  type        = string
+  default     = "gvisor-chatgpt-app"
+}
+
 variable "enable_ebs_csi" {
   description = "Install the AWS EBS CSI driver add-on and create a gp3 StorageClass for sandbox block storage."
   type        = bool

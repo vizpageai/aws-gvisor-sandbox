@@ -104,6 +104,40 @@ class SandboxPlatform:
         self._apps_api().read_namespaced_deployment(self._validate_name(name), self.namespace)
         return SandboxHandle(self, name)
 
+    def update_env(self, name: str, values: Mapping[str, str]) -> SandboxHandle:
+        """Update a reusable sandbox's durable environment and pod template."""
+
+        name = self._validate_name(name)
+        apps = self._apps_api()
+        deployment = apps.read_namespaced_deployment(name, self.namespace)
+        annotations = dict(deployment.metadata.annotations or {})
+        spec = self._stored_spec(annotations)
+        spec.env.update(values)
+        annotations[SPEC_ANNOTATION] = json.dumps(self._spec_payload(spec), separators=(",", ":"))
+        current_env = {
+            item.name: item.value
+            for item in (deployment.spec.template.spec.containers[0].env or [])
+            if item.value is not None
+        }
+        current_env.update(values)
+        body = {
+            "metadata": {"annotations": annotations},
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "sandbox",
+                                "env": [{"name": key, "value": value} for key, value in sorted(current_env.items())],
+                            }
+                        ]
+                    }
+                }
+            },
+        }
+        apps.patch_namespaced_deployment(name, self.namespace, body)
+        return SandboxHandle(self, name)
+
     def list(self) -> list[SandboxStatus]:
         deployments = self._apps_api().list_namespaced_deployment(
             self.namespace,

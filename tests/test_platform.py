@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from gvisor_sandbox import (
     GPU,
@@ -119,6 +119,20 @@ class PlatformResourceTests(unittest.TestCase):
         restored = self.platform._stored_spec(self.platform._annotations(original))
         self.assertEqual(restored, original)
         self.assertEqual(restored.security_profile, SecurityProfile.DEVELOPER)
+
+    def test_update_env_persists_spec_and_rolls_pod_template(self) -> None:
+        deployment = self.platform._deployment("stored-agent", SandboxSpec(env={"OLD": "1"}), replicas=0)
+        apps = MagicMock()
+        apps.read_namespaced_deployment.return_value = deployment
+        with patch.object(self.platform, "_apps_api", return_value=apps):
+            self.platform.update_env("stored-agent", {"SANDBOX_STORAGE_TOKEN": "scoped", "NEW": "2"})
+
+        body = apps.patch_namespaced_deployment.call_args.args[2]
+        stored = self.platform._stored_spec(body["metadata"]["annotations"])
+        self.assertEqual(stored.env["OLD"], "1")
+        self.assertEqual(stored.env["NEW"], "2")
+        env = {item["name"]: item["value"] for item in body["spec"]["template"]["spec"]["containers"][0]["env"]}
+        self.assertEqual(env["SANDBOX_STORAGE_TOKEN"], "scoped")
 
     def test_reserved_labels_cannot_be_overridden(self) -> None:
         labels = self.platform._labels("safe", "sandbox", {"sandbox.platform/name": "bad"})

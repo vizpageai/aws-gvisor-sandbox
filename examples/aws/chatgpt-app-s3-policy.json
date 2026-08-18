@@ -23,6 +23,12 @@
         "s3:PutObject"
       ],
       "Resource": "arn:aws:s3:::gvisor-chatgpt-artifacts-045064753427-us-east-1/users/*"
+    },
+    {
+      "Sid": "PublishStaticSites",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::gvisor-chatgpt-sites-045064753427-us-east-1/sites/*"
     }
   ]
 }

@@ -17,7 +17,8 @@ AWS gVisor tools for code execution and persistent artifacts.
 - CPU execution uses `RuntimeClass/gvisor`. The separate GPU creation tool
   requests exactly one NVIDIA device and uses `RuntimeClass/gvisor-nvproxy`.
 - Every sandbox gets persistent EBS at `/workspace`. S3 credentials stay out of
-  untrusted workloads; MCP persistence tools enforce the prefix
+  untrusted workloads. New sandboxes receive a per-sandbox HMAC gateway token;
+  both MCP tools and the gateway enforce the prefix
   `users/<tenant>/sandboxes/<sandbox>` before accessing S3.
 - Deleting compute retains storage. EBS deletion is a separate destructive
   tool requiring an exact sandbox-name confirmation. S3 deletion is not
@@ -51,6 +52,7 @@ $env:GVISOR_APP_RESOURCE_URL = "http://127.0.0.1:8000"
 $env:GVISOR_APP_DEV_TOKEN = "replace-with-a-long-random-development-token"
 $env:GVISOR_APP_STORAGE_CLASS = "gvisor-gp3-encrypted"
 $env:GVISOR_APP_S3_BUCKET = "your-sandbox-bucket"
+$env:GVISOR_APP_STORAGE_SIGNING_SECRET = "replace-with-at-least-32-random-bytes"
 gvisor-chatgpt-app
 ```
 
@@ -86,8 +88,8 @@ Build and push the included container image, pin its ECR digest in
 `examples/chatgpt_app_k8s.yaml`, and apply it:
 
 ```bash
-docker build -f Dockerfile.chatgpt-app -t YOUR_REGISTRY/gvisor-chatgpt-app:0.6.0 .
-docker push YOUR_REGISTRY/gvisor-chatgpt-app:0.6.0
+docker build -f Dockerfile.chatgpt-app -t YOUR_REGISTRY/gvisor-chatgpt-app:0.7.0 .
+docker push YOUR_REGISTRY/gvisor-chatgpt-app:0.7.0
 kubectl apply -f examples/encrypted_gp3_storageclass.yaml
 kubectl apply -f examples/chatgpt_app_k8s.yaml
 ```
@@ -111,6 +113,65 @@ so reusing an alias cannot silently attach a legacy language-sandbox volume.
 Set `GVISOR_APP_SANDBOX_SERVICE_ACCOUNT` only
 when a dedicated workload service account exists; generated-code pods do not
 need Kubernetes or S3 credentials.
+
+Create the production signing secret independently of the manifest:
+
+```bash
+kubectl create secret generic gvisor-chatgpt-app-secrets \
+  --from-literal=storage-signing-secret="$(openssl rand -hex 32)"
+```
+
+## S3 storage and static websites
+
+ChatGPT can write UTF-8 files directly with `write_s3_text_artifact`, copy a
+workspace file with `save_workspace_file_to_s3`, list/read stored artifacts,
+and create an expiring URL for one private object with
+`create_private_s3_url`. A private S3 URL signs only one object, so a private
+HTML preview should inline its CSS, JavaScript, and images. Multi-file sites
+should be explicitly published through CloudFront.
+
+Every newly created sandbox receives these variables automatically:
+
+- `SANDBOX_S3_URI` and `SANDBOX_S3_PREFIX` identify its private object prefix.
+- `SANDBOX_STORAGE_ENDPOINT` is the internal gateway object URL.
+- `SANDBOX_STORAGE_TOKEN` authorizes only that sandbox prefix.
+
+The gateway supports bounded `PUT`, `GET`, `HEAD`, and listing without putting
+AWS credentials in generated-code containers. For example:
+
+```bash
+curl -fsS -X PUT \
+  -H "Authorization: Bearer $SANDBOX_STORAGE_TOKEN" \
+  -H "Content-Type: text/html" \
+  --data-binary @/workspace/site/index.html \
+  "$SANDBOX_STORAGE_ENDPOINT/site/index.html"
+
+curl -fsS \
+  -H "Authorization: Bearer $SANDBOX_STORAGE_TOKEN" \
+  "$SANDBOX_STORAGE_ENDPOINT?prefix=site/"
+```
+
+Use `attach_sandbox_s3_storage` once for a sandbox created before this feature;
+a running sandbox restarts to receive the variables. This is S3 object access,
+not a POSIX filesystem mount.
+
+`publish_static_website` requires `index.html` under the selected source
+prefix. It creates an immutable release in a dedicated private origin bucket
+and returns an HTTPS CloudFront URL ending in `/index.html`. The origin bucket
+keeps public access blocked; only CloudFront OAC can read published objects.
+Keep this distribution on a domain separate from OAuth and the MCP service,
+because its pages contain user-generated active content.
+
+Enable the Terraform resources with:
+
+```text
+enable_chatgpt_static_sites   = true
+chatgpt_artifact_bucket_name = "your-private-chatgpt-artifact-bucket"
+chatgpt_app_iam_role_name    = "gvisor-chatgpt-app"
+```
+
+Pass Terraform outputs into `GVISOR_APP_PUBLIC_SITE_BUCKET` and
+`GVISOR_APP_CLOUDFRONT_DOMAIN`.
 
 ## GPU sandboxes
 

@@ -1,6 +1,12 @@
 # Changelog
 
-## 0.6.0 - Unreleased
+## 0.7.0 - Unreleased
+
+- Added direct tenant-scoped S3 text writes, expiring private object URLs,
+  credential-free sandbox S3 gateway access, and immutable CloudFront static
+  website publishing through a private OAC-protected origin.
+
+## 0.6.0 - 2026-08-16
 
 - Added encrypted, persistent Codex sandboxes with official device-code login.
 - Added durable tmux-backed MCP terminal sessions with bounded read, write,

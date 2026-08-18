@@ -67,3 +67,13 @@ output "sandbox_block_storage_class" {
   description = "StorageClass used for EBS-backed sandbox PVCs."
   value       = var.enable_ebs_csi ? kubernetes_storage_class_v1.gp3[0].metadata[0].name : null
 }
+
+output "chatgpt_static_site_bucket_name" {
+  description = "Private S3 origin bucket containing explicitly published immutable site releases."
+  value       = var.enable_chatgpt_static_sites ? aws_s3_bucket.chatgpt_static_sites[0].bucket : null
+}
+
+output "chatgpt_static_site_cloudfront_domain" {
+  description = "CloudFront domain serving public ChatGPT static-site releases."
+  value       = var.enable_chatgpt_static_sites ? aws_cloudfront_distribution.chatgpt_static_sites[0].domain_name : null
+}

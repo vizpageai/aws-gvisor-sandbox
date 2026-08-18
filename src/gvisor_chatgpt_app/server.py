@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import functools
 import hashlib
+import hmac
+import mimetypes
 import os
 import re
 import time
@@ -18,16 +20,19 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl, TypeAdapter
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 
 from gvisor_sandbox import GPU, ComputeResources, EBSBlockStorage, SandboxPlatform, SandboxSpec
 
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.7.0"
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 MAX_CODE_BYTES = 256_000
 MAX_TEXT_BYTES = 1_000_000
 MAX_OUTPUT_CHARS = 100_000
+INTERNAL_SANDBOX_RE = re.compile(r"cgpt-([0-9a-f]{16})-([a-z0-9](?:[-a-z0-9]{0,28}[a-z0-9])?)")
 CPU_IMAGE_ALIASES = {
     "python": "docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65",
     "node": "docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03",
@@ -174,11 +179,88 @@ def _s3_prefix(alias: str) -> str:
     return f"users/{_tenant_id()}/sandboxes/{_safe_alias(alias)}"
 
 
+def _internal_s3_prefix(sandbox_name: str) -> str:
+    match = INTERNAL_SANDBOX_RE.fullmatch(sandbox_name)
+    if match is None:
+        raise ValueError("invalid internal sandbox name")
+    return f"users/{match.group(1)}/sandboxes/{match.group(2)}"
+
+
 def _artifact_prefix(prefix: str) -> str:
     candidate = PurePosixPath(prefix)
     if candidate.is_absolute() or ".." in candidate.parts:
         raise ValueError("prefix must be a relative path without traversal")
     return "" if str(candidate) == "." else str(candidate)
+
+
+def _storage_secret() -> bytes:
+    secret = os.getenv("GVISOR_APP_STORAGE_SIGNING_SECRET", "")
+    if len(secret.encode()) < 32:
+        raise RuntimeError("GVISOR_APP_STORAGE_SIGNING_SECRET must contain at least 32 bytes")
+    return secret.encode()
+
+
+def _storage_token(sandbox_name: str) -> str:
+    _internal_s3_prefix(sandbox_name)
+    return hmac.new(_storage_secret(), f"storage-v1\0{sandbox_name}".encode(), hashlib.sha256).hexdigest()
+
+
+def _storage_request_allowed(sandbox_name: str, authorization: str | None) -> bool:
+    if not authorization or not authorization.startswith("Bearer "):
+        return False
+    try:
+        expected = _storage_token(sandbox_name)
+    except (RuntimeError, ValueError):
+        return False
+    return hmac.compare_digest(authorization.removeprefix("Bearer ").strip(), expected)
+
+
+def _sandbox_s3_env(alias: str) -> dict[str, str]:
+    bucket = os.getenv("GVISOR_APP_S3_BUCKET")
+    if not bucket:
+        return {}
+    internal_name = _sandbox_name(alias)
+    prefix = _s3_prefix(alias)
+    endpoint = os.getenv(
+        "GVISOR_APP_SANDBOX_STORAGE_ENDPOINT",
+        "http://gvisor-chatgpt-storage:8000/storage/v1",
+    ).rstrip("/")
+    region = os.getenv("AWS_REGION", "us-east-1")
+    return {
+        "AWS_REGION": region,
+        "AWS_DEFAULT_REGION": region,
+        "SANDBOX_S3_BUCKET": bucket,
+        "SANDBOX_S3_PREFIX": prefix,
+        "SANDBOX_S3_URI": f"s3://{bucket}/{prefix}",
+        "SANDBOX_STORAGE_ENDPOINT": f"{endpoint}/{internal_name}/objects",
+        "SANDBOX_STORAGE_TOKEN": _storage_token(internal_name),
+    }
+
+
+def _s3_client():
+    import boto3
+
+    return boto3.client("s3", region_name=os.getenv("AWS_REGION", "us-east-1"))
+
+
+def _put_encryption() -> dict[str, str]:
+    kms_key = os.getenv("GVISOR_APP_S3_KMS_KEY_ID")
+    if kms_key:
+        return {"ServerSideEncryption": "aws:kms", "SSEKMSKeyId": kms_key}
+    return {"ServerSideEncryption": "AES256"}
+
+
+def _content_type(path: str, requested: str | None = None) -> str:
+    value = requested or mimetypes.guess_type(path)[0] or "application/octet-stream"
+    if not 1 <= len(value) <= 200 or "\r" in value or "\n" in value:
+        raise ValueError("content_type is invalid")
+    return value
+
+
+def _public_site_prefix(site: str, release: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{16}", release):
+        raise ValueError("release must be a 16-character hexadecimal identifier")
+    return f"sites/{_tenant_id()}/{_safe_alias(site)}/{release}"
 
 
 def _allowed_image(image: str) -> str:
@@ -318,6 +400,108 @@ def create_app() -> FastMCP:
         json_response=True,
     )
 
+    def storage_error(message: str, status_code: int) -> JSONResponse:
+        return JSONResponse({"error": message}, status_code=status_code)
+
+    def authorize_storage(request: Request) -> tuple[str, str] | JSONResponse:
+        sandbox_name = request.path_params["sandbox"]
+        if not _storage_request_allowed(sandbox_name, request.headers.get("authorization")):
+            return storage_error("invalid sandbox storage token", 401)
+        return sandbox_name, _internal_s3_prefix(sandbox_name)
+
+    @app.custom_route(
+        "/storage/v1/{sandbox}/objects",
+        methods=["GET"],
+        name="sandbox-storage-list",
+        include_in_schema=False,
+    )
+    async def sandbox_storage_list(request: Request) -> Response:
+        """List objects through a credential-free, sandbox-prefix-scoped gateway."""
+        authorized = authorize_storage(request)
+        if isinstance(authorized, JSONResponse):
+            return authorized
+        _, base = authorized
+        try:
+            prefix = _artifact_prefix(request.query_params.get("prefix", ""))
+        except ValueError as exc:
+            return storage_error(str(exc), 400)
+        full_prefix = f"{base}/{prefix}"
+        response = await asyncio.to_thread(
+            _s3_client().list_objects_v2,
+            Bucket=os.environ["GVISOR_APP_S3_BUCKET"],
+            Prefix=full_prefix,
+            MaxKeys=100,
+        )
+        objects = [
+            {
+                "key": item["Key"].removeprefix(f"{base}/"),
+                "bytes": item["Size"],
+                "modified": item["LastModified"].isoformat(),
+            }
+            for item in response.get("Contents", [])
+        ]
+        return JSONResponse({"objects": objects, "truncated": response.get("IsTruncated", False)})
+
+    @app.custom_route(
+        "/storage/v1/{sandbox}/objects/{artifact_path:path}",
+        methods=["GET", "HEAD", "PUT"],
+        name="sandbox-storage-object",
+        include_in_schema=False,
+    )
+    async def sandbox_storage_object(request: Request) -> Response:
+        """Read or write one object while enforcing the token's sandbox prefix."""
+        authorized = authorize_storage(request)
+        if isinstance(authorized, JSONResponse):
+            return authorized
+        _, base = authorized
+        try:
+            relative_key = _artifact_prefix(request.path_params["artifact_path"])
+        except ValueError as exc:
+            return storage_error(str(exc), 400)
+        if not relative_key:
+            return storage_error("artifact path must name an object", 400)
+        bucket = os.environ["GVISOR_APP_S3_BUCKET"]
+        key = f"{base}/{relative_key}"
+        client = _s3_client()
+        max_bytes = int(os.getenv("GVISOR_APP_MAX_S3_ARTIFACT_BYTES", "10000000"))
+
+        if request.method == "PUT":
+            content_length = request.headers.get("content-length")
+            if content_length and int(content_length) > max_bytes:
+                return storage_error(f"artifact exceeds configured {max_bytes}-byte limit", 413)
+            content = bytearray()
+            async for chunk in request.stream():
+                content.extend(chunk)
+                if len(content) > max_bytes:
+                    return storage_error(f"artifact exceeds configured {max_bytes}-byte limit", 413)
+            content_type = _content_type(relative_key, request.headers.get("content-type"))
+            await asyncio.to_thread(
+                client.put_object,
+                Bucket=bucket,
+                Key=key,
+                Body=bytes(content),
+                ContentType=content_type,
+                **_put_encryption(),
+            )
+            return JSONResponse({"key": relative_key, "bytes": len(content), "content_type": content_type})
+
+        try:
+            response = await asyncio.to_thread(client.get_object, Bucket=bucket, Key=key)
+        except client.exceptions.NoSuchKey:
+            return storage_error("object not found", 404)
+        if response.get("ContentLength", 0) > max_bytes:
+            return storage_error(f"artifact exceeds configured {max_bytes}-byte download limit", 413)
+        headers = {
+            "content-length": str(response.get("ContentLength", 0)),
+            "etag": response.get("ETag", ""),
+        }
+        if request.method == "HEAD":
+            return Response(status_code=200, media_type=response.get("ContentType"), headers=headers)
+        content = await asyncio.to_thread(response["Body"].read, max_bytes + 1)
+        if len(content) > max_bytes:
+            return storage_error(f"artifact exceeds configured {max_bytes}-byte download limit", 413)
+        return Response(content, media_type=response.get("ContentType"), headers=headers)
+
     @app.tool(title="List sandboxes", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
     def list_sandboxes() -> dict[str, Any]:
@@ -357,6 +541,7 @@ def create_app() -> FastMCP:
         spec = SandboxSpec(
             image=_allowed_image(image),
             security_profile=security_profile,
+            env=_sandbox_s3_env(alias),
             ebs=_sandbox_storage(ebs_size_gib),
             labels=_sandbox_labels(),
             ttl_seconds=int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400")),
@@ -389,6 +574,7 @@ def create_app() -> FastMCP:
             security_profile=security_profile,
             resources=ComputeResources(cpu="1", memory="2Gi", cpu_limit="2", memory_limit="4Gi"),
             env={
+                **_sandbox_s3_env(alias),
                 "CODEX_HOME": "/workspace/.codex",
                 "HOME": "/workspace",
                 "TERM": "xterm-256color",
@@ -427,6 +613,7 @@ def create_app() -> FastMCP:
         spec = SandboxSpec(
             image=_allowed_gpu_image(image),
             gpu=GPU.from_type(os.getenv("GVISOR_APP_GPU_TYPE", "nvidia-gpu"), count=1),
+            env=_sandbox_s3_env(alias),
             resources=ComputeResources(
                 cpu=os.getenv("GVISOR_APP_GPU_CPU_REQUEST", "2"),
                 memory=os.getenv("GVISOR_APP_GPU_MEMORY_REQUEST", "8Gi"),
@@ -452,8 +639,31 @@ def create_app() -> FastMCP:
         """Begin starting a sandbox and return promptly. Poll get_sandbox until ready is true."""
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
-        status = _platform().start(_sandbox_name(alias), wait=False)
+        platform = _platform()
+        platform.update_env(_sandbox_name(alias), _sandbox_s3_env(alias))
+        status = platform.start(_sandbox_name(alias), wait=False)
         return _status_payload(status, alias)
+
+    @app.tool(title="Attach sandbox S3 storage", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
+    def attach_sandbox_s3_storage(sandbox: str) -> dict[str, Any]:
+        """Attach tenant-scoped S3 gateway variables to an existing sandbox.
+
+        Running sandboxes restart once so the environment becomes available. AWS credentials are never placed in
+        the sandbox; use SANDBOX_STORAGE_ENDPOINT and SANDBOX_STORAGE_TOKEN for bounded GET, HEAD, PUT, and list.
+        """
+        _require_scope(_write_scope())
+        alias = _safe_alias(sandbox)
+        env = _sandbox_s3_env(alias)
+        _platform().update_env(_sandbox_name(alias), env)
+        return {
+            "sandbox": alias,
+            "attached": True,
+            "s3_uri": env["SANDBOX_S3_URI"],
+            "endpoint_variable": "SANDBOX_STORAGE_ENDPOINT",
+            "token_variable": "SANDBOX_STORAGE_TOKEN",
+            "running_sandbox_restarts": True,
+        }
 
     @app.tool(title="Stop sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
@@ -674,14 +884,10 @@ def create_app() -> FastMCP:
     def list_s3_artifacts(sandbox: str, prefix: str = "") -> dict[str, Any]:
         """List this sandbox's artifacts in the tenant-scoped S3 prefix."""
         _require_scope(_read_scope())
-        import boto3
-
         bucket = os.environ["GVISOR_APP_S3_BUCKET"]
         base = _s3_prefix(sandbox)
         clean = _artifact_prefix(prefix)
-        response = boto3.client("s3", region_name=os.getenv("AWS_REGION", "us-east-1")).list_objects_v2(
-            Bucket=bucket, Prefix=f"{base}/{clean}".rstrip("/"), MaxKeys=100
-        )
+        response = _s3_client().list_objects_v2(Bucket=bucket, Prefix=f"{base}/{clean}", MaxKeys=100)
         artifacts = [
             {"key": item["Key"].removeprefix(f"{base}/"), "bytes": item["Size"], "modified": item["LastModified"]}
             for item in response.get("Contents", [])
@@ -693,8 +899,6 @@ def create_app() -> FastMCP:
     def save_workspace_file_to_s3(sandbox: str, workspace_path: str, artifact_key: str) -> dict[str, Any]:
         """Copy a bounded workspace file to this user's server-enforced S3 artifact prefix."""
         _require_scope(_write_scope())
-        import boto3
-
         remote_path = _workspace_path(workspace_path)
         content = _platform().sandbox(_sandbox_name(sandbox)).get_bytes(remote_path)
         max_bytes = int(os.getenv("GVISOR_APP_MAX_S3_ARTIFACT_BYTES", "10000000"))
@@ -705,38 +909,142 @@ def create_app() -> FastMCP:
             raise ValueError("artifact_key must name an object")
         bucket = os.environ["GVISOR_APP_S3_BUCKET"]
         key = f"{_s3_prefix(sandbox)}/{relative_key}"
-        boto3.client("s3", region_name=os.getenv("AWS_REGION", "us-east-1")).put_object(
+        content_type = _content_type(relative_key)
+        _s3_client().put_object(
             Bucket=bucket,
             Key=key,
             Body=content,
-            ServerSideEncryption="aws:kms" if os.getenv("GVISOR_APP_S3_KMS_KEY_ID") else "AES256",
-            **(
-                {"SSEKMSKeyId": os.environ["GVISOR_APP_S3_KMS_KEY_ID"]}
-                if os.getenv("GVISOR_APP_S3_KMS_KEY_ID")
-                else {}
-            ),
+            ContentType=content_type,
+            **_put_encryption(),
         )
-        return {"artifact_key": relative_key, "bytes": len(content), "bucket": bucket}
+        return {"artifact_key": relative_key, "bytes": len(content), "bucket": bucket, "content_type": content_type}
+
+    @app.tool(title="Write S3 text artifact", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
+    def write_s3_text_artifact(
+        sandbox: str,
+        artifact_key: str,
+        content: str,
+        content_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Write UTF-8 text directly from ChatGPT to tenant-scoped S3 without starting sandbox compute."""
+        _require_scope(_write_scope())
+        encoded = content.encode("utf-8")
+        if len(encoded) > MAX_TEXT_BYTES:
+            raise ValueError("content exceeds 1 MB")
+        relative_key = _artifact_prefix(artifact_key)
+        if not relative_key:
+            raise ValueError("artifact_key must name an object")
+        media_type = _content_type(relative_key, content_type)
+        bucket = os.environ["GVISOR_APP_S3_BUCKET"]
+        _s3_client().put_object(
+            Bucket=bucket,
+            Key=f"{_s3_prefix(sandbox)}/{relative_key}",
+            Body=encoded,
+            ContentType=media_type,
+            **_put_encryption(),
+        )
+        return {"artifact_key": relative_key, "bytes": len(encoded), "bucket": bucket, "content_type": media_type}
 
     @app.tool(title="Read S3 text artifact", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
     def read_s3_text_artifact(sandbox: str, artifact_key: str) -> dict[str, Any]:
         """Read a UTF-8 S3 artifact from this user's server-enforced prefix."""
         _require_scope(_read_scope())
-        import boto3
-
         relative_key = _artifact_prefix(artifact_key)
         if not relative_key:
             raise ValueError("artifact_key must name an object")
         bucket = os.environ["GVISOR_APP_S3_BUCKET"]
         key = f"{_s3_prefix(sandbox)}/{relative_key}"
-        response = boto3.client("s3", region_name=os.getenv("AWS_REGION", "us-east-1")).get_object(
-            Bucket=bucket, Key=key
-        )
+        response = _s3_client().get_object(Bucket=bucket, Key=key)
         content = response["Body"].read(MAX_TEXT_BYTES + 1)
         if len(content) > MAX_TEXT_BYTES:
             raise ValueError("artifact exceeds 1 MB text-read limit")
-        return {"artifact_key": relative_key, "content": content.decode("utf-8"), "bytes": len(content)}
+        return {
+            "artifact_key": relative_key,
+            "content": content.decode("utf-8"),
+            "bytes": len(content),
+            "content_type": response.get("ContentType"),
+        }
+
+    @app.tool(title="Create private S3 URL", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
+    def create_private_s3_url(sandbox: str, artifact_key: str, expires_seconds: int = 900) -> dict[str, Any]:
+        """Create an expiring private HTTPS URL for one tenant-scoped S3 object.
+
+        Use a self-contained HTML file for a private website preview; unsigned relative assets cannot be loaded by
+        a single S3 presigned URL. Publish through CloudFront when a site contains multiple files.
+        """
+        _require_scope(_read_scope())
+        if not 60 <= expires_seconds <= 3600:
+            raise ValueError("expires_seconds must be between 60 and 3600")
+        relative_key = _artifact_prefix(artifact_key)
+        if not relative_key:
+            raise ValueError("artifact_key must name an object")
+        bucket = os.environ["GVISOR_APP_S3_BUCKET"]
+        key = f"{_s3_prefix(sandbox)}/{relative_key}"
+        client = _s3_client()
+        client.head_object(Bucket=bucket, Key=key)
+        url = client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": bucket, "Key": key, "ResponseContentDisposition": "inline"},
+            ExpiresIn=expires_seconds,
+        )
+        return {"artifact_key": relative_key, "url": url, "expires_seconds": expires_seconds, "private": True}
+
+    @app.tool(title="Publish static website", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
+    def publish_static_website(sandbox: str, source_prefix: str, site: str) -> dict[str, Any]:
+        """Publish an S3 artifact directory as an immutable public CloudFront static website release.
+
+        The source must contain index.html. Publishing copies only this tenant's bounded source directory to a
+        separate private S3 origin read through CloudFront OAC. Returned URLs always include index.html because
+        CloudFront does not apply its default root object to arbitrary subdirectories.
+        """
+        _require_scope(_write_scope())
+        clean_prefix = _artifact_prefix(source_prefix).rstrip("/")
+        if not clean_prefix:
+            raise ValueError("source_prefix must name a directory")
+        site_alias = _safe_alias(site)
+        source_bucket = os.environ["GVISOR_APP_S3_BUCKET"]
+        public_bucket = os.environ["GVISOR_APP_PUBLIC_SITE_BUCKET"]
+        cloudfront_domain = os.environ["GVISOR_APP_CLOUDFRONT_DOMAIN"].strip().rstrip("/")
+        source_base = f"{_s3_prefix(sandbox)}/{clean_prefix}/"
+        client = _s3_client()
+        max_objects = int(os.getenv("GVISOR_APP_MAX_SITE_OBJECTS", "200"))
+        max_bytes = int(os.getenv("GVISOR_APP_MAX_SITE_BYTES", "50000000"))
+        response = client.list_objects_v2(Bucket=source_bucket, Prefix=source_base, MaxKeys=max_objects + 1)
+        objects = response.get("Contents", [])
+        if response.get("IsTruncated") or len(objects) > max_objects:
+            raise ValueError(f"site exceeds configured {max_objects}-object limit")
+        total_bytes = sum(item["Size"] for item in objects)
+        if total_bytes > max_bytes:
+            raise ValueError(f"site exceeds configured {max_bytes}-byte limit")
+        relative_objects = [(item, item["Key"].removeprefix(source_base)) for item in objects]
+        if not any(relative == "index.html" for _, relative in relative_objects):
+            raise ValueError("source_prefix must contain index.html")
+        manifest = "\n".join(f"{relative}\0{item['ETag']}\0{item['Size']}" for item, relative in relative_objects)
+        release = hashlib.sha256(manifest.encode()).hexdigest()[:16]
+        destination_base = _public_site_prefix(site_alias, release)
+        for item, relative in relative_objects:
+            client.copy_object(
+                Bucket=public_bucket,
+                Key=f"{destination_base}/{relative}",
+                CopySource={"Bucket": source_bucket, "Key": item["Key"]},
+                ContentType=_content_type(relative),
+                CacheControl="public,max-age=31536000,immutable",
+                MetadataDirective="REPLACE",
+                ServerSideEncryption="AES256",
+            )
+        url = f"https://{cloudfront_domain}/{destination_base}/index.html"
+        return {
+            "site": site_alias,
+            "release": release,
+            "url": url,
+            "public": True,
+            "objects": len(relative_objects),
+            "bytes": total_bytes,
+        }
 
     @app.tool(title="Delete sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload

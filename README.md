@@ -133,7 +133,7 @@ terraform -chdir=terraform validate
 
 ## Project status
 
-Version 0.6.0 is a release candidate. Local lint, typing, tests, Terraform
+Version 0.7.0 is a release candidate. Local lint, typing, tests, Terraform
 validation, and package checks are automated. Maintainers must run the AWS
 acceptance test in a clean or explicitly approved test account before each
 release. This is not a complete hostile multi-tenant service: operators must
