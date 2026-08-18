@@ -25,7 +25,8 @@ find gvisor-bin -maxdepth 1 -type f -exec install -o root -g root -m 0755 '{}' /
 /etc/eks/bootstrap.sh "${cluster_name}" \
   --apiserver-endpoint "${cluster_endpoint}" \
   --b64-cluster-ca "${cluster_ca}" \
-  --container-runtime containerd
+  --container-runtime containerd \
+  --kubelet-extra-args "--register-with-taints=karpenter.sh/unregistered:NoExecute"
 
 mkdir -p /etc/containerd
 if [ ! -s /etc/containerd/config.toml ]; then

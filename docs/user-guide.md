@@ -55,7 +55,7 @@ account root user.
 
 Before enabling GPU verification, confirm that the target region offers
 the configured GPU instance types and that the account has On-Demand G-instance quota. A failed quota
-check normally leaves the GPU pod Pending while Cluster Autoscaler reports the
+check normally leaves the GPU pod Pending while Karpenter reports the
 EC2 error.
 
 ## Deploy
@@ -114,10 +114,11 @@ Set `PUBLIC_IP` to override address discovery or
 - A VPC spanning three Availability Zones, with private worker subnets.
 - An EKS 1.36 control plane with a private endpoint and restricted public
   endpoint.
-- One Ubuntu 24.04 CPU node by default, with gVisor installed.
-- Ubuntu 24.04 Spot and On-Demand GPU node groups with gVisor nvproxy and
-  desired/minimum size zero. Spot is preferred and On-Demand is the fallback.
-- Cluster Autoscaler, NVIDIA GPU Operator, EBS CSI, and VPC CNI network policy.
+- Karpenter controller replicas on EKS Fargate, independent of EC2 workers.
+- Dynamic Ubuntu 24.04 CPU and GPU NodePools with gVisor. Both allow Spot and
+  On-Demand; Karpenter prefers Spot and automatically falls back to On-Demand.
+- Native Spot interruption handling, NVIDIA GPU Operator, EBS CSI, and VPC CNI
+  network policy.
 - An encrypted/versioned S3 bucket, IRSA role, and encrypted `gp3` storage.
 - CloudWatch control-plane logs and VPC flow logs.
 
@@ -132,16 +133,14 @@ Useful settings:
 | `region` | `us-east-1` | AWS region |
 | `cluster_version` | `1.36` | EKS and Ubuntu worker Kubernetes version |
 | `high_availability_nat_gateway` | `true` | One NAT gateway per Availability Zone |
-| `gvisor_min_size` | `1` | Always-available CPU/system capacity |
-| `gpu_min_size` | `0` | Permits zero idle GPU nodes |
-| `gpu_max_size` | `1` | Maximum automatically provisioned GPU nodes |
+| `gvisor_node_instance_types` | six diversified `m` types | CPU offerings available for Spot and On-Demand |
+| `gvisor_max_size` | `4` | Maximum CPU Karpenter nodes |
+| `gpu_max_size` | `1` | Maximum GPU Karpenter nodes |
 | `gpu_node_instance_types` | `["g5.xlarge", "g4dn.xlarge", "g6.xlarge"]` | nvproxy-supported GPU EC2 types, ordered by preference |
-| `enable_gpu_spot_node_group` | `true` | Prefer a separate Spot GPU pool while retaining On-Demand fallback |
 | `gpu_spot_node_instance_types` | `["g5.xlarge", "g4dn.xlarge", "g6.xlarge"]` | Equivalent GPU types used to diversify Spot capacity |
-| `gpu_spot_max_size` | `1` | Maximum automatically provisioned Spot GPU nodes |
-| `gpu_spot_fallback_timeout` | `5m` | Time allowed for Spot provisioning before Cluster Autoscaler tries On-Demand |
 | `gpu_driver_version` | `590.48.01` | Driver ABI pinned to the gVisor release |
-| `enable_cluster_autoscaler` | `true` | Pod-driven node scaling |
+| `enable_karpenter` | `true` | Karpenter, Fargate controller, IAM, and interruption handling |
+| `karpenter_version` | `1.13.1` | Stable Karpenter version compatible with EKS 1.36 |
 | `enable_sandbox_s3` | `true` | S3 and sandbox IRSA integration |
 | `enable_ebs_csi` | `true` | Persistent EBS workspaces |
 
@@ -156,7 +155,7 @@ $bucket = terraform -chdir=terraform output -raw sandbox_s3_bucket_name
 python scripts\verify_deployment.py --region $region --s3-bucket $bucket
 ```
 
-The check validates gVisor, EBS, S3 through IRSA, Cluster Autoscaler, GPU
+The check validates gVisor, EBS, S3 through IRSA, Karpenter, GPU
 Operator, GPU scale-from-zero, and CUDA. It removes its temporary sandboxes and
 jobs when complete.
 
@@ -165,19 +164,21 @@ Quick health checks:
 ```bash
 kubectl get nodes -L runtime.gvisor.dev/enabled,accelerator
 kubectl get runtimeclass gvisor gvisor-nvproxy
-kubectl get deployment cluster-autoscaler -n kube-system
+kubectl get deployment karpenter -n karpenter
+kubectl get nodepool,ec2nodeclass
 kubectl get pods -n gpu-operator
 ```
 
-For an unschedulable GPU pod, Cluster Autoscaler first scales
-`gvisor-eks-gpu-nvproxy-spot`. If no Spot node registers within the configured
-fallback timeout, it retries with `gvisor-eks-gpu-nvproxy`. EKS drains Spot
-nodes when EC2 sends an interruption notice; sandbox storage must remain on EBS
-or S3 because the pod and node filesystem can be interrupted.
+The CPU and GPU NodePools both allow `spot` and `on-demand`. With no strict
+capacity selector on a sandbox pod, Karpenter prioritizes Spot using EC2's
+price-capacity-optimized allocation strategy. When compatible Spot offerings
+are unavailable, it launches On-Demand. Its SQS/EventBridge interruption queue
+drains Spot nodes after rebalance or interruption events. Sandbox state must
+remain on EBS or S3 because a Spot pod and its node can be interrupted.
 
 The regional EC2 **All G and VT Spot Instance Requests** quota must be at least
 4 vCPUs for one default `xlarge` GPU Spot node. Check quota code `L-3819A6DF`
-in Service Quotas before enabling the Spot group. The On-Demand group remains
+in Service Quotas before expecting Spot capacity. On-Demand remains
 usable while a quota-increase request is pending.
 
 ## Use CPU sandboxes
@@ -223,7 +224,7 @@ gvisor-sandbox create gpu-agent `
   --cpu 2 --memory 8Gi --timeout 2400
 ```
 
-If the GPU group is at zero, the pod remains Pending while Cluster Autoscaler
+If the GPU pool is at zero, the pod remains Pending while Karpenter
 starts an available A10G, T4, or L4 instance from the configured preference list. Initial startup and driver validation can take several
 minutes. The `--timeout` must be long enough for that process.
 
@@ -402,15 +403,16 @@ cluster access.
 
 ### GPU pod remains Pending
 
-Inspect scheduling events and autoscaler logs:
+Inspect scheduling events, NodeClaims, and Karpenter logs:
 
 ```bash
 kubectl describe pod POD_NAME
-kubectl logs -n kube-system deployment/cluster-autoscaler --tail=200
+kubectl get nodeclaim
+kubectl logs -n karpenter deployment/karpenter --tail=200
 ```
 
 Common causes are G-instance quota, unavailable `g6` capacity, an
-accelerator-label mismatch, missing autoscaler ASG tags, or GPU Operator not
+accelerator-label mismatch, an unready EC2NodeClass, or GPU Operator not
 being ready.
 
 ### GPU node exists but CUDA is unavailable

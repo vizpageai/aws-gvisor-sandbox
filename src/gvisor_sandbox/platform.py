@@ -403,6 +403,17 @@ class SandboxPlatform:
             limits[spec.gpu.resource_name] = str(spec.gpu.count)
             env.setdefault("SANDBOX_GPU_TYPE", spec.gpu.type)
 
+        tolerations = None
+        if spec.gpu is not None:
+            tolerations = [
+                client.V1Toleration(
+                    key="accelerator",
+                    operator="Equal",
+                    value=self.gpu_node_selector.get("accelerator", "nvidia-gpu"),
+                    effect="NoSchedule",
+                )
+            ]
+
         mounts = []
         volumes = []
         if spec.ebs is not None:
@@ -440,6 +451,7 @@ class SandboxPlatform:
             node_selector=self._node_selector(spec) or None,
             service_account_name=self._service_account(spec),
             containers=[container],
+            tolerations=tolerations,
             volumes=volumes or None,
             security_context=client.V1PodSecurityContext(seccomp_profile=client.V1SeccompProfile(type="RuntimeDefault")),
             termination_grace_period_seconds=10,

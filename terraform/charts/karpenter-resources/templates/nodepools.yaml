@@ -1,0 +1,85 @@
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: gvisor-cpu
+spec:
+  template:
+    metadata:
+      labels:
+        runtime.gvisor.dev/enabled: "true"
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: gvisor-cpu
+      expireAfter: 720h
+      terminationGracePeriod: 10m
+      requirements:
+        - key: kubernetes.io/os
+          operator: In
+          values: ["linux"]
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["spot", "on-demand"]
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values:
+{{- range .Values.cpu.instanceTypes }}
+            - {{ . | quote }}
+{{- end }}
+  limits:
+    nodes: {{ .Values.cpu.maxNodes }}
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 1m
+    budgets:
+      - nodes: "20%"
+---
+{{- if .Values.gpu.enabled }}
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: gvisor-gpu
+spec:
+  template:
+    metadata:
+      labels:
+        accelerator: {{ .Values.gpu.accelerator | quote }}
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: gvisor-gpu
+      taints:
+        - key: accelerator
+          value: {{ .Values.gpu.accelerator | quote }}
+          effect: NoSchedule
+      expireAfter: 720h
+      terminationGracePeriod: 10m
+      requirements:
+        - key: kubernetes.io/os
+          operator: In
+          values: ["linux"]
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["spot", "on-demand"]
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values:
+{{- range .Values.gpu.instanceTypes }}
+            - {{ . | quote }}
+{{- end }}
+  limits:
+    nodes: {{ .Values.gpu.maxNodes }}
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 1m
+    budgets:
+      - nodes: "100%"
+{{- end }}

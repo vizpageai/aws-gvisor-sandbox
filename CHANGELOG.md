@@ -8,6 +8,12 @@
   restricted egress, and encrypted single-pod EBS volumes.
 - Added default and named EBS storage plus a private S3 home directory for each
   user; new sandboxes attach both defaults automatically without AWS credentials.
+- Replaced Cluster Autoscaler and fixed managed node groups with Karpenter 1.13,
+  using diversified Spot capacity with automatic On-Demand fallback.
+- Added mixed-capacity CPU and GPU NodePools, interruption handling, Fargate-hosted
+  Karpenter controllers, and custom Ubuntu gVisor/nvproxy node bootstrap.
+- Attached both EKS worker and cluster security groups to Karpenter nodes so
+  Fargate controllers retain DNS and API connectivity during consolidation.
 
 ## 0.7.0 - 2026-08-17
 

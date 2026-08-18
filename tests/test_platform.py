@@ -71,6 +71,9 @@ class PlatformResourceTests(unittest.TestCase):
         self.assertEqual(pod_spec.node_selector["accelerator"], "nvidia-gpu")
         self.assertEqual(resources.requests["nvidia.com/gpu"], "1")
         self.assertEqual(resources.limits["nvidia.com/gpu"], "1")
+        self.assertEqual(pod_spec.tolerations[0].key, "accelerator")
+        self.assertEqual(pod_spec.tolerations[0].value, "nvidia-gpu")
+        self.assertEqual(pod_spec.tolerations[0].effect, "NoSchedule")
 
     def test_gpu_with_gvisor_is_rejected(self) -> None:
         with self.assertRaises(UnsupportedConfiguration):

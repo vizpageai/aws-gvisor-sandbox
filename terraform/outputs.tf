@@ -13,19 +13,19 @@ output "cluster_endpoint" {
   value       = module.eks.cluster_endpoint
 }
 
-output "gvisor_node_group_name" {
-  description = "Managed node group configured with runsc."
-  value       = aws_eks_node_group.gvisor.node_group_name
+output "gvisor_node_pool_name" {
+  description = "Mixed Spot/On-Demand Karpenter NodePool configured with runsc."
+  value       = var.enable_karpenter ? "gvisor-cpu" : null
 }
 
-output "gpu_node_group_name" {
-  description = "On-Demand managed GPU node group used as the gVisor nvproxy fallback."
-  value       = try(aws_eks_node_group.gpu[0].node_group_name, null)
+output "gpu_node_pool_name" {
+  description = "Mixed Spot/On-Demand Karpenter GPU NodePool configured with gVisor nvproxy."
+  value       = var.enable_karpenter && var.enable_gpu_node_group ? "gvisor-gpu" : null
 }
 
-output "gpu_spot_node_group_name" {
-  description = "Preferred Spot managed GPU node group configured for gVisor nvproxy workloads."
-  value       = try(aws_eks_node_group.gpu_spot[0].node_group_name, null)
+output "karpenter_interruption_queue_name" {
+  description = "SQS queue used for native Spot interruption handling."
+  value       = var.enable_karpenter ? module.karpenter[0].queue_name : null
 }
 
 output "gpu_runtime_class_name" {
@@ -43,9 +43,9 @@ output "gpu_operator_enabled" {
   value       = var.enable_gpu_node_group
 }
 
-output "cluster_autoscaler_enabled" {
-  description = "Whether the in-cluster AWS Cluster Autoscaler is installed."
-  value       = var.enable_cluster_autoscaler
+output "karpenter_enabled" {
+  description = "Whether Karpenter is installed as the exclusive node capacity manager."
+  value       = var.enable_karpenter
 }
 
 output "runtime_class_name" {

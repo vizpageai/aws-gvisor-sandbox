@@ -53,25 +53,18 @@ variable "high_availability_nat_gateway" {
 }
 
 variable "gvisor_node_instance_types" {
-  description = "EC2 instance types for the gVisor managed node group."
+  description = "Diversified CPU instance types allowed by the mixed Spot/On-Demand gVisor Karpenter NodePool."
   type        = list(string)
-  default     = ["m6i.large"]
-}
+  default     = ["m7i.large", "m7a.large", "m6i.large", "m6a.large", "m5.large", "m5a.large"]
 
-variable "gvisor_desired_size" {
-  description = "Desired gVisor node count."
-  type        = number
-  default     = 1
-}
-
-variable "gvisor_min_size" {
-  description = "Minimum gVisor node count."
-  type        = number
-  default     = 1
+  validation {
+    condition     = length(var.gvisor_node_instance_types) >= 3
+    error_message = "Provide at least three CPU instance types so Karpenter has enough Spot capacity diversity."
+  }
 }
 
 variable "gvisor_max_size" {
-  description = "Maximum gVisor node count."
+  description = "Maximum number of nodes in the CPU Karpenter NodePool."
   type        = number
   default     = 4
 }
@@ -99,13 +92,13 @@ variable "gvisor_release_version" {
 }
 
 variable "enable_smoke_test" {
-  description = "Create a pod that runs with runtimeClassName gvisor."
+  description = "Create a short-lived pod that runs with runtimeClassName gvisor. Enable only for deployment validation."
   type        = bool
-  default     = true
+  default     = false
 }
 
 variable "enable_gpu_node_group" {
-  description = "Create a separate GPU node group with gVisor nvproxy support."
+  description = "Create a mixed-capacity GPU Karpenter NodePool with gVisor nvproxy support."
   type        = bool
   default     = true
 }
@@ -116,67 +109,20 @@ variable "gpu_node_instance_types" {
   default     = ["g5.xlarge", "g4dn.xlarge", "g6.xlarge"]
 }
 
-variable "gpu_desired_size" {
-  description = "Desired GPU node count."
-  type        = number
-  default     = 0
-}
-
-variable "gpu_min_size" {
-  description = "Minimum GPU node count."
-  type        = number
-  default     = 0
-}
-
 variable "gpu_max_size" {
-  description = "Maximum GPU node count."
+  description = "Maximum number of nodes in the GPU Karpenter NodePool."
   type        = number
   default     = 1
 }
 
-variable "enable_gpu_spot_node_group" {
-  description = "Create a preferred Spot GPU node group alongside the On-Demand fallback group."
-  type        = bool
-  default     = true
-}
-
 variable "gpu_spot_node_instance_types" {
-  description = "EC2 instance types for the Spot GPU node group. Multiple equivalent GPU types improve Spot availability."
+  description = "Additional GPU types used by Karpenter to diversify Spot capacity and provide On-Demand fallback."
   type        = list(string)
   default     = ["g5.xlarge", "g4dn.xlarge", "g6.xlarge"]
 
   validation {
     condition     = length(var.gpu_spot_node_instance_types) > 1
     error_message = "gpu_spot_node_instance_types must contain at least two equivalent GPU instance types for Spot capacity diversification."
-  }
-}
-
-variable "gpu_spot_desired_size" {
-  description = "Desired Spot GPU node count."
-  type        = number
-  default     = 0
-}
-
-variable "gpu_spot_min_size" {
-  description = "Minimum Spot GPU node count."
-  type        = number
-  default     = 0
-}
-
-variable "gpu_spot_max_size" {
-  description = "Maximum Spot GPU node count."
-  type        = number
-  default     = 1
-}
-
-variable "gpu_spot_fallback_timeout" {
-  description = "How long Cluster Autoscaler waits for a Spot GPU node before trying the On-Demand GPU group."
-  type        = string
-  default     = "5m"
-
-  validation {
-    condition     = can(regex("^[1-9][0-9]*[smh]$", var.gpu_spot_fallback_timeout))
-    error_message = "gpu_spot_fallback_timeout must be a positive duration such as 5m."
   }
 }
 
@@ -203,22 +149,21 @@ variable "gpu_driver_version" {
   }
 }
 
-variable "enable_cluster_autoscaler" {
-  description = "Install Kubernetes Cluster Autoscaler with AWS managed-node-group auto-discovery."
+variable "enable_karpenter" {
+  description = "Install Karpenter on Fargate and use it as the exclusive EC2 node capacity manager."
   type        = bool
   default     = true
 }
 
-variable "cluster_autoscaler_chart_version" {
-  description = "Cluster Autoscaler Helm chart version. Its app version must match the EKS Kubernetes minor version."
+variable "karpenter_version" {
+  description = "Pinned stable Karpenter controller and CRD chart version."
   type        = string
-  default     = "9.59.0"
-}
+  default     = "1.13.1"
 
-variable "cluster_autoscaler_image_tag" {
-  description = "Cluster Autoscaler image tag; its minor version must match cluster_version."
-  type        = string
-  default     = "v1.36.1"
+  validation {
+    condition     = can(regex("^[1-9][0-9]*\\.[0-9]+\\.[0-9]+$", var.karpenter_version))
+    error_message = "karpenter_version must be a stable semantic version such as 1.13.1."
+  }
 }
 
 variable "sandbox_namespace" {
@@ -295,7 +240,7 @@ variable "enable_ebs_csi" {
 variable "sandbox_block_storage_class" {
   description = "StorageClass name used for AWS sandbox EBS-backed PVCs."
   type        = string
-  default     = "gp3"
+  default     = "gvisor-gp3-encrypted"
 }
 
 variable "tags" {

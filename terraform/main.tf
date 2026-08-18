@@ -96,301 +96,6 @@ module "eks" {
   tags = local.tags
 }
 
-resource "aws_iam_role" "gvisor_node" {
-  name = "${var.name}-gvisor-node"
-
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect = "Allow"
-        Principal = {
-          Service = "ec2.amazonaws.com"
-        }
-        Action = "sts:AssumeRole"
-      }
-    ]
-  })
-
-  tags = local.tags
-}
-
-resource "aws_iam_role_policy_attachment" "gvisor_node_worker" {
-  role       = aws_iam_role.gvisor_node.name
-  policy_arn = "arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy"
-}
-
-resource "aws_iam_role_policy_attachment" "gvisor_node_cni" {
-  role       = aws_iam_role.gvisor_node.name
-  policy_arn = "arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy"
-}
-
-resource "aws_iam_role_policy_attachment" "gvisor_node_registry" {
-  role       = aws_iam_role.gvisor_node.name
-  policy_arn = "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"
-}
-
-resource "aws_iam_role" "gpu_node" {
-  count = var.enable_gpu_node_group ? 1 : 0
-  name  = "${var.name}-gpu-node"
-
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect = "Allow"
-        Principal = {
-          Service = "ec2.amazonaws.com"
-        }
-        Action = "sts:AssumeRole"
-      }
-    ]
-  })
-
-  tags = local.tags
-}
-
-resource "aws_iam_role_policy_attachment" "gpu_node_worker" {
-  count      = var.enable_gpu_node_group ? 1 : 0
-  role       = aws_iam_role.gpu_node[0].name
-  policy_arn = "arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy"
-}
-
-resource "aws_iam_role_policy_attachment" "gpu_node_cni" {
-  count      = var.enable_gpu_node_group ? 1 : 0
-  role       = aws_iam_role.gpu_node[0].name
-  policy_arn = "arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy"
-}
-
-resource "aws_iam_role_policy_attachment" "gpu_node_registry" {
-  count      = var.enable_gpu_node_group ? 1 : 0
-  role       = aws_iam_role.gpu_node[0].name
-  policy_arn = "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"
-}
-
-resource "aws_launch_template" "gvisor_node" {
-  name_prefix = "${var.name}-gvisor-"
-  image_id    = data.aws_ami.ubuntu_eks.id
-  user_data = base64encode(templatefile("${path.module}/templates/gvisor-node-user-data.sh.tftpl", {
-    cluster_name           = module.eks.cluster_name
-    cluster_endpoint       = module.eks.cluster_endpoint
-    cluster_ca             = module.eks.cluster_certificate_authority_data
-    gvisor_release_channel = var.gvisor_release_channel
-    gvisor_release_version = var.gvisor_release_version
-  }))
-
-  metadata_options {
-    http_endpoint               = "enabled"
-    http_tokens                 = "required"
-    http_put_response_hop_limit = 2
-  }
-
-  block_device_mappings {
-    device_name = data.aws_ami.ubuntu_eks.root_device_name
-
-    ebs {
-      volume_size           = 40
-      volume_type           = "gp3"
-      encrypted             = true
-      delete_on_termination = true
-    }
-  }
-
-  tag_specifications {
-    resource_type = "instance"
-    tags          = merge(local.tags, { Name = "${var.name}-gvisor-node" })
-  }
-
-  tag_specifications {
-    resource_type = "volume"
-    tags          = local.tags
-  }
-
-  tags = local.tags
-}
-
-resource "aws_launch_template" "gpu_node" {
-  count = var.enable_gpu_node_group ? 1 : 0
-
-  name_prefix = "${var.name}-gpu-ubuntu-"
-  image_id    = data.aws_ami.ubuntu_eks.id
-  user_data = base64encode(templatefile("${path.module}/templates/ubuntu-node-user-data.sh.tftpl", {
-    cluster_name           = module.eks.cluster_name
-    cluster_endpoint       = module.eks.cluster_endpoint
-    cluster_ca             = module.eks.cluster_certificate_authority_data
-    gvisor_release_channel = var.gvisor_release_channel
-    gvisor_release_version = var.gvisor_release_version
-    gpu_driver_version     = var.gpu_driver_version
-  }))
-
-  metadata_options {
-    http_endpoint               = "enabled"
-    http_tokens                 = "required"
-    http_put_response_hop_limit = 2
-  }
-
-  block_device_mappings {
-    device_name = data.aws_ami.ubuntu_eks.root_device_name
-
-    ebs {
-      volume_size           = 80
-      volume_type           = "gp3"
-      encrypted             = true
-      delete_on_termination = true
-    }
-  }
-
-  tag_specifications {
-    resource_type = "instance"
-    tags          = merge(local.tags, { Name = "${var.name}-gpu-ubuntu-node" })
-  }
-
-  tag_specifications {
-    resource_type = "volume"
-    tags          = local.tags
-  }
-
-  tags = local.tags
-}
-
-resource "aws_eks_node_group" "gvisor" {
-  cluster_name    = module.eks.cluster_name
-  node_group_name = "${var.name}-gvisor"
-  node_role_arn   = aws_iam_role.gvisor_node.arn
-  subnet_ids      = module.vpc.private_subnets
-
-  instance_types = var.gvisor_node_instance_types
-  capacity_type  = "ON_DEMAND"
-
-  scaling_config {
-    desired_size = var.gvisor_desired_size
-    min_size     = var.gvisor_min_size
-    max_size     = var.gvisor_max_size
-  }
-
-  update_config {
-    max_unavailable = 1
-  }
-
-  launch_template {
-    id      = aws_launch_template.gvisor_node.id
-    version = aws_launch_template.gvisor_node.latest_version
-  }
-
-  labels = {
-    "runtime.gvisor.dev/enabled" = "true"
-  }
-
-  lifecycle {
-    # Cluster Autoscaler owns desired_size after the node group is created.
-    ignore_changes = [scaling_config[0].desired_size]
-  }
-
-  depends_on = [
-    module.eks,
-    aws_iam_role_policy_attachment.gvisor_node_worker,
-    aws_iam_role_policy_attachment.gvisor_node_cni,
-    aws_iam_role_policy_attachment.gvisor_node_registry
-  ]
-
-  tags = local.tags
-}
-
-resource "aws_eks_node_group" "gpu" {
-  count = var.enable_gpu_node_group ? 1 : 0
-
-  cluster_name    = module.eks.cluster_name
-  node_group_name = "${var.name}-gpu-nvproxy"
-  node_role_arn   = aws_iam_role.gpu_node[0].arn
-  subnet_ids      = module.vpc.private_subnets
-
-  instance_types = var.gpu_node_instance_types
-  capacity_type  = "ON_DEMAND"
-
-  scaling_config {
-    desired_size = var.gpu_desired_size
-    min_size     = var.gpu_min_size
-    max_size     = var.gpu_max_size
-  }
-
-  update_config {
-    max_unavailable = 1
-  }
-
-  launch_template {
-    id      = aws_launch_template.gpu_node[0].id
-    version = aws_launch_template.gpu_node[0].latest_version
-  }
-
-  labels = {
-    accelerator = var.gpu_accelerator_label
-  }
-
-  lifecycle {
-    # Cluster Autoscaler owns desired_size after the node group is created.
-    create_before_destroy = true
-    ignore_changes        = [scaling_config[0].desired_size]
-  }
-
-  depends_on = [
-    module.eks,
-    aws_iam_role_policy_attachment.gpu_node_worker,
-    aws_iam_role_policy_attachment.gpu_node_cni,
-    aws_iam_role_policy_attachment.gpu_node_registry
-  ]
-
-  tags = local.tags
-}
-
-# Keep Spot and On-Demand capacity in separate managed node groups. Cluster
-# Autoscaler prefers this group and falls back to aws_eks_node_group.gpu when
-# Spot capacity cannot register a node within gpu_spot_fallback_timeout.
-resource "aws_eks_node_group" "gpu_spot" {
-  count = var.enable_gpu_node_group && var.enable_gpu_spot_node_group ? 1 : 0
-
-  cluster_name    = module.eks.cluster_name
-  node_group_name = "${var.name}-gpu-nvproxy-spot"
-  node_role_arn   = aws_iam_role.gpu_node[0].arn
-  subnet_ids      = module.vpc.private_subnets
-
-  instance_types = var.gpu_spot_node_instance_types
-  capacity_type  = "SPOT"
-
-  scaling_config {
-    desired_size = var.gpu_spot_desired_size
-    min_size     = var.gpu_spot_min_size
-    max_size     = var.gpu_spot_max_size
-  }
-
-  update_config {
-    max_unavailable = 1
-  }
-
-  launch_template {
-    id      = aws_launch_template.gpu_node[0].id
-    version = aws_launch_template.gpu_node[0].latest_version
-  }
-
-  labels = {
-    accelerator = var.gpu_accelerator_label
-  }
-
-  lifecycle {
-    # Cluster Autoscaler owns desired_size after the node group is created.
-    create_before_destroy = true
-    ignore_changes        = [scaling_config[0].desired_size]
-  }
-
-  depends_on = [
-    module.eks,
-    aws_iam_role_policy_attachment.gpu_node_worker,
-    aws_iam_role_policy_attachment.gpu_node_cni,
-    aws_iam_role_policy_attachment.gpu_node_registry
-  ]
-
-  tags = local.tags
-}
-
 resource "kubernetes_runtime_class_v1" "gvisor" {
   metadata {
     name = "gvisor"
@@ -398,7 +103,7 @@ resource "kubernetes_runtime_class_v1" "gvisor" {
 
   handler = "runsc"
 
-  depends_on = [aws_eks_node_group.gvisor]
+  depends_on = [helm_release.karpenter_resources]
 }
 
 resource "kubernetes_runtime_class_v1" "gvisor_nvproxy" {
@@ -410,7 +115,7 @@ resource "kubernetes_runtime_class_v1" "gvisor_nvproxy" {
 
   handler = "runsc-nvproxy"
 
-  depends_on = [aws_eks_node_group.gpu]
+  depends_on = [helm_release.karpenter_resources]
 }
 
 resource "kubernetes_pod_v1" "smoke" {
@@ -432,9 +137,11 @@ resource "kubernetes_pod_v1" "smoke" {
     }
 
     container {
-      name    = "busybox"
-      image   = "busybox:1.36"
-      command = ["sh", "-c", "dmesg | head -n 20"]
+      name  = "busybox"
+      image = "busybox:1.36"
+      # Keep the pod Running long enough for the provider to observe successful
+      # scheduling; a command that exits immediately races the provider waiter.
+      command = ["sh", "-c", "dmesg | head -n 20; sleep 30"]
 
       security_context {
         allow_privilege_escalation = false

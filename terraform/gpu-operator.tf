@@ -35,5 +35,5 @@ resource "helm_release" "gpu_operator" {
     value = "true"
   }
 
-  depends_on = [aws_eks_node_group.gpu]
+  depends_on = [helm_release.karpenter_resources]
 }

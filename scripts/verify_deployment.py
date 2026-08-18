@@ -4,17 +4,26 @@ import argparse
 import os
 import uuid
 
-from gvisor_sandbox import GPU, EBSBlockStorage, S3ObjectStorage, SandboxPlatform, SandboxSpec
+from gvisor_sandbox import GPU, EBSBlockStorage, RunResult, S3ObjectStorage, SandboxPlatform, SandboxSpec
 
 
 def verify_control_plane(platform: SandboxPlatform, *, gpu_enabled: bool) -> None:
     apps = platform._apps_api()
-    autoscalers = apps.list_namespaced_deployment(
-        "kube-system",
-        label_selector="app.kubernetes.io/instance=cluster-autoscaler",
+    controllers = apps.list_namespaced_deployment(
+        "karpenter",
+        label_selector="app.kubernetes.io/name=karpenter",
     ).items
-    if len(autoscalers) != 1 or not autoscalers[0].status.available_replicas:
-        raise RuntimeError("Cluster Autoscaler deployment is not available")
+    if len(controllers) != 1 or not controllers[0].status.available_replicas:
+        raise RuntimeError("Karpenter deployment is not available")
+    from kubernetes import client
+
+    custom = client.CustomObjectsApi()
+    for name in ("gvisor-cpu", "gvisor-gpu") if gpu_enabled else ("gvisor-cpu",):
+        node_pool = custom.get_cluster_custom_object("karpenter.sh", "v1", "nodepools", name)
+        requirements = node_pool["spec"]["template"]["spec"]["requirements"]
+        capacity = next(item for item in requirements if item["key"] == "karpenter.sh/capacity-type")
+        if set(capacity["values"]) != {"spot", "on-demand"}:
+            raise RuntimeError(f"Karpenter NodePool {name!r} does not provide Spot with On-Demand fallback")
     if gpu_enabled:
         apps.read_namespaced_deployment("gpu-operator", "gpu-operator")
 
@@ -80,6 +89,8 @@ print((torch.ones(16, device="cuda") * 2).sum().item())
             timeout_seconds=2400,
             ttl_seconds_after_finished=3600,
         )
+        if not isinstance(result, RunResult):
+            raise RuntimeError("GPU verification unexpectedly returned before the job completed")
         if not result.ok or result.runtime_class_name != "gvisor-nvproxy":
             raise RuntimeError(f"GPU verification failed: {result}")
     finally:

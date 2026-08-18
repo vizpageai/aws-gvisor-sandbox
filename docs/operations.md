@@ -10,8 +10,8 @@ the test. GPU verification can take tens of minutes when scaling from zero.
 ## Routine checks
 
 - Confirm EKS control-plane and VPC flow logs are arriving in CloudWatch.
-- Check `cluster-autoscaler` logs for failed scale-ups and exhausted quotas.
-- Confirm GPU nodes normally use `eks.amazonaws.com/capacityType=SPOT`, and
+- Check Karpenter NodeClaims and controller logs for failed launches and quotas.
+- Confirm dynamic nodes normally use `karpenter.sh/capacity-type=spot`, and
   alert if repeated Spot failures force sustained On-Demand usage.
 - Check GPU Operator ClusterPolicy status and validator pods.
 - Confirm GPU pods report `runtimeClassName: gvisor-nvproxy`; alert on native
@@ -29,9 +29,9 @@ workspace volumes before storing irreplaceable data. Test restores regularly.
 
 ## Upgrades
 
-Cluster Autoscaler must match the Kubernetes control-plane minor version.
-Upgrade EKS one minor version at a time and replace/update worker AMIs at every
-step. Upgrades drain and replace workers, so review PodDisruptionBudgets,
+Keep Karpenter within its published Kubernetes compatibility matrix and upgrade
+EKS one minor version at a time. Karpenter detects AMI/NodeClass drift and
+replaces workers, so review PodDisruptionBudgets,
 backups, available capacity, and maintenance windows first. The
 `scripts/upgrade-eks-to-1.36.ps1` helper reconciles the current minor before
 advancing through each supported minor from 1.32 to 1.36. Review every

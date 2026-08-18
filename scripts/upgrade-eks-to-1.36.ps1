@@ -59,12 +59,6 @@ foreach ($version in $versionsToApply) {
         "-var=enable_gpu_node_group=true"
     )
 
-    if ($version -ne "1.36") {
-        # The repository pins a 1.36 autoscaler image. Do not run it against an
-        # intermediate control-plane version during the staged upgrade.
-        $commonArguments += "-var=enable_cluster_autoscaler=false"
-    }
-
     # Apply the EKS module first. Root Kubernetes/Helm providers depend on
     # values that Terraform marks unknown while the control plane is changing.
     $controlPlaneArguments = $commonArguments + "-target=module.eks"

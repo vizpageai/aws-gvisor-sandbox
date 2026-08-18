@@ -18,6 +18,8 @@ the container the host kernel ABI.
 - CPU sandboxes isolated with a pinned, checksum-verified gVisor release.
 - NVIDIA A10G, T4, or L4 GPU workloads isolated with gVisor nvproxy, GPU Operator, and
   scale-from-zero.
+- Karpenter-managed CPU and GPU capacity prefers diversified Spot offerings and
+  automatically falls back to On-Demand when Spot is unavailable.
 - Reusable sandboxes, synchronous jobs, and detached jobs from one Python API
   and CLI.
 - Optional persistent EBS workspaces and IRSA-authorized S3 object storage.
@@ -35,16 +37,18 @@ flowchart LR
     E --> G[GPU sandbox or job]
     C --> R[gVisor runsc\nUbuntu CPU node]
     G --> N[gVisor nvproxy\nUbuntu GPU node]
-    A[Cluster Autoscaler] --> N
+    A[Karpenter on Fargate] --> R
+    A --> N
     C --> S[(S3 objects)]
     C --> B[(EBS workspace)]
     G --> S
     G --> B
 ```
 
-The CPU pool keeps one node online for system services. The GPU pool starts at
-zero and scales up when a pod requests `nvidia.com/gpu` with the configured
-accelerator label. Runtime `auto` selects `gvisor` for CPU and
+Karpenter itself runs on EKS Fargate, so it remains available when all EC2
+workers have scaled to zero. CPU and GPU NodePools permit both Spot and
+On-Demand capacity; Karpenter prefers Spot and uses On-Demand when compatible
+Spot offerings are unavailable. Runtime `auto` selects `gvisor` for CPU and
 `gvisor-nvproxy` for GPU. Native GPU execution is opt-in with
 `--runtime native` and is only appropriate for trusted compatibility jobs.
 
@@ -73,7 +77,7 @@ bash scripts/deploy.sh
 
 The deployment helper restricts the EKS public endpoint to your current `/32`,
 applies Terraform, configures kubeconfig, installs the package, and runs
-self-cleaning CPU/gVisor, EBS, S3/IRSA, autoscaling, and CUDA acceptance tests.
+self-cleaning CPU/gVisor, EBS, S3/IRSA, Karpenter, and CUDA acceptance tests.
 It creates billable AWS resources and can take tens of minutes.
 
 Create a CPU sandbox:

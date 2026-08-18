@@ -1,0 +1,75 @@
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: gvisor-cpu
+spec:
+  amiFamily: Custom
+  role: {{ .Values.nodeRole | quote }}
+  amiSelectorTerms:
+    - id: {{ .Values.amiID | quote }}
+  subnetSelectorTerms:
+{{- range .Values.subnetIDs }}
+    - id: {{ . | quote }}
+{{- end }}
+  securityGroupSelectorTerms:
+{{- range .Values.securityGroupIDs }}
+    - id: {{ . | quote }}
+{{- end }}
+  metadataOptions:
+    httpEndpoint: enabled
+    httpProtocolIPv6: disabled
+    httpPutResponseHopLimit: 1
+    httpTokens: required
+  blockDeviceMappings:
+    - deviceName: {{ .Values.rootDeviceName | quote }}
+      rootVolume: true
+      ebs:
+        encrypted: true
+        deleteOnTermination: true
+        volumeSize: 40Gi
+        volumeType: gp3
+  userData: |
+{{ .Values.cpu.userData | indent 4 }}
+  tags:
+{{- range $key, $value := .Values.tags }}
+    {{ $key }}: {{ $value | quote }}
+{{- end }}
+---
+{{- if .Values.gpu.enabled }}
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: gvisor-gpu
+spec:
+  amiFamily: Custom
+  role: {{ .Values.nodeRole | quote }}
+  amiSelectorTerms:
+    - id: {{ .Values.amiID | quote }}
+  subnetSelectorTerms:
+{{- range .Values.subnetIDs }}
+    - id: {{ . | quote }}
+{{- end }}
+  securityGroupSelectorTerms:
+{{- range .Values.securityGroupIDs }}
+    - id: {{ . | quote }}
+{{- end }}
+  metadataOptions:
+    httpEndpoint: enabled
+    httpProtocolIPv6: disabled
+    httpPutResponseHopLimit: 1
+    httpTokens: required
+  blockDeviceMappings:
+    - deviceName: {{ .Values.rootDeviceName | quote }}
+      rootVolume: true
+      ebs:
+        encrypted: true
+        deleteOnTermination: true
+        volumeSize: 80Gi
+        volumeType: gp3
+  userData: |
+{{ .Values.gpu.userData | indent 4 }}
+  tags:
+{{- range $key, $value := .Values.tags }}
+    {{ $key }}: {{ $value | quote }}
+{{- end }}
+{{- end }}
