@@ -12,9 +12,7 @@ spec:
     - id: {{ . | quote }}
 {{- end }}
   securityGroupSelectorTerms:
-{{- range .Values.securityGroupIDs }}
-    - id: {{ . | quote }}
-{{- end }}
+    - id: {{ .Values.securityGroupID | quote }}
   metadataOptions:
     httpEndpoint: enabled
     httpProtocolIPv6: disabled
@@ -50,9 +48,7 @@ spec:
     - id: {{ . | quote }}
 {{- end }}
   securityGroupSelectorTerms:
-{{- range .Values.securityGroupIDs }}
-    - id: {{ . | quote }}
-{{- end }}
+    - id: {{ .Values.securityGroupID | quote }}
   metadataOptions:
     httpEndpoint: enabled
     httpProtocolIPv6: disabled

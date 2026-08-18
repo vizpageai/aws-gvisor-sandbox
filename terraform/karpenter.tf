@@ -109,16 +109,13 @@ resource "helm_release" "karpenter_resources" {
   timeout   = 600
 
   values = [yamlencode({
-    clusterName    = module.eks.cluster_name
-    nodeRole       = module.karpenter[0].node_iam_role_name
-    amiID          = data.aws_ami.ubuntu_eks.id
-    rootDeviceName = data.aws_ami.ubuntu_eks.root_device_name
-    subnetIDs      = module.vpc.private_subnets
-    securityGroupIDs = [
-      module.eks.node_security_group_id,
-      module.eks.cluster_primary_security_group_id,
-    ]
-    tags = local.tags
+    clusterName     = module.eks.cluster_name
+    nodeRole        = module.karpenter[0].node_iam_role_name
+    amiID           = data.aws_ami.ubuntu_eks.id
+    rootDeviceName  = data.aws_ami.ubuntu_eks.root_device_name
+    subnetIDs       = module.vpc.private_subnets
+    securityGroupID = module.eks.node_security_group_id
+    tags            = local.tags
     cpu = {
       instanceTypes = var.gvisor_node_instance_types
       maxNodes      = var.gvisor_max_size

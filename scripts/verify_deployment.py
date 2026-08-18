@@ -28,7 +28,9 @@ def verify_control_plane(platform: SandboxPlatform, *, gpu_enabled: bool) -> Non
         apps.read_namespaced_deployment("gpu-operator", "gpu-operator")
 
 
-def verify_cpu_storage(platform: SandboxPlatform, *, bucket: str, region: str, suffix: str) -> None:
+def verify_cpu_storage(
+    platform: SandboxPlatform, *, bucket: str, region: str, storage_class: str, suffix: str
+) -> None:
     name = f"release-cpu-{suffix}"
     prefix = f"release-verification/{name}"
     sandbox = platform.create(
@@ -36,7 +38,7 @@ def verify_cpu_storage(platform: SandboxPlatform, *, bucket: str, region: str, s
         SandboxSpec(
             image="python:3.12-slim",
             s3=S3ObjectStorage(bucket=bucket, prefix=prefix, region=region),
-            ebs=EBSBlockStorage(size_gib=1),
+            ebs=EBSBlockStorage(size_gib=1, storage_class_name=storage_class),
         ),
         timeout_seconds=900,
     )
@@ -93,6 +95,7 @@ print((torch.ones(16, device="cuda") * 2).sum().item())
             raise RuntimeError("GPU verification unexpectedly returned before the job completed")
         if not result.ok or result.runtime_class_name != "gvisor-nvproxy":
             raise RuntimeError(f"GPU verification failed: {result}")
+        print(f"GPU verification passed with gVisor nvproxy:\n{result.logs.strip()}")
     finally:
         try:
             platform.job(name).delete()
@@ -106,13 +109,20 @@ def main() -> None:
     parser.add_argument("--namespace", default="default")
     parser.add_argument("--region", default=os.getenv("AWS_REGION", "us-east-1"))
     parser.add_argument("--s3-bucket", required=True)
+    parser.add_argument("--storage-class", default="gvisor-gp3-encrypted")
     parser.add_argument("--skip-gpu", action="store_true")
     args = parser.parse_args()
 
     suffix = uuid.uuid4().hex[:8]
     platform = SandboxPlatform(namespace=args.namespace)
     verify_control_plane(platform, gpu_enabled=not args.skip_gpu)
-    verify_cpu_storage(platform, bucket=args.s3_bucket, region=args.region, suffix=suffix)
+    verify_cpu_storage(
+        platform,
+        bucket=args.s3_bucket,
+        region=args.region,
+        storage_class=args.storage_class,
+        suffix=suffix,
+    )
     if not args.skip_gpu:
         verify_gpu(platform, suffix=suffix)
     print("Deployment verification passed.")

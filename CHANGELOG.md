@@ -12,8 +12,9 @@
   using diversified Spot capacity with automatic On-Demand fallback.
 - Added mixed-capacity CPU and GPU NodePools, interruption handling, Fargate-hosted
   Karpenter controllers, and custom Ubuntu gVisor/nvproxy node bootstrap.
-- Attached both EKS worker and cluster security groups to Karpenter nodes so
-  Fargate controllers retain DNS and API connectivity during consolidation.
+- Allowed VPC-scoped DNS traffic to Karpenter's worker security group so
+  Fargate controllers retain DNS connectivity without attaching the EKS
+  cluster security group to worker nodes.
 
 ## 0.7.0 - 2026-08-17
 

@@ -54,8 +54,10 @@ spec:
         kind: EC2NodeClass
         name: gvisor-gpu
       taints:
-        - key: accelerator
-          value: {{ .Values.gpu.accelerator | quote }}
+        # GPU Operator DaemonSets already tolerate this standard taint. A
+        # custom accelerator taint prevents NFD and the driver from starting.
+        - key: nvidia.com/gpu
+          value: "true"
           effect: NoSchedule
       expireAfter: 720h
       terminationGracePeriod: 10m

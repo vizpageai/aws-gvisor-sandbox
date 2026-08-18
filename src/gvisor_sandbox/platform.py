@@ -407,9 +407,8 @@ class SandboxPlatform:
         if spec.gpu is not None:
             tolerations = [
                 client.V1Toleration(
-                    key="accelerator",
-                    operator="Equal",
-                    value=self.gpu_node_selector.get("accelerator", "nvidia-gpu"),
+                    key="nvidia.com/gpu",
+                    operator="Exists",
                     effect="NoSchedule",
                 )
             ]

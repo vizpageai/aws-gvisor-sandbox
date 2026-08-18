@@ -93,6 +93,28 @@ module "eks" {
     }
   }
 
+  # Karpenter controllers run on Fargate and use CoreDNS endpoints hosted on
+  # EC2 worker ENIs. Permit DNS from the VPC without attaching the EKS cluster
+  # security group to nodes, which breaks load-balancer SG discovery.
+  node_security_group_additional_rules = {
+    ingress_cluster_dns_tcp = {
+      description = "CoreDNS TCP from EKS Fargate pods"
+      protocol    = "tcp"
+      from_port   = 53
+      to_port     = 53
+      type        = "ingress"
+      cidr_blocks = [module.vpc.vpc_cidr_block]
+    }
+    ingress_cluster_dns_udp = {
+      description = "CoreDNS UDP from EKS Fargate pods"
+      protocol    = "udp"
+      from_port   = 53
+      to_port     = 53
+      type        = "ingress"
+      cidr_blocks = [module.vpc.vpc_cidr_block]
+    }
+  }
+
   tags = local.tags
 }
 
