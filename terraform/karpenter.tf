@@ -27,6 +27,11 @@ module "karpenter" {
   cluster_name          = module.eks.cluster_name
   namespace             = local.karpenter_namespace
   enable_v1_permissions = true
+  iam_policy_statements = [{
+    sid       = "AllowInstanceProfileGarbageCollection"
+    actions   = ["iam:ListInstanceProfiles"]
+    resources = ["*"]
+  }]
 
   enable_pod_identity             = false
   create_pod_identity_association = false

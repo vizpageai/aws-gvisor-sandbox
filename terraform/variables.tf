@@ -106,7 +106,11 @@ variable "enable_gpu_node_group" {
 variable "gpu_node_instance_types" {
   description = "EC2 instance types for the GPU node group. The defaults provide nvproxy-supported A10G, T4, and L4 capacity options."
   type        = list(string)
-  default     = ["g5.xlarge", "g4dn.xlarge", "g6.xlarge"]
+  default = [
+    "g4dn.xlarge", "g4dn.2xlarge",
+    "g5.xlarge", "g5.2xlarge",
+    "g6.xlarge", "g6.2xlarge",
+  ]
 }
 
 variable "gpu_max_size" {
@@ -118,7 +122,11 @@ variable "gpu_max_size" {
 variable "gpu_spot_node_instance_types" {
   description = "Additional GPU types used by Karpenter to diversify Spot capacity and provide On-Demand fallback."
   type        = list(string)
-  default     = ["g5.xlarge", "g4dn.xlarge", "g6.xlarge"]
+  default = [
+    "g4dn.xlarge", "g4dn.2xlarge",
+    "g5.xlarge", "g5.2xlarge",
+    "g6.xlarge", "g6.2xlarge",
+  ]
 
   validation {
     condition     = length(var.gpu_spot_node_instance_types) > 1

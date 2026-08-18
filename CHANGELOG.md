@@ -15,6 +15,8 @@
 - Allowed VPC-scoped DNS traffic to Karpenter's worker security group so
   Fargate controllers retain DNS connectivity without attaching the EKS
   cluster security group to worker nodes.
+- Added instance-profile garbage-collection permission and six diversified GPU
+  instance choices for reliable Spot provisioning and On-Demand fallback.
 
 ## 0.7.0 - 2026-08-17
 
