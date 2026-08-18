@@ -98,7 +98,7 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:d95e03d63a71a6423c143077b2ff672cf291e3f20c7a709a0e317c1e7800df9c
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:9978bc857ed4b45cdeadc31ac1516060ca991a7f2273f4addc394c14f1dee485
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
@@ -122,6 +122,8 @@ spec:
           value: 100Gi
         - name: GVISOR_APP_TENANT_MAX_PODS
           value: "5"
+        - name: GVISOR_APP_DNS_SERVICE_CIDR
+          value: 172.20.0.10/32
         - name: GVISOR_APP_PUBLIC_SITE_BUCKET
           value: gvisor-chatgpt-sites-045064753427-us-east-1
         - name: GVISOR_APP_CLOUDFRONT_DOMAIN
@@ -132,7 +134,7 @@ spec:
               name: gvisor-chatgpt-app-secrets
               key: storage-signing-secret
         - name: GVISOR_APP_SANDBOX_STORAGE_ENDPOINT
-          value: http://gvisor-chatgpt-storage:8000/storage/v1
+          value: http://gvisor-chatgpt-storage.default.svc.cluster.local:8000/storage/v1
         - name: GVISOR_APP_STORAGE_CLASS
           value: gvisor-gp3-encrypted
         - name: GVISOR_APP_ALLOWED_IMAGES

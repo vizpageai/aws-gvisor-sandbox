@@ -493,7 +493,14 @@ def _ensure_tenant_resources(default_size_gib: int | None = None) -> dict[str, s
                                     match_labels={"kubernetes.io/metadata.name": "kube-system"}
                                 ),
                                 pod_selector=client.V1LabelSelector(match_labels={"k8s-app": "kube-dns"}),
-                            )
+                            ),
+                            # EKS VPC CNI can evaluate the pre-DNAT ClusterIP;
+                            # explicitly allow the kube-dns service address too.
+                            client.V1NetworkPolicyPeer(
+                                ip_block=client.V1IPBlock(
+                                    cidr=os.getenv("GVISOR_APP_DNS_SERVICE_CIDR", "172.20.0.10/32")
+                                )
+                            ),
                         ],
                         ports=[
                             client.V1NetworkPolicyPort(port=53, protocol="UDP"),

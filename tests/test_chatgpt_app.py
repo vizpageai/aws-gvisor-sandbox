@@ -98,6 +98,28 @@ class ChatGptAppTests(unittest.TestCase):
             "users/0123456789abcdef/home",
         )
 
+    def test_tenant_policy_allows_eks_dns_service_ip(self) -> None:
+        core = MagicMock()
+        networking = MagicMock()
+        with (
+            patch.object(
+                server,
+                "_tenant_record",
+                return_value={"tenant_id": "a" * 24, "namespace": f"tenant-{'a' * 24}"},
+            ),
+            patch.object(server, "_ensure_user_storage"),
+            patch("kubernetes.config.load_kube_config"),
+            patch("kubernetes.client.CoreV1Api", return_value=core),
+            patch("kubernetes.client.NetworkingV1Api", return_value=networking),
+            patch.dict(os.environ, {"GVISOR_APP_DNS_SERVICE_CIDR": "172.20.0.10/32"}, clear=True),
+        ):
+            server._ensure_tenant_resources()
+
+        policy = networking.create_namespaced_network_policy.call_args.args[1]
+        dns_peers = policy.spec.egress[0].to
+        self.assertEqual(dns_peers[1].ip_block.cidr, "172.20.0.10/32")
+        self.assertEqual(policy.spec.ingress, [])
+
     @patch("gvisor_chatgpt_app.server.get_access_token")
     def test_sandbox_storage_environment_contains_no_aws_credentials(self, get_token) -> None:
         get_token.return_value = self.token
