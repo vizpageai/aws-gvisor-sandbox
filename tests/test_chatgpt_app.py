@@ -11,7 +11,7 @@ from mcp.server.auth.provider import AccessToken
 from starlette.testclient import TestClient
 
 from gvisor_chatgpt_app import server
-from gvisor_sandbox import SandboxStatus
+from gvisor_sandbox import EBSBlockStorage, SandboxStatus
 
 
 class ChatGptAppTests(unittest.TestCase):
@@ -33,6 +33,49 @@ class ChatGptAppTests(unittest.TestCase):
         self.assertEqual(name, server._sandbox_name("analysis"))
 
     @patch("gvisor_chatgpt_app.server.get_access_token")
+    def test_registered_tenant_uses_random_id_and_dedicated_namespace(self, get_token) -> None:
+        get_token.return_value = self.token
+        table = MagicMock()
+        table.get_item.return_value = {}
+        dynamodb = MagicMock()
+        dynamodb.Table.return_value = table
+        with (
+            patch.dict(os.environ, {"GVISOR_APP_USER_TABLE": "users"}, clear=True),
+            patch("boto3.resource", return_value=dynamodb),
+            patch("secrets.token_hex", return_value="a" * 24),
+        ):
+            record = server._tenant_record()
+
+        self.assertEqual(record["tenant_id"], "a" * 24)
+        self.assertEqual(record["namespace"], f"tenant-{'a' * 24}")
+        stored = table.put_item.call_args.kwargs["Item"]
+        self.assertNotIn("user-123", repr(stored))
+        self.assertNotIn("https://identity.example", repr(stored))
+
+    @patch("gvisor_chatgpt_app.server.get_access_token")
+    def test_existing_s3_user_keeps_prefix_but_moves_to_tenant_namespace(self, get_token) -> None:
+        get_token.return_value = self.token
+        table = MagicMock()
+        table.get_item.return_value = {}
+        dynamodb = MagicMock()
+        dynamodb.Table.return_value = table
+        s3 = MagicMock()
+        s3.list_objects_v2.return_value = {"Contents": [{"Key": "legacy"}]}
+        with (
+            patch.dict(
+                os.environ,
+                {"GVISOR_APP_USER_TABLE": "users", "GVISOR_APP_S3_BUCKET": "artifacts"},
+                clear=True,
+            ),
+            patch("boto3.resource", return_value=dynamodb),
+            patch.object(server, "_s3_client", return_value=s3),
+        ):
+            record = server._tenant_record()
+
+        self.assertEqual(record["tenant_id"], "c2adeaed6ed66c8b")
+        self.assertEqual(record["namespace"], "tenant-c2adeaed6ed66c8b")
+
+    @patch("gvisor_chatgpt_app.server.get_access_token")
     def test_s3_prefix_is_tenant_scoped(self, get_token) -> None:
         get_token.return_value = self.token
         self.assertRegex(server._s3_prefix("demo"), r"^users/[0-9a-f]{16}/sandboxes/demo$")
@@ -49,6 +92,12 @@ class ChatGptAppTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             server._internal_s3_prefix("unscoped-sandbox")
 
+    def test_internal_user_home_prefix_is_tenant_scoped(self) -> None:
+        self.assertEqual(
+            server._internal_user_s3_prefix("cgpt-0123456789abcdef-demo"),
+            "users/0123456789abcdef/home",
+        )
+
     @patch("gvisor_chatgpt_app.server.get_access_token")
     def test_sandbox_storage_environment_contains_no_aws_credentials(self, get_token) -> None:
         get_token.return_value = self.token
@@ -62,8 +111,9 @@ class ChatGptAppTests(unittest.TestCase):
             clear=True,
         ):
             env = server._sandbox_s3_env("demo")
-        self.assertEqual(env["SANDBOX_S3_URI"], "s3://artifacts/users/c2adeaed6ed66c8b/sandboxes/demo")
-        self.assertIn("/cgpt-c2adeaed6ed66c8b-demo/objects", env["SANDBOX_STORAGE_ENDPOINT"])
+        self.assertEqual(env["SANDBOX_S3_URI"], "s3://artifacts/users/c2adeaed6ed66c8b/home")
+        self.assertIn("/cgpt-c2adeaed6ed66c8b-demo/home", env["SANDBOX_STORAGE_ENDPOINT"])
+        self.assertEqual(env["SANDBOX_ARTIFACT_S3_PREFIX"], "users/c2adeaed6ed66c8b/sandboxes/demo")
         self.assertIn("SANDBOX_STORAGE_TOKEN", env)
         self.assertNotIn("AWS_ACCESS_KEY_ID", env)
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
@@ -286,6 +336,9 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(server, "get_access_token", return_value=token),
             patch.object(server, "_platform", return_value=platform),
+            patch.object(server, "_ensure_tenant_resources"),
+            patch.object(server, "_ensure_user_storage", return_value=EBSBlockStorage(pvc_name="storage-default")),
+            patch.object(server, "_assert_storage_available"),
         ):
             app = server.create_app()
             await app.call_tool("create_sandbox", {"sandbox": "test", "security_profile": "developer"})
@@ -320,13 +373,16 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(server, "get_access_token", return_value=token),
             patch.object(server, "_platform", return_value=platform),
+            patch.object(server, "_ensure_tenant_resources"),
+            patch.object(server, "_ensure_user_storage", return_value=EBSBlockStorage(pvc_name="storage-default")),
+            patch.object(server, "_assert_storage_available"),
         ):
             app = server.create_app()
             await app.call_tool("create_sandbox", {"sandbox": "stored"})
 
         env = platform.create.call_args.args[1].env
         self.assertEqual(env["SANDBOX_S3_BUCKET"], "artifacts")
-        self.assertRegex(env["SANDBOX_S3_PREFIX"], r"^users/[0-9a-f]{16}/sandboxes/stored$")
+        self.assertRegex(env["SANDBOX_S3_PREFIX"], r"^users/[0-9a-f]{16}/home$")
         self.assertIn("SANDBOX_STORAGE_TOKEN", env)
 
     async def test_chatgpt_can_write_sign_and_publish_s3_site(self) -> None:
@@ -430,6 +486,9 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(server, "get_access_token", return_value=token),
             patch.object(server, "_platform", return_value=platform),
+            patch.object(server, "_ensure_tenant_resources"),
+            patch.object(server, "_ensure_user_storage", return_value=EBSBlockStorage(pvc_name="storage-default")),
+            patch.object(server, "_assert_storage_available"),
         ):
             app = server.create_app()
             await app.call_tool("create_codex_sandbox", {"sandbox": "codex"})
@@ -438,5 +497,5 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spec.env["CODEX_HOME"], "/workspace/.codex")
         self.assertEqual(spec.env["HOME"], "/workspace")
         self.assertEqual(spec.security_profile.value, "restricted")
-        self.assertRegex(spec.ebs.pvc_name, r"^cgpt-[0-9a-f]{16}-codex-codex$")
+        self.assertEqual(spec.ebs.pvc_name, "storage-default")
         self.assertFalse(platform.create.call_args.kwargs["wait"])

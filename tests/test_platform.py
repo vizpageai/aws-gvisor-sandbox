@@ -107,6 +107,31 @@ class PlatformResourceTests(unittest.TestCase):
         self.assertEqual(env["SANDBOX_WORKSPACE"], "/work")
         self.assertEqual(container.volume_mounts[0].mount_path, "/work")
 
+    def test_pvc_uses_single_pod_access_mode(self) -> None:
+        core = MagicMock()
+        storage = EBSBlockStorage(pvc_name="storage-default", access_mode="ReadWriteOncePod")
+        with patch.object(self.platform, "_core_api", return_value=core):
+            self.platform._ensure_pvc("stored-agent", storage)
+
+        pvc = core.create_namespaced_persistent_volume_claim.call_args.args[1]
+        self.assertEqual(pvc.spec.access_modes, ["ReadWriteOncePod"])
+
+    def test_storage_consumers_only_returns_active_mounts(self) -> None:
+        active = self.platform._deployment(
+            "active", SandboxSpec(ebs=EBSBlockStorage(pvc_name="storage-default")), replicas=1
+        )
+        stopped = self.platform._deployment(
+            "stopped", SandboxSpec(ebs=EBSBlockStorage(pvc_name="storage-default")), replicas=0
+        )
+        apps = MagicMock()
+        apps.list_namespaced_deployment.return_value.items = [active, stopped]
+        with patch.object(self.platform, "_apps_api", return_value=apps):
+            self.assertEqual(self.platform.storage_consumers("storage-default"), ["active"])
+            self.assertEqual(
+                self.platform.storage_consumers("storage-default", active_only=False),
+                ["active", "stopped"],
+            )
+
     def test_spec_annotation_round_trips(self) -> None:
         original = SandboxSpec(
             runtime="native",

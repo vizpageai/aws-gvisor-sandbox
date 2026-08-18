@@ -138,6 +138,27 @@ class SandboxPlatform:
         apps.patch_namespaced_deployment(name, self.namespace, body)
         return SandboxHandle(self, name)
 
+    def storage_consumers(
+        self, pvc_name: str, *, exclude: str | None = None, active_only: bool = True
+    ) -> builtins.list[str]:
+        """Return active managed sandboxes whose pod templates mount a PVC."""
+
+        consumers: builtins.list[str] = []
+        deployments = self._apps_api().list_namespaced_deployment(
+            self.namespace, label_selector=f"{MANAGED_LABEL}=true,{KIND_LABEL}=sandbox"
+        )
+        for deployment in deployments.items:
+            if deployment.metadata.name == exclude or (active_only and (deployment.spec.replicas or 0) == 0):
+                continue
+            volumes = deployment.spec.template.spec.volumes or []
+            if any(
+                volume.persistent_volume_claim is not None
+                and volume.persistent_volume_claim.claim_name == pvc_name
+                for volume in volumes
+            ):
+                consumers.append(deployment.metadata.name)
+        return consumers
+
     def list(self) -> list[SandboxStatus]:
         deployments = self._apps_api().list_namespaced_deployment(
             self.namespace,
@@ -165,6 +186,10 @@ class SandboxPlatform:
             gpu=stored_spec.gpu,
             stopped=stopped,
         )
+
+    def sandbox_spec(self, name: str) -> SandboxSpec:
+        deployment = self._apps_api().read_namespaced_deployment(self._validate_name(name), self.namespace)
+        return self._stored_spec(deployment.metadata.annotations or {})
 
     def start(self, name: str, *, wait: bool = True, timeout_seconds: int = 600) -> SandboxStatus:
         self._scale(name, 1)
@@ -433,7 +458,7 @@ class SandboxPlatform:
                 labels={MANAGED_LABEL: "true", NAME_LABEL: name, KIND_LABEL: "storage"},
             ),
             spec=client.V1PersistentVolumeClaimSpec(
-                access_modes=["ReadWriteOnce"],
+                access_modes=[storage.access_mode],
                 storage_class_name=storage.storage_class_name,
                 resources=client.V1VolumeResourceRequirements(requests={"storage": f"{storage.size_gib}Gi"}),
             ),

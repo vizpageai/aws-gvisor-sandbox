@@ -133,12 +133,12 @@ terraform -chdir=terraform validate
 
 ## Project status
 
-Version 0.7.0 is a release candidate. Local lint, typing, tests, Terraform
+Version 0.8.0 is a release candidate. Local lint, typing, tests, Terraform
 validation, and package checks are automated. Maintainers must run the AWS
 acceptance test in a clean or explicitly approved test account before each
-release. This is not a complete hostile multi-tenant service: operators must
-add tenant-specific IAM, Kubernetes RBAC, quotas, and account/cluster isolation
-appropriate to their threat model.
+release. The ChatGPT app provisions per-user namespaces, quotas, network
+policies, encrypted EBS, and S3 prefixes. AWS account or cluster isolation is
+still required when a shared cluster is not an acceptable trust boundary.
 
 ## License
 

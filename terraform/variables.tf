@@ -274,6 +274,18 @@ variable "chatgpt_app_iam_role_name" {
   default     = "gvisor-chatgpt-app"
 }
 
+variable "enable_chatgpt_multi_tenancy" {
+  description = "Create the durable ChatGPT user registry and least-privilege registry access for the MCP role."
+  type        = bool
+  default     = false
+}
+
+variable "chatgpt_user_table_name" {
+  description = "DynamoDB table mapping OAuth identities to opaque tenant records."
+  type        = string
+  default     = "gvisor-chatgpt-users"
+}
+
 variable "enable_ebs_csi" {
   description = "Install the AWS EBS CSI driver add-on and create a gp3 StorageClass for sandbox block storage."
   type        = bool

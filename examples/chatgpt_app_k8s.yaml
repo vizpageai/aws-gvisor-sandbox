@@ -40,6 +40,43 @@ roleRef:
   kind: Role
   name: gvisor-chatgpt-app
 ---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: gvisor-chatgpt-tenant-controller
+rules:
+- apiGroups: [""]
+  resources: ["namespaces"]
+  verbs: ["create", "get", "patch"]
+- apiGroups: [""]
+  resources: ["pods", "pods/log", "persistentvolumeclaims", "events", "serviceaccounts", "resourcequotas", "limitranges"]
+  verbs: ["create", "get", "list", "watch", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["pods/exec"]
+  verbs: ["create", "get"]
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["create", "get", "list", "patch", "delete"]
+- apiGroups: ["apps"]
+  resources: ["deployments/scale"]
+  verbs: ["get", "patch"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: ["create", "get", "list", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: gvisor-chatgpt-tenant-controller
+subjects:
+- kind: ServiceAccount
+  name: gvisor-chatgpt-app
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: gvisor-chatgpt-tenant-controller
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -75,6 +112,16 @@ spec:
           value: https://sandbox.vizpageai.com/mcp
         - name: GVISOR_APP_S3_BUCKET
           value: gvisor-chatgpt-artifacts-045064753427-us-east-1
+        - name: GVISOR_APP_USER_TABLE
+          value: gvisor-chatgpt-users
+        - name: GVISOR_APP_DEFAULT_EBS_GIB
+          value: "8"
+        - name: GVISOR_APP_TENANT_MAX_VOLUMES
+          value: "5"
+        - name: GVISOR_APP_TENANT_MAX_STORAGE
+          value: 100Gi
+        - name: GVISOR_APP_TENANT_MAX_PODS
+          value: "5"
         - name: GVISOR_APP_PUBLIC_SITE_BUCKET
           value: gvisor-chatgpt-sites-045064753427-us-east-1
         - name: GVISOR_APP_CLOUDFRONT_DOMAIN

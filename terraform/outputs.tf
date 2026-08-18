@@ -77,3 +77,8 @@ output "chatgpt_static_site_cloudfront_domain" {
   description = "CloudFront domain serving public ChatGPT static-site releases."
   value       = var.enable_chatgpt_static_sites ? aws_cloudfront_distribution.chatgpt_static_sites[0].domain_name : null
 }
+
+output "chatgpt_user_table_name" {
+  description = "DynamoDB table storing opaque OAuth-to-tenant registrations."
+  value       = var.enable_chatgpt_multi_tenancy ? aws_dynamodb_table.chatgpt_users[0].name : null
+}

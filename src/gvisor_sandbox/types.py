@@ -109,12 +109,15 @@ class EBSBlockStorage:
     storage_class_name: str = "gp3"
     mount_path: str = "/workspace"
     pvc_name: str | None = None
+    access_mode: str = "ReadWriteOnce"
 
     def __post_init__(self) -> None:
         if self.size_gib < 1:
             raise ValueError("EBS block storage size must be at least 1 GiB")
         if not self.mount_path.startswith("/"):
             raise ValueError("EBS block storage mount_path must be absolute")
+        if self.access_mode not in {"ReadWriteOnce", "ReadWriteOncePod"}:
+            raise ValueError("EBS access_mode must be ReadWriteOnce or ReadWriteOncePod")
 
 
 @dataclass(frozen=True)

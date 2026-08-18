@@ -11,18 +11,25 @@ AWS gVisor tools for code execution and persistent artifacts.
 
 ## Security model
 
-- OAuth `issuer + subject` is hashed into an opaque tenant ID.
+- OAuth `issuer + subject` is hashed into a DynamoDB registry key. Registration
+  assigns a collision-resistant random tenant ID without storing the raw OIDC
+  subject or issuer.
+- Each registered user gets a dedicated namespace with resource quotas,
+  container limits, Pod Security labels, default-deny ingress, restricted
+  egress, and a default encrypted EBS claim using `ReadWriteOncePod`.
 - Kubernetes resource names and S3 prefixes are derived server-side; callers
   cannot supply another tenant's identifiers.
 - CPU execution uses `RuntimeClass/gvisor`. The separate GPU creation tool
   requests exactly one NVIDIA device and uses `RuntimeClass/gvisor-nvproxy`.
-- Every sandbox gets persistent EBS at `/workspace`. S3 credentials stay out of
-  untrusted workloads. New sandboxes receive a per-sandbox HMAC gateway token;
-  both MCP tools and the gateway enforce the prefix
-  `users/<tenant>/sandboxes/<sandbox>` before accessing S3.
-- Deleting compute retains storage. EBS deletion is a separate destructive
-  tool requiring an exact sandbox-name confirmation. S3 deletion is not
-  exposed.
+- A user's sandboxes attach their default EBS claim at `/workspace` unless a
+  named user volume is selected. `ReadWriteOncePod` intentionally permits only
+  one running sandbox per volume; use named volumes for concurrent sandboxes.
+- Every user also gets `s3://<bucket>/users/<tenant>/home`. S3 credentials stay
+  out of untrusted workloads. A per-sandbox HMAC token grants gateway access to
+  that user home and the sandbox artifact prefix only.
+- Deleting compute retains user storage. Named EBS deletion is a separate
+  destructive tool requiring exact confirmation; default EBS and S3 deletion
+  are not exposed.
 - Command execution accepts argv rather than a shell string. Python source,
   output, time, EBS size, and text artifact sizes are bounded.
 - Interactive commands run in tenant-local tmux PTYs. The MCP service performs
@@ -52,6 +59,7 @@ $env:GVISOR_APP_RESOURCE_URL = "http://127.0.0.1:8000"
 $env:GVISOR_APP_DEV_TOKEN = "replace-with-a-long-random-development-token"
 $env:GVISOR_APP_STORAGE_CLASS = "gvisor-gp3-encrypted"
 $env:GVISOR_APP_S3_BUCKET = "your-sandbox-bucket"
+$env:GVISOR_APP_USER_TABLE = "gvisor-chatgpt-users"
 $env:GVISOR_APP_STORAGE_SIGNING_SECRET = "replace-with-at-least-32-random-bytes"
 gvisor-chatgpt-app
 ```
@@ -88,8 +96,8 @@ Build and push the included container image, pin its ECR digest in
 `examples/chatgpt_app_k8s.yaml`, and apply it:
 
 ```bash
-docker build -f Dockerfile.chatgpt-app -t YOUR_REGISTRY/gvisor-chatgpt-app:0.7.0 .
-docker push YOUR_REGISTRY/gvisor-chatgpt-app:0.7.0
+docker build -f Dockerfile.chatgpt-app -t YOUR_REGISTRY/gvisor-chatgpt-app:0.8.0 .
+docker push YOUR_REGISTRY/gvisor-chatgpt-app:0.8.0
 kubectl apply -f examples/encrypted_gp3_storageclass.yaml
 kubectl apply -f examples/chatgpt_app_k8s.yaml
 ```
@@ -98,19 +106,18 @@ The included service terminates HTTPS on an AWS load balancer with the ACM
 certificate for `sandbox.vizpageai.com` and routes `/mcp` to the application.
 The Cloudflare CNAME should be DNS-only so ACM remains the TLS endpoint.
 
-The MCP service account can manage sandbox Deployments, pods, events, and PVCs
-only in its namespace. Attach an IRSA role to the MCP service account that is
-limited to the configured artifact bucket. Sandbox workload identities receive
-no S3 credentials, preventing generated code from bypassing server-enforced
-tenant prefixes. The repository's default shared sandbox IRSA role is suitable
-for a single trusted tenant, not a public multi-tenant app.
+Enable `enable_chatgpt_multi_tenancy`, apply `terraform/chatgpt-tenancy.tf`, and
+set `GVISOR_APP_USER_TABLE` to its output. The MCP controller creates and
+reconciles tenant namespaces, so its ClusterRole is intentionally privileged;
+do not reuse its service account in sandbox pods. Attach an IRSA role limited
+to the registry table and configured artifact/site buckets. Sandbox pods have
+service-account token automount disabled and receive no AWS credentials.
 
 Production uses the `gvisor-gp3-encrypted` EBS CSI StorageClass. This is required
 for Codex because its refreshable login cache lives under `/workspace/.codex`.
-Existing unencrypted PVCs are not converted automatically; create a new Codex
-sandbox on the encrypted class. Codex uses a dedicated `<sandbox>-codex` PVC,
-so reusing an alias cannot silently attach a legacy language-sandbox volume.
-Set `GVISOR_APP_SANDBOX_SERVICE_ACCOUNT` only
+Existing unencrypted PVCs are not converted automatically. Registration creates
+the user's `storage-default` claim on the encrypted class; named claims are
+created with `create_ebs_storage`. Set `GVISOR_APP_SANDBOX_SERVICE_ACCOUNT` only
 when a dedicated workload service account exists; generated-code pods do not
 need Kubernetes or S3 credentials.
 
@@ -123,7 +130,9 @@ kubectl create secret generic gvisor-chatgpt-app-secrets \
 
 ## S3 storage and static websites
 
-ChatGPT can write UTF-8 files directly with `write_s3_text_artifact`, copy a
+ChatGPT can use `write_user_s3_text`, `list_user_s3_home`, and
+`read_user_s3_text` without first creating a sandbox. It can write sandbox
+artifacts directly with `write_s3_text_artifact`, copy a
 workspace file with `save_workspace_file_to_s3`, list/read stored artifacts,
 and create an expiring URL for one private object with
 `create_private_s3_url`. A private S3 URL signs only one object, so a private
@@ -132,8 +141,10 @@ should be explicitly published through CloudFront.
 
 Every newly created sandbox receives these variables automatically:
 
-- `SANDBOX_S3_URI` and `SANDBOX_S3_PREFIX` identify its private object prefix.
-- `SANDBOX_STORAGE_ENDPOINT` is the internal gateway object URL.
+- `SANDBOX_S3_URI` and `SANDBOX_S3_PREFIX` identify the user's private home.
+- `SANDBOX_STORAGE_ENDPOINT` accesses that home through the internal gateway.
+- `SANDBOX_ARTIFACT_S3_PREFIX` and `SANDBOX_ARTIFACT_STORAGE_ENDPOINT` identify
+  the sandbox-specific artifact area.
 - `SANDBOX_STORAGE_TOKEN` authorizes only that sandbox prefix.
 
 The gateway supports bounded `PUT`, `GET`, `HEAD`, and listing without putting

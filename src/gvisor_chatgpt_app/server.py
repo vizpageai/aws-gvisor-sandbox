@@ -7,9 +7,11 @@ import hmac
 import mimetypes
 import os
 import re
+import secrets
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Any, Literal, ParamSpec, TypeVar
 
@@ -25,14 +27,14 @@ from starlette.responses import JSONResponse, Response
 
 from gvisor_sandbox import GPU, ComputeResources, EBSBlockStorage, SandboxPlatform, SandboxSpec
 
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.8.0"
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 MAX_CODE_BYTES = 256_000
 MAX_TEXT_BYTES = 1_000_000
 MAX_OUTPUT_CHARS = 100_000
-INTERNAL_SANDBOX_RE = re.compile(r"cgpt-([0-9a-f]{16})-([a-z0-9](?:[-a-z0-9]{0,28}[a-z0-9])?)")
+INTERNAL_SANDBOX_RE = re.compile(r"cgpt-([0-9a-f]{16}|[0-9a-f]{24})-([a-z0-9](?:[-a-z0-9]{0,28}[a-z0-9])?)")
 CPU_IMAGE_ALIASES = {
     "python": "docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65",
     "node": "docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03",
@@ -132,12 +134,74 @@ class DevelopmentTokenVerifier(TokenVerifier):
         )
 
 
-def _tenant_id() -> str:
+def _identity() -> tuple[str, str, str]:
     token = get_access_token()
     if token is None or not token.subject:
         raise PermissionError("Authenticated user identity is required")
     issuer = str((token.claims or {}).get("iss", "development"))
-    return hashlib.sha256(f"{issuer}\0{token.subject}".encode()).hexdigest()[:16]
+    identity_hash = hashlib.sha256(f"{issuer}\0{token.subject}".encode()).hexdigest()
+    return issuer, token.subject, identity_hash
+
+
+def _tenant_record() -> dict[str, str]:
+    _, _, identity_hash = _identity()
+    table_name = os.getenv("GVISOR_APP_USER_TABLE")
+    legacy_id = identity_hash[:16]
+    if not table_name:
+        return {
+            "identity_hash": identity_hash,
+            "tenant_id": legacy_id,
+            "namespace": os.getenv("GVISOR_APP_NAMESPACE", "default"),
+            "status": "active",
+            "default_storage": "default",
+        }
+
+    import boto3
+    from botocore.exceptions import ClientError
+
+    table = boto3.resource("dynamodb", region_name=os.getenv("AWS_REGION", "us-east-1")).Table(table_name)
+    existing = table.get_item(Key={"identity_hash": identity_hash}, ConsistentRead=True).get("Item")
+    if existing:
+        if existing.get("status") != "active":
+            raise PermissionError("user account is not active")
+        return {key: str(value) for key, value in existing.items()}
+
+    # Preserve the original S3 prefix when data already exists, but migrate the
+    # user out of the shared application namespace. All other identities receive
+    # a collision-resistant random tenant ID.
+    legacy = False
+    bucket = os.getenv("GVISOR_APP_S3_BUCKET")
+    if bucket:
+        legacy = bool(
+            _s3_client()
+            .list_objects_v2(Bucket=bucket, Prefix=f"users/{legacy_id}/", MaxKeys=1)
+            .get("Contents")
+        )
+    tenant_id = legacy_id if legacy else secrets.token_hex(12)
+    item = {
+        "identity_hash": identity_hash,
+        "tenant_id": tenant_id,
+        "namespace": f"tenant-{tenant_id}",
+        "status": "active",
+        "default_storage": "default",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        table.put_item(Item=item, ConditionExpression="attribute_not_exists(identity_hash)")
+        return item
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+        winner = table.get_item(Key={"identity_hash": identity_hash}, ConsistentRead=True)["Item"]
+        return {key: str(value) for key, value in winner.items()}
+
+
+def _tenant_id() -> str:
+    return _tenant_record()["tenant_id"]
+
+
+def _tenant_namespace() -> str:
+    return _tenant_record()["namespace"]
 
 
 def _require_scope(scope: str) -> None:
@@ -179,11 +243,22 @@ def _s3_prefix(alias: str) -> str:
     return f"users/{_tenant_id()}/sandboxes/{_safe_alias(alias)}"
 
 
+def _user_s3_prefix() -> str:
+    return f"users/{_tenant_id()}/home"
+
+
 def _internal_s3_prefix(sandbox_name: str) -> str:
     match = INTERNAL_SANDBOX_RE.fullmatch(sandbox_name)
     if match is None:
         raise ValueError("invalid internal sandbox name")
     return f"users/{match.group(1)}/sandboxes/{match.group(2)}"
+
+
+def _internal_user_s3_prefix(sandbox_name: str) -> str:
+    match = INTERNAL_SANDBOX_RE.fullmatch(sandbox_name)
+    if match is None:
+        raise ValueError("invalid internal sandbox name")
+    return f"users/{match.group(1)}/home"
 
 
 def _artifact_prefix(prefix: str) -> str:
@@ -220,7 +295,8 @@ def _sandbox_s3_env(alias: str) -> dict[str, str]:
     if not bucket:
         return {}
     internal_name = _sandbox_name(alias)
-    prefix = _s3_prefix(alias)
+    prefix = _user_s3_prefix()
+    artifact_prefix = _s3_prefix(alias)
     endpoint = os.getenv(
         "GVISOR_APP_SANDBOX_STORAGE_ENDPOINT",
         "http://gvisor-chatgpt-storage:8000/storage/v1",
@@ -232,7 +308,9 @@ def _sandbox_s3_env(alias: str) -> dict[str, str]:
         "SANDBOX_S3_BUCKET": bucket,
         "SANDBOX_S3_PREFIX": prefix,
         "SANDBOX_S3_URI": f"s3://{bucket}/{prefix}",
-        "SANDBOX_STORAGE_ENDPOINT": f"{endpoint}/{internal_name}/objects",
+        "SANDBOX_STORAGE_ENDPOINT": f"{endpoint}/{internal_name}/home",
+        "SANDBOX_ARTIFACT_S3_PREFIX": artifact_prefix,
+        "SANDBOX_ARTIFACT_STORAGE_ENDPOINT": f"{endpoint}/{internal_name}/objects",
         "SANDBOX_STORAGE_TOKEN": _storage_token(internal_name),
     }
 
@@ -318,10 +396,220 @@ def _sandbox_labels() -> dict[str, str]:
 def _platform() -> SandboxPlatform:
     service_account = os.getenv("GVISOR_APP_SANDBOX_SERVICE_ACCOUNT") or None
     return SandboxPlatform(
-        namespace=os.getenv("GVISOR_APP_NAMESPACE", "default"),
+        namespace=_tenant_namespace(),
         service_account_name=service_account,
         gpu_node_selector={"accelerator": os.getenv("GVISOR_APP_GPU_LABEL", "nvidia-gpu")},
     )
+
+
+def _api_create(call: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+    try:
+        call(*args, **kwargs)
+    except Exception as exc:
+        if getattr(exc, "status", None) != 409:
+            raise
+
+
+def _api_reconcile(create: Callable[[], Any], patch: Callable[[], Any]) -> None:
+    """Create a Kubernetes policy object or patch the existing object."""
+    try:
+        create()
+    except Exception as exc:
+        if getattr(exc, "status", None) != 409:
+            raise
+        patch()
+
+
+def _ensure_tenant_resources(default_size_gib: int | None = None) -> dict[str, str]:
+    """Idempotently provision namespace policy and the user's default EBS claim."""
+    from kubernetes import client, config
+
+    record = _tenant_record()
+    namespace = record["namespace"]
+    if os.getenv("KUBERNETES_SERVICE_HOST"):
+        config.load_incluster_config()
+    else:
+        config.load_kube_config()
+    core = client.CoreV1Api()
+    if namespace != os.getenv("GVISOR_APP_NAMESPACE", "default"):
+        labels = {
+            "gvisor-sandbox/tenant": record["tenant_id"],
+            "pod-security.kubernetes.io/enforce": "baseline",
+            "pod-security.kubernetes.io/audit": "restricted",
+            "pod-security.kubernetes.io/warn": "restricted",
+        }
+        namespace_body = client.V1Namespace(metadata=client.V1ObjectMeta(name=namespace, labels=labels))
+        _api_reconcile(
+            lambda: core.create_namespace(namespace_body),
+            lambda: core.patch_namespace(namespace, namespace_body),
+        )
+        quota = client.V1ResourceQuota(
+            metadata=client.V1ObjectMeta(name="tenant-quota", namespace=namespace),
+            spec=client.V1ResourceQuotaSpec(
+                hard={
+                    "pods": os.getenv("GVISOR_APP_TENANT_MAX_PODS", "5"),
+                    "persistentvolumeclaims": os.getenv("GVISOR_APP_TENANT_MAX_VOLUMES", "5"),
+                    "requests.storage": os.getenv("GVISOR_APP_TENANT_MAX_STORAGE", "100Gi"),
+                    "requests.cpu": os.getenv("GVISOR_APP_TENANT_CPU_REQUEST_QUOTA", "8"),
+                    "limits.cpu": os.getenv("GVISOR_APP_TENANT_CPU_LIMIT_QUOTA", "16"),
+                    "requests.memory": os.getenv("GVISOR_APP_TENANT_MEMORY_REQUEST_QUOTA", "32Gi"),
+                    "limits.memory": os.getenv("GVISOR_APP_TENANT_MEMORY_LIMIT_QUOTA", "64Gi"),
+                }
+            ),
+        )
+        _api_reconcile(
+            lambda: core.create_namespaced_resource_quota(namespace, quota),
+            lambda: core.patch_namespaced_resource_quota("tenant-quota", namespace, quota),
+        )
+        limits = client.V1LimitRange(
+            metadata=client.V1ObjectMeta(name="tenant-limits", namespace=namespace),
+            spec=client.V1LimitRangeSpec(
+                limits=[
+                    client.V1LimitRangeItem(
+                        type="Container",
+                        default={"cpu": "2", "memory": "2Gi"},
+                        default_request={"cpu": "500m", "memory": "1Gi"},
+                        max={"cpu": "4", "memory": "16Gi"},
+                    )
+                ]
+            ),
+        )
+        _api_reconcile(
+            lambda: core.create_namespaced_limit_range(namespace, limits),
+            lambda: core.patch_namespaced_limit_range("tenant-limits", namespace, limits),
+        )
+        networking = client.NetworkingV1Api()
+        policy = client.V1NetworkPolicy(
+            metadata=client.V1ObjectMeta(name="tenant-default-isolation", namespace=namespace),
+            spec=client.V1NetworkPolicySpec(
+                pod_selector=client.V1LabelSelector(match_labels={"sandbox.platform/managed": "true"}),
+                policy_types=["Ingress", "Egress"],
+                ingress=[],
+                egress=[
+                    client.V1NetworkPolicyEgressRule(
+                        to=[
+                            client.V1NetworkPolicyPeer(
+                                namespace_selector=client.V1LabelSelector(
+                                    match_labels={"kubernetes.io/metadata.name": "kube-system"}
+                                ),
+                                pod_selector=client.V1LabelSelector(match_labels={"k8s-app": "kube-dns"}),
+                            )
+                        ],
+                        ports=[
+                            client.V1NetworkPolicyPort(port=53, protocol="UDP"),
+                            client.V1NetworkPolicyPort(port=53, protocol="TCP"),
+                        ],
+                    ),
+                    client.V1NetworkPolicyEgressRule(
+                        to=[
+                            client.V1NetworkPolicyPeer(
+                                namespace_selector=client.V1LabelSelector(
+                                    match_labels={"kubernetes.io/metadata.name": "default"}
+                                ),
+                                pod_selector=client.V1LabelSelector(match_labels={"app": "gvisor-chatgpt-app"}),
+                            )
+                        ],
+                        ports=[client.V1NetworkPolicyPort(port=8000, protocol="TCP")],
+                    ),
+                    client.V1NetworkPolicyEgressRule(
+                        to=[
+                            client.V1NetworkPolicyPeer(
+                                ip_block=client.V1IPBlock(
+                                    cidr="0.0.0.0/0",
+                                    _except=["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"],
+                                )
+                            )
+                        ],
+                        ports=[
+                            client.V1NetworkPolicyPort(port=80, protocol="TCP"),
+                            client.V1NetworkPolicyPort(port=443, protocol="TCP"),
+                        ],
+                    ),
+                ],
+            ),
+        )
+        _api_reconcile(
+            lambda: networking.create_namespaced_network_policy(namespace, policy),
+            lambda: networking.patch_namespaced_network_policy("tenant-default-isolation", namespace, policy),
+        )
+
+    _ensure_user_storage(
+        "default",
+        default_size_gib or int(os.getenv("GVISOR_APP_DEFAULT_EBS_GIB", "8")),
+        provision_tenant=False,
+    )
+    return record
+
+
+def _storage_alias(storage: str) -> str:
+    return _safe_alias(storage)
+
+
+def _storage_pvc_name(storage: str) -> str:
+    return f"storage-{_storage_alias(storage)}"
+
+
+def _ensure_user_storage(storage: str, size_gib: int, *, provision_tenant: bool = True) -> EBSBlockStorage:
+    from kubernetes import client
+
+    if provision_tenant:
+        _ensure_tenant_resources()
+    if not 1 <= size_gib <= int(os.getenv("GVISOR_APP_MAX_EBS_GIB", "50")):
+        raise ValueError("size_gib is outside the configured per-volume limit")
+    platform = _platform()
+    pvc_name = _storage_pvc_name(storage)
+    claim = client.V1PersistentVolumeClaim(
+        metadata=client.V1ObjectMeta(
+            name=pvc_name,
+            namespace=platform.namespace,
+            labels={
+                "gvisor-sandbox/owner": _tenant_id(),
+                "gvisor-sandbox/storage": _storage_alias(storage),
+                "gvisor-sandbox/kind": "user-storage",
+            },
+        ),
+        spec=client.V1PersistentVolumeClaimSpec(
+            access_modes=["ReadWriteOncePod"],
+            storage_class_name=os.getenv("GVISOR_APP_STORAGE_CLASS", "gvisor-gp3-encrypted"),
+            resources=client.V1VolumeResourceRequirements(requests={"storage": f"{size_gib}Gi"}),
+        ),
+    )
+    _api_create(platform._core_api().create_namespaced_persistent_volume_claim, platform.namespace, claim)
+    existing = platform._core_api().read_namespaced_persistent_volume_claim(pvc_name, platform.namespace)
+    requested = str(existing.spec.resources.requests["storage"])
+    existing_size = int(requested.removesuffix("Gi"))
+    return EBSBlockStorage(
+        size_gib=existing_size,
+        storage_class_name=existing.spec.storage_class_name,
+        pvc_name=pvc_name,
+        access_mode="ReadWriteOncePod",
+    )
+
+
+def _existing_user_storage(storage: str) -> EBSBlockStorage:
+    platform = _platform()
+    pvc_name = _storage_pvc_name(storage)
+    try:
+        pvc = platform._core_api().read_namespaced_persistent_volume_claim(pvc_name, platform.namespace)
+    except Exception as exc:
+        if getattr(exc, "status", None) == 404:
+            raise KeyError(f"storage {_storage_alias(storage)!r} does not exist") from exc
+        raise
+    requested = str(pvc.spec.resources.requests["storage"])
+    return EBSBlockStorage(
+        size_gib=int(requested.removesuffix("Gi")),
+        storage_class_name=pvc.spec.storage_class_name,
+        pvc_name=pvc_name,
+        access_mode="ReadWriteOncePod",
+    )
+
+
+def _assert_storage_available(storage: EBSBlockStorage, *, exclude: str | None = None) -> None:
+    consumers = _platform().storage_consumers(storage.pvc_name or "", exclude=exclude)
+    if consumers:
+        raise RuntimeError(
+            "EBS storage is already attached to an active sandbox; stop it first: " + ", ".join(consumers)
+        )
 
 
 def _status_payload(status: Any, alias: str) -> dict[str, Any]:
@@ -407,10 +695,15 @@ def create_app() -> FastMCP:
         sandbox_name = request.path_params["sandbox"]
         if not _storage_request_allowed(sandbox_name, request.headers.get("authorization")):
             return storage_error("invalid sandbox storage token", 401)
-        return sandbox_name, _internal_s3_prefix(sandbox_name)
+        storage_scope = request.path_params["storage_scope"]
+        if storage_scope == "home":
+            return sandbox_name, _internal_user_s3_prefix(sandbox_name)
+        if storage_scope == "objects":
+            return sandbox_name, _internal_s3_prefix(sandbox_name)
+        return storage_error("unknown storage scope", 404)
 
     @app.custom_route(
-        "/storage/v1/{sandbox}/objects",
+        "/storage/v1/{sandbox}/{storage_scope}",
         methods=["GET"],
         name="sandbox-storage-list",
         include_in_schema=False,
@@ -443,7 +736,7 @@ def create_app() -> FastMCP:
         return JSONResponse({"objects": objects, "truncated": response.get("IsTruncated", False)})
 
     @app.custom_route(
-        "/storage/v1/{sandbox}/objects/{artifact_path:path}",
+        "/storage/v1/{sandbox}/{storage_scope}/{artifact_path:path}",
         methods=["GET", "HEAD", "PUT"],
         name="sandbox-storage-object",
         include_in_schema=False,
@@ -502,6 +795,136 @@ def create_app() -> FastMCP:
             return storage_error(f"artifact exceeds configured {max_bytes}-byte download limit", 413)
         return Response(content, media_type=response.get("ContentType"), headers=headers)
 
+    @app.tool(title="Register user storage", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
+    def register_user(default_ebs_size_gib: int = 8) -> dict[str, Any]:
+        """Register the authenticated user and idempotently provision isolated default EBS and S3 storage."""
+        _require_scope(_write_scope())
+        record = _ensure_tenant_resources(default_ebs_size_gib)
+        volume = _existing_user_storage("default")
+        return {
+            "registered": True,
+            "tenant": record["tenant_id"],
+            "namespace": record["namespace"],
+            "default_ebs_storage": "default",
+            "default_ebs_size_gib": volume.size_gib,
+            "s3_uri": f"s3://{os.environ['GVISOR_APP_S3_BUCKET']}/{_user_s3_prefix()}",
+            "isolation": "namespace, quota, network policy, gVisor, RWOP EBS, scoped S3 gateway",
+        }
+
+    @app.tool(title="Create EBS storage", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
+    def create_ebs_storage(storage: str, size_gib: int = 8) -> dict[str, Any]:
+        """Create encrypted single-pod EBS storage in the authenticated user's namespace."""
+        _require_scope(_write_scope())
+        volume = _ensure_user_storage(storage, size_gib)
+        return {
+            "storage": _storage_alias(storage),
+            "size_gib": volume.size_gib,
+            "access_mode": volume.access_mode,
+            "storage_class": volume.storage_class_name,
+            "mount_path": volume.mount_path,
+        }
+
+    @app.tool(title="List EBS storage", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
+    def list_ebs_storage() -> dict[str, Any]:
+        """List only the authenticated user's persistent EBS claims and attachment state."""
+        _require_scope(_read_scope())
+        _ensure_tenant_resources()
+        platform = _platform()
+        claims = platform._core_api().list_namespaced_persistent_volume_claim(
+            platform.namespace,
+            label_selector=f"gvisor-sandbox/owner={_tenant_id()},gvisor-sandbox/kind=user-storage",
+        )
+        items = []
+        for claim in claims.items:
+            alias = (claim.metadata.labels or {}).get("gvisor-sandbox/storage")
+            requested = str(claim.spec.resources.requests["storage"])
+            items.append(
+                {
+                    "storage": alias,
+                    "size": requested,
+                    "phase": claim.status.phase,
+                    "access_mode": claim.spec.access_modes[0],
+                    "active_sandboxes": platform.storage_consumers(claim.metadata.name),
+                }
+            )
+        return {"storage": items}
+
+    @app.tool(title="Delete EBS storage", annotations=DELETE, meta=write_auth, structured_output=True)
+    @_offload
+    def delete_ebs_storage(storage: str, confirm_storage: str) -> dict[str, Any]:
+        """Permanently delete named EBS storage after exact confirmation; default storage cannot be deleted."""
+        _require_scope(_write_scope())
+        alias = _storage_alias(storage)
+        if alias == "default":
+            raise PermissionError("default storage cannot be deleted")
+        if confirm_storage != alias:
+            raise ValueError("confirm_storage must exactly match storage")
+        platform = _platform()
+        pvc_name = _storage_pvc_name(alias)
+        consumers = platform.storage_consumers(pvc_name, active_only=False)
+        if consumers:
+            raise RuntimeError("storage is referenced by sandboxes; delete those sandboxes first: " + ", ".join(consumers))
+        platform._core_api().delete_namespaced_persistent_volume_claim(pvc_name, platform.namespace)
+        return {"storage": alias, "deleted": True, "recoverable": False}
+
+    @app.tool(title="Write user S3 text", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
+    def write_user_s3_text(path: str, content: str, content_type: str | None = None) -> dict[str, Any]:
+        """Write UTF-8 content directly to the authenticated user's default S3 home directory."""
+        _require_scope(_write_scope())
+        relative = _artifact_prefix(path)
+        if not relative:
+            raise ValueError("path must name an object")
+        encoded = content.encode()
+        if len(encoded) > MAX_TEXT_BYTES:
+            raise ValueError("content exceeds 1 MB")
+        media_type = _content_type(relative, content_type)
+        bucket = os.environ["GVISOR_APP_S3_BUCKET"]
+        _s3_client().put_object(
+            Bucket=bucket,
+            Key=f"{_user_s3_prefix()}/{relative}",
+            Body=encoded,
+            ContentType=media_type,
+            **_put_encryption(),
+        )
+        return {"path": relative, "bytes": len(encoded), "content_type": media_type}
+
+    @app.tool(title="List user S3 home", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
+    def list_user_s3_home(prefix: str = "") -> dict[str, Any]:
+        """List the authenticated user's default S3 home directory."""
+        _require_scope(_read_scope())
+        clean = _artifact_prefix(prefix)
+        base = _user_s3_prefix()
+        response = _s3_client().list_objects_v2(
+            Bucket=os.environ["GVISOR_APP_S3_BUCKET"], Prefix=f"{base}/{clean}", MaxKeys=100
+        )
+        objects = [
+            {"path": item["Key"].removeprefix(f"{base}/"), "bytes": item["Size"], "modified": item["LastModified"]}
+            for item in response.get("Contents", [])
+            if item["Key"] != f"{base}/"
+        ]
+        return {"s3_uri": f"s3://{os.environ['GVISOR_APP_S3_BUCKET']}/{base}", "objects": objects}
+
+    @app.tool(title="Read user S3 text", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
+    def read_user_s3_text(path: str) -> dict[str, Any]:
+        """Read a bounded UTF-8 object from the authenticated user's default S3 home directory."""
+        _require_scope(_read_scope())
+        relative = _artifact_prefix(path)
+        if not relative:
+            raise ValueError("path must name an object")
+        response = _s3_client().get_object(
+            Bucket=os.environ["GVISOR_APP_S3_BUCKET"], Key=f"{_user_s3_prefix()}/{relative}"
+        )
+        content = response["Body"].read(MAX_TEXT_BYTES + 1)
+        if len(content) > MAX_TEXT_BYTES:
+            raise ValueError("object exceeds 1 MB text-read limit")
+        return {"path": relative, "content": content.decode(), "bytes": len(content)}
+
     @app.tool(title="List sandboxes", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
     def list_sandboxes() -> dict[str, Any]:
@@ -528,6 +951,7 @@ def create_app() -> FastMCP:
         image: str = "python",
         security_profile: Literal["restricted", "developer"] = "restricted",
         ebs_size_gib: int = 8,
+        storage: str = "default",
         start: bool = True,
     ) -> dict[str, Any]:
         """Create a CPU sandbox using one official language container from Docker Hub.
@@ -538,12 +962,20 @@ def create_app() -> FastMCP:
         """
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
+        _ensure_tenant_resources()
+        volume = (
+            _ensure_user_storage("default", ebs_size_gib)
+            if _storage_alias(storage) == "default"
+            else _existing_user_storage(storage)
+        )
+        if start:
+            _assert_storage_available(volume)
         spec = SandboxSpec(
             image=_allowed_image(image),
             security_profile=security_profile,
             env=_sandbox_s3_env(alias),
-            ebs=_sandbox_storage(ebs_size_gib),
-            labels=_sandbox_labels(),
+            ebs=volume,
+            labels={**_sandbox_labels(), "gvisor-sandbox/storage": _storage_alias(storage)},
             ttl_seconds=int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400")),
         )
         handle = _platform().create(
@@ -557,6 +989,7 @@ def create_app() -> FastMCP:
         sandbox: str,
         security_profile: Literal["restricted", "developer"] = "restricted",
         ebs_size_gib: int = 20,
+        storage: str = "default",
         start: bool = True,
     ) -> dict[str, Any]:
         """Create a Codex CLI and tmux-ready gVisor sandbox with encrypted persistent workspace storage.
@@ -568,7 +1001,14 @@ def create_app() -> FastMCP:
         alias = _safe_alias(sandbox)
         internal_name = _sandbox_name(alias)
         image = _allowed_codex_image(os.getenv("GVISOR_APP_CODEX_IMAGE", DEFAULT_CODEX_IMAGE))
-        storage = _sandbox_storage(ebs_size_gib)
+        _ensure_tenant_resources()
+        volume = (
+            _ensure_user_storage("default", ebs_size_gib)
+            if _storage_alias(storage) == "default"
+            else _existing_user_storage(storage)
+        )
+        if start:
+            _assert_storage_available(volume)
         spec = SandboxSpec(
             image=image,
             security_profile=security_profile,
@@ -580,13 +1020,12 @@ def create_app() -> FastMCP:
                 "TERM": "xterm-256color",
                 "COLORTERM": "truecolor",
             },
-            ebs=EBSBlockStorage(
-                size_gib=storage.size_gib,
-                storage_class_name=storage.storage_class_name,
-                mount_path=storage.mount_path,
-                pvc_name=f"{internal_name}-codex",
-            ),
-            labels={**_sandbox_labels(), "gvisor-sandbox/environment": "codex"},
+            ebs=volume,
+            labels={
+                **_sandbox_labels(),
+                "gvisor-sandbox/environment": "codex",
+                "gvisor-sandbox/storage": _storage_alias(storage),
+            },
             ttl_seconds=int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400")),
         )
         handle = _platform().create(internal_name, spec, start=start, wait=False)
@@ -598,6 +1037,7 @@ def create_app() -> FastMCP:
         sandbox: str,
         image: str = DEFAULT_GPU_IMAGE,
         ebs_size_gib: int = 20,
+        storage: str = "default",
         start: bool = True,
     ) -> dict[str, Any]:
         """Create a one-GPU sandbox isolated by gVisor nvproxy, with persistent EBS storage.
@@ -610,6 +1050,14 @@ def create_app() -> FastMCP:
         if os.getenv("GVISOR_APP_GPU_ENABLED", "false").lower() not in {"1", "true", "yes"}:
             raise PermissionError("GPU sandbox creation is disabled by the service administrator")
         alias = _safe_alias(sandbox)
+        _ensure_tenant_resources()
+        volume = (
+            _ensure_user_storage("default", ebs_size_gib)
+            if _storage_alias(storage) == "default"
+            else _existing_user_storage(storage)
+        )
+        if start:
+            _assert_storage_available(volume)
         spec = SandboxSpec(
             image=_allowed_gpu_image(image),
             gpu=GPU.from_type(os.getenv("GVISOR_APP_GPU_TYPE", "nvidia-gpu"), count=1),
@@ -621,8 +1069,12 @@ def create_app() -> FastMCP:
                 cpu_limit=os.getenv("GVISOR_APP_GPU_CPU_LIMIT", "4"),
                 memory_limit=os.getenv("GVISOR_APP_GPU_MEMORY_LIMIT", "12Gi"),
             ),
-            ebs=_sandbox_storage(ebs_size_gib),
-            labels={**_sandbox_labels(), "gvisor-sandbox/accelerator": "nvidia"},
+            ebs=volume,
+            labels={
+                **_sandbox_labels(),
+                "gvisor-sandbox/accelerator": "nvidia",
+                "gvisor-sandbox/storage": _storage_alias(storage),
+            },
             ttl_seconds=int(os.getenv("GVISOR_APP_GPU_SANDBOX_TTL", "7200")),
         )
         handle = _platform().create(
@@ -640,6 +1092,9 @@ def create_app() -> FastMCP:
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
         platform = _platform()
+        spec = platform.sandbox_spec(_sandbox_name(alias))
+        if spec.ebs is not None:
+            _assert_storage_available(spec.ebs, exclude=_sandbox_name(alias))
         platform.update_env(_sandbox_name(alias), _sandbox_s3_env(alias))
         status = platform.start(_sandbox_name(alias), wait=False)
         return _status_payload(status, alias)

@@ -1,6 +1,15 @@
 # Changelog
 
-## 0.7.0 - Unreleased
+## 0.8.0 - Unreleased
+
+- Added a durable OAuth identity registry, collision-resistant tenant IDs, and
+  one Kubernetes namespace per registered user.
+- Added per-tenant quotas, limits, Pod Security labels, default-deny ingress,
+  restricted egress, and encrypted single-pod EBS volumes.
+- Added default and named EBS storage plus a private S3 home directory for each
+  user; new sandboxes attach both defaults automatically without AWS credentials.
+
+## 0.7.0 - 2026-08-17
 
 - Added direct tenant-scoped S3 text writes, expiring private object URLs,
   credential-free sandbox S3 gateway access, and immutable CloudFront static
