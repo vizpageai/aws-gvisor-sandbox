@@ -16,10 +16,10 @@ gvisor_release_version = "20260803.0"
 enable_smoke_test      = false
 
 enable_gpu_node_group   = true
-gpu_node_instance_types = ["g4dn.xlarge", "g4dn.2xlarge", "g5.xlarge", "g5.2xlarge", "g6.xlarge", "g6.2xlarge"]
+gpu_node_instance_types = ["g4dn.xlarge", "g4dn.2xlarge", "g5.xlarge", "g5.2xlarge", "g6.xlarge", "g6.2xlarge", "g6f.large", "g6f.xlarge", "g6f.2xlarge", "g6f.4xlarge"]
 gpu_max_size            = 1
 gpu_accelerator_label   = "nvidia-gpu"
-gpu_spot_node_instance_types = ["g4dn.xlarge", "g4dn.2xlarge", "g5.xlarge", "g5.2xlarge", "g6.xlarge", "g6.2xlarge"]
+gpu_spot_node_instance_types = ["g4dn.xlarge", "g4dn.2xlarge", "g5.xlarge", "g5.2xlarge", "g6.xlarge", "g6.2xlarge", "g6f.large", "g6f.xlarge", "g6f.2xlarge", "g6f.4xlarge"]
 gpu_operator_chart_version = "v26.3.3"
 gpu_driver_version         = "590.48.01"
 

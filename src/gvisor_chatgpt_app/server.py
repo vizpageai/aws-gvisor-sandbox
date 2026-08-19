@@ -10,7 +10,7 @@ import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Any, Literal, ParamSpec, TypeVar
@@ -52,6 +52,41 @@ DEFAULT_GPU_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox
 DEFAULT_CODEX_IMAGE = (
     "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:ca7ee2bcd059fbeac67d706502611a1a1754f5668973b2b2e0f6e3a04bb1350f"
 )
+
+
+@dataclass(frozen=True)
+class GPUProfile:
+    """Public GPU capability mapped to a private Karpenter instance choice."""
+
+    type: str
+    model: str
+    memory_gb: int
+    gpu_fraction: str
+    instance_type: str
+    runtime_supported: bool = True
+    unavailable_reason: str | None = None
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "type": self.type,
+            "model": self.model,
+            "memory_gb": self.memory_gb,
+            "gpu_fraction": self.gpu_fraction,
+        }
+
+
+GPU_PROFILES = {
+    profile.type: profile
+    for profile in (
+        GPUProfile("t4-16gb", "NVIDIA T4", 16, "1", "g4dn.xlarge"),
+        GPUProfile("a10g-24gb", "NVIDIA A10G", 24, "1", "g5.xlarge"),
+        GPUProfile("l4-24gb", "NVIDIA L4", 24, "1", "g6.xlarge"),
+        GPUProfile("l4-3gb", "NVIDIA L4", 3, "1/8", "g6f.xlarge", False, "AWS fractional L4 vGPU is not yet supported by gVisor nvproxy"),
+        GPUProfile("l4-6gb", "NVIDIA L4", 6, "1/4", "g6f.2xlarge", False, "AWS fractional L4 vGPU is not yet supported by gVisor nvproxy"),
+        GPUProfile("l4-12gb", "NVIDIA L4", 12, "1/2", "g6f.4xlarge", False, "AWS fractional L4 vGPU is not yet supported by gVisor nvproxy"),
+    )
+}
+GPUType = Literal["t4-16gb", "a10g-24gb", "l4-24gb", "l4-3gb", "l4-6gb", "l4-12gb"]
 TERMINAL_KEYS = {
     "enter": "Enter",
     "tab": "Tab",
@@ -369,6 +404,29 @@ def _allowed_gpu_image(image: str) -> str:
     return image
 
 
+def _enabled_gpu_profiles() -> dict[str, GPUProfile]:
+    configured = os.getenv("GVISOR_APP_GPU_TYPES", ",".join(GPU_PROFILES)).split(",")
+    enabled: dict[str, GPUProfile] = {}
+    for value in configured:
+        gpu_type = value.strip().lower()
+        if not gpu_type:
+            continue
+        if gpu_type not in GPU_PROFILES:
+            raise RuntimeError(f"GVISOR_APP_GPU_TYPES contains unknown GPU type {gpu_type!r}")
+        enabled[gpu_type] = GPU_PROFILES[gpu_type]
+    return enabled
+
+
+def _gpu_profile(gpu_type: str) -> GPUProfile:
+    profile = _enabled_gpu_profiles().get(gpu_type.strip().lower())
+    if profile is None:
+        choices = ", ".join(_enabled_gpu_profiles())
+        raise ValueError(f"GPU type is not available; choose one of: {choices}")
+    if not profile.runtime_supported:
+        raise ValueError(f"GPU type {profile.type!r} is unavailable: {profile.unavailable_reason}")
+    return profile
+
+
 def _allowed_codex_image(image: str) -> str:
     allowed = {
         value.strip()
@@ -398,7 +456,7 @@ def _platform() -> SandboxPlatform:
     return SandboxPlatform(
         namespace=_tenant_namespace(),
         service_account_name=service_account,
-        gpu_node_selector={"accelerator": os.getenv("GVISOR_APP_GPU_LABEL", "nvidia-gpu")},
+        gpu_node_selector={},
     )
 
 
@@ -623,6 +681,14 @@ def _status_payload(status: Any, alias: str) -> dict[str, Any]:
     data = asdict(status)
     data["sandbox"] = alias
     data.pop("name", None)
+    raw_gpu = data.get("gpu")
+    if raw_gpu:
+        profile = GPU_PROFILES.get(raw_gpu["type"])
+        data["gpu"] = (
+            {**profile.public(), "count": raw_gpu["count"]}
+            if profile
+            else {"type": raw_gpu["type"], "count": raw_gpu["count"]}
+        )
     return data
 
 
@@ -951,6 +1017,32 @@ def create_app() -> FastMCP:
         _require_scope(_read_scope())
         return _status_payload(_platform().status(_sandbox_name(sandbox)), _safe_alias(sandbox))
 
+    @app.tool(title="List available GPU types", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
+    def list_gpu_types() -> dict[str, Any]:
+        """List GPU models and memory sizes available for new GPU sandboxes.
+
+        The response intentionally describes GPU capabilities without exposing the backing EC2 instance type.
+        """
+        _require_scope(_read_scope())
+        profiles = _enabled_gpu_profiles()
+        default_type = os.getenv("GVISOR_APP_DEFAULT_GPU_TYPE", "t4-16gb").strip().lower()
+        if default_type not in profiles:
+            raise RuntimeError("GVISOR_APP_DEFAULT_GPU_TYPE must be present in GVISOR_APP_GPU_TYPES")
+        enabled = os.getenv("GVISOR_APP_GPU_ENABLED", "false").lower() in {"1", "true", "yes"}
+        return {
+            "enabled": enabled,
+            "default": default_type,
+            "gpu_types": [
+                {
+                    **profile.public(),
+                    "available": enabled and profile.runtime_supported,
+                    **({"unavailable_reason": profile.unavailable_reason} if not profile.runtime_supported else {}),
+                }
+                for profile in profiles.values()
+            ],
+        }
+
     @app.tool(title="Create sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
     def create_sandbox(
@@ -1042,6 +1134,7 @@ def create_app() -> FastMCP:
     @_offload
     def create_gpu_sandbox(
         sandbox: str,
+        gpu_type: GPUType = "t4-16gb",
         image: str = DEFAULT_GPU_IMAGE,
         ebs_size_gib: int = 20,
         storage: str = "default",
@@ -1049,13 +1142,15 @@ def create_app() -> FastMCP:
     ) -> dict[str, Any]:
         """Create a one-GPU sandbox isolated by gVisor nvproxy, with persistent EBS storage.
 
-        This returns promptly because GPU capacity can take several minutes to schedule when the autoscaling GPU
-        node group starts from zero. Poll get_sandbox until ready is true, then use run_python to verify torch.cuda
-        or run_command with nvidia-smi.
+        Call list_gpu_types first, then select gpu_type by public model and memory capability. This returns promptly
+        because GPU capacity can take several minutes to schedule when the autoscaling GPU node group starts from
+        zero. Poll get_sandbox until ready is true, then use run_python to verify torch.cuda or run_command with
+        nvidia-smi.
         """
         _require_scope(_write_scope())
         if os.getenv("GVISOR_APP_GPU_ENABLED", "false").lower() not in {"1", "true", "yes"}:
             raise PermissionError("GPU sandbox creation is disabled by the service administrator")
+        profile = _gpu_profile(gpu_type)
         alias = _safe_alias(sandbox)
         _ensure_tenant_resources()
         volume = (
@@ -1067,8 +1162,17 @@ def create_app() -> FastMCP:
             _assert_storage_available(volume)
         spec = SandboxSpec(
             image=_allowed_gpu_image(image),
-            gpu=GPU.from_type(os.getenv("GVISOR_APP_GPU_TYPE", "nvidia-gpu"), count=1),
-            env=_sandbox_s3_env(alias),
+            gpu=GPU(
+                type=profile.type,
+                count=1,
+                node_selector={"node.kubernetes.io/instance-type": profile.instance_type},
+            ),
+            env={
+                **_sandbox_s3_env(alias),
+                "SANDBOX_GPU_MODEL": profile.model,
+                "SANDBOX_GPU_MEMORY_GB": str(profile.memory_gb),
+                "SANDBOX_GPU_FRACTION": profile.gpu_fraction,
+            },
             resources=ComputeResources(
                 cpu=os.getenv("GVISOR_APP_GPU_CPU_REQUEST", "2"),
                 memory=os.getenv("GVISOR_APP_GPU_MEMORY_REQUEST", "8Gi"),
@@ -1080,6 +1184,7 @@ def create_app() -> FastMCP:
             labels={
                 **_sandbox_labels(),
                 "gvisor-sandbox/accelerator": "nvidia",
+                "gvisor-sandbox/gpu-type": profile.type,
                 "gvisor-sandbox/storage": _storage_alias(storage),
             },
             ttl_seconds=int(os.getenv("GVISOR_APP_GPU_SANDBOX_TTL", "7200")),

@@ -110,6 +110,7 @@ variable "gpu_node_instance_types" {
     "g4dn.xlarge", "g4dn.2xlarge",
     "g5.xlarge", "g5.2xlarge",
     "g6.xlarge", "g6.2xlarge",
+    "g6f.large", "g6f.xlarge", "g6f.2xlarge", "g6f.4xlarge",
   ]
 }
 
@@ -126,6 +127,7 @@ variable "gpu_spot_node_instance_types" {
     "g4dn.xlarge", "g4dn.2xlarge",
     "g5.xlarge", "g5.2xlarge",
     "g6.xlarge", "g6.2xlarge",
+    "g6f.large", "g6f.xlarge", "g6f.2xlarge", "g6f.4xlarge",
   ]
 
   validation {

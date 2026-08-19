@@ -186,20 +186,30 @@ Pass Terraform outputs into `GVISOR_APP_PUBLIC_SITE_BUCKET` and
 
 ## GPU sandboxes
 
-Set `GVISOR_APP_GPU_ENABLED=true` to expose `create_gpu_sandbox`. The tool
-creates a one-GPU reusable sandbox through gVisor nvproxy and the configured
-GPU selector (by default `accelerator=nvidia-gpu`). The create call returns
-while Kubernetes and the node autoscaler continue in the background. Poll
-`get_sandbox` until `ready` is `true`, use `run_python` or `run_command`, then
-stop it promptly to release the billable GPU node while preserving EBS and S3
-data.
+Set `GVISOR_APP_GPU_ENABLED=true` to expose GPU discovery and creation. Call
+`list_gpu_types` to see public GPU model, memory, and fractional-GPU size, then
+pass its `type` to `create_gpu_sandbox`. The service maps that capability to a
+private Karpenter instance choice; EC2 instance types are never returned to the
+user. Requestable classes are T4 16 GB, A10G 24 GB, and full L4 24 GB. The
+catalog also reports G6f-backed fractional L4 profiles with 3, 6, or 12 GB as
+unavailable: G6f requires the proprietary GRID vGPU driver, whose vGPU-only
+allocation ABI is not currently supported by gVisor nvproxy. The Karpenter
+capacity, pinned GRID bootstrap, and public catalog entries are retained so
+the profiles can be enabled when upstream nvproxy adds that ABI without
+exposing instance types or silently weakening sandbox isolation.
+
+The create call returns while Kubernetes and Karpenter continue in the
+background. Poll `get_sandbox` until `ready` is `true`, use `run_python` or
+`run_command`, then stop it promptly to release the billable GPU node while
+preserving EBS and S3 data. GPU status responses expose the selected public
+type and memory but omit internal node selectors and instance types.
 
 Example ChatGPT request:
 
 ```text
-Create GPU sandbox gpu-test, verify that its runtime is gvisor-nvproxy, run
-PyTorch to print the CUDA device name and multiply two CUDA matrices, then stop
-the sandbox while retaining storage.
+List the available GPU types. Create GPU sandbox gpu-test using l4-24gb, verify
+that its runtime is gvisor-nvproxy, run PyTorch to print the CUDA device name
+and multiply two CUDA matrices, then stop the sandbox while retaining storage.
 ```
 
 ## Curated language environments

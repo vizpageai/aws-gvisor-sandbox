@@ -8,10 +8,11 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from mcp.server.auth.provider import AccessToken
+from mcp.server.fastmcp.exceptions import ToolError
 from starlette.testclient import TestClient
 
 from gvisor_chatgpt_app import server
-from gvisor_sandbox import EBSBlockStorage, SandboxStatus
+from gvisor_sandbox import GPU, EBSBlockStorage, SandboxStatus
 
 
 class ChatGptAppTests(unittest.TestCase):
@@ -229,6 +230,38 @@ class ChatGptAppTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server._allowed_gpu_image("untrusted/gpu:latest")
 
+    def test_gpu_catalog_exposes_capabilities_without_instance_types(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            profiles = server._enabled_gpu_profiles()
+
+        self.assertEqual(profiles["l4-3gb"].memory_gb, 3)
+        self.assertEqual(profiles["l4-3gb"].gpu_fraction, "1/8")
+        self.assertFalse(profiles["l4-3gb"].runtime_supported)
+        for profile in profiles.values():
+            self.assertNotIn("instance", profile.public())
+
+    def test_gpu_status_hides_private_scheduling_selector(self) -> None:
+        status = SandboxStatus(
+            name="internal",
+            namespace="tenant-test",
+            phase="Running",
+            ready=True,
+            node_name="node",
+            runtime_class_name="gvisor-nvproxy",
+            image="gpu",
+            gpu=GPU(
+                type="l4-6gb",
+                node_selector={"node.kubernetes.io/instance-type": "g6f.2xlarge"},
+            ),
+        )
+
+        payload = server._status_payload(status, "gpu-test")
+
+        self.assertEqual(payload["gpu"]["model"], "NVIDIA L4")
+        self.assertEqual(payload["gpu"]["memory_gb"], 6)
+        self.assertNotIn("node_selector", payload["gpu"])
+        self.assertNotIn("instance", str(payload))
+
     def test_codex_image_is_digest_pinned_and_separately_allowlisted(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
             self.assertIn("gvisor-sandbox-environments@sha256:", server.DEFAULT_CODEX_IMAGE)
@@ -406,6 +439,72 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(env["SANDBOX_S3_BUCKET"], "artifacts")
         self.assertRegex(env["SANDBOX_S3_PREFIX"], r"^users/[0-9a-f]{16}/home$")
         self.assertIn("SANDBOX_STORAGE_TOKEN", env)
+
+    async def test_gpu_sandbox_selects_public_gpu_capability(self) -> None:
+        platform = MagicMock()
+        platform.create.return_value.status.return_value = self._status()
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_GPU_ENABLED": "true",
+                },
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_platform", return_value=platform),
+            patch.object(server, "_ensure_tenant_resources"),
+            patch.object(server, "_ensure_user_storage", return_value=EBSBlockStorage(pvc_name="storage-default")),
+            patch.object(server, "_assert_storage_available"),
+        ):
+            app = server.create_app()
+            catalog = await app.call_tool("list_gpu_types", {})
+            await app.call_tool("create_gpu_sandbox", {"sandbox": "gpu-test", "gpu_type": "l4-24gb"})
+
+        catalog_by_type = {item["type"]: item for item in catalog[1]["gpu_types"]}
+        self.assertTrue(catalog_by_type["l4-24gb"]["available"])
+        self.assertFalse(catalog_by_type["l4-3gb"]["available"])
+        self.assertNotIn("instance", str(catalog[1]))
+        spec = platform.create.call_args.args[1]
+        self.assertEqual(spec.gpu.type, "l4-24gb")
+        self.assertEqual(
+            spec.gpu.node_selector,
+            {"node.kubernetes.io/instance-type": "g6.xlarge"},
+        )
+        self.assertEqual(spec.env["SANDBOX_GPU_MEMORY_GB"], "24")
+
+    async def test_gpu_sandbox_rejects_fractional_vgpu_until_nvproxy_supports_it(self) -> None:
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_GPU_ENABLED": "true",
+                },
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+        ):
+            app = server.create_app()
+            with self.assertRaisesRegex(ToolError, "not yet supported by gVisor nvproxy"):
+                await app.call_tool("create_gpu_sandbox", {"sandbox": "gpu-test", "gpu_type": "l4-6gb"})
 
     async def test_chatgpt_can_write_sign_and_publish_s3_site(self) -> None:
         token = AccessToken(

@@ -1,0 +1,15 @@
+{{- if and .Values.gpu.enabled .Values.gpu.fractionalInstanceTypes }}
+apiVersion: karpenter.sh/v1alpha1
+kind: NodeOverlay
+metadata:
+  name: g6f-fractional-gpu
+spec:
+  requirements:
+    - key: karpenter.k8s.aws/instance-family
+      operator: In
+      values: ["g6f"]
+  # EC2 reports a physical GPU count of zero for fractional G6f instances.
+  # Each instance nevertheless exposes one logical vGPU device to Kubernetes.
+  capacity:
+    nvidia.com/gpu: "1"
+{{- end }}

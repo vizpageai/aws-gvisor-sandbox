@@ -1,5 +1,10 @@
 locals {
   karpenter_namespace = "karpenter"
+  g6f_grid_driver = {
+    version = "580.159.03"
+    s3_uri  = "s3://ec2-linux-nvidia-drivers/grid-19.5/NVIDIA-Linux-x86_64-580.159.03-grid-aws.run"
+    sha256  = "8ea16dc3c9034813a11bf52d8024f5466b48ab36cae6d91a7c95f8e77912e5dd"
+  }
 }
 
 module "karpenter_fargate" {
@@ -49,6 +54,21 @@ module "karpenter" {
   tags = local.tags
 }
 
+resource "aws_iam_role_policy" "g6f_grid_driver" {
+  count = var.enable_karpenter && var.enable_gpu_node_group ? 1 : 0
+
+  name = "ReadPinnedG6fGridDriver"
+  role = module.karpenter[0].node_iam_role_name
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["s3:GetObject"]
+      Resource = "arn:aws:s3:::ec2-linux-nvidia-drivers/grid-19.5/NVIDIA-Linux-x86_64-580.159.03-grid-aws.run"
+    }]
+  })
+}
+
 resource "helm_release" "karpenter_crd" {
   count = var.enable_karpenter ? 1 : 0
 
@@ -80,6 +100,9 @@ resource "helm_release" "karpenter" {
     settings = {
       clusterName       = module.eks.cluster_name
       interruptionQueue = module.karpenter[0].queue_name
+      featureGates = {
+        nodeOverlay = true
+      }
     }
     serviceAccount = {
       annotations = {
@@ -134,9 +157,13 @@ resource "helm_release" "karpenter_resources" {
     }
     gpu = {
       enabled       = var.enable_gpu_node_group
-      instanceTypes = distinct(concat(var.gpu_node_instance_types, var.gpu_spot_node_instance_types))
-      maxNodes      = var.gpu_max_size
-      accelerator   = var.gpu_accelerator_label
+      instanceTypes = [for instance_type in distinct(concat(var.gpu_node_instance_types, var.gpu_spot_node_instance_types)) : instance_type if !startswith(instance_type, "g6f.")]
+      fractionalInstanceTypes = [
+        for instance_type in distinct(concat(var.gpu_node_instance_types, var.gpu_spot_node_instance_types)) : instance_type
+        if startswith(instance_type, "g6f.")
+      ]
+      maxNodes    = var.gpu_max_size
+      accelerator = var.gpu_accelerator_label
       userData = templatefile("${path.module}/templates/ubuntu-node-user-data.sh.tftpl", {
         cluster_name           = module.eks.cluster_name
         cluster_endpoint       = module.eks.cluster_endpoint
@@ -144,9 +171,21 @@ resource "helm_release" "karpenter_resources" {
         gvisor_release_channel = var.gvisor_release_channel
         gvisor_release_version = var.gvisor_release_version
         gpu_driver_version     = var.gpu_driver_version
+        grid_driver_s3_uri     = ""
+        grid_driver_sha256     = ""
+      })
+      fractionalUserData = templatefile("${path.module}/templates/ubuntu-node-user-data.sh.tftpl", {
+        cluster_name           = module.eks.cluster_name
+        cluster_endpoint       = module.eks.cluster_endpoint
+        cluster_ca             = module.eks.cluster_certificate_authority_data
+        gvisor_release_channel = var.gvisor_release_channel
+        gvisor_release_version = var.gvisor_release_version
+        gpu_driver_version     = local.g6f_grid_driver.version
+        grid_driver_s3_uri     = local.g6f_grid_driver.s3_uri
+        grid_driver_sha256     = local.g6f_grid_driver.sha256
       })
     }
   })]
 
-  depends_on = [helm_release.karpenter]
+  depends_on = [helm_release.karpenter, aws_iam_role_policy.g6f_grid_driver]
 }

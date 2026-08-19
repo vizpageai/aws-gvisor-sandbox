@@ -2,6 +2,9 @@
 
 ## 0.8.0 - Unreleased
 
+- Added GPU capability discovery and user selection by public model and memory,
+  including G6f fractional L4 profiles reported unavailable until nvproxy
+  supports the AWS vGPU ABI, without exposing EC2 instance types.
 - Added a durable OAuth identity registry, collision-resistant tenant IDs, and
   one Kubernetes namespace per registered user.
 - Added per-tenant quotas, limits, Pod Security labels, default-deny ingress,
