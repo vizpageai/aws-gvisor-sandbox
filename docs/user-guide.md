@@ -136,8 +136,8 @@ Useful settings:
 | `gvisor_node_instance_types` | six diversified `m` types | CPU offerings available for Spot and On-Demand |
 | `gvisor_max_size` | `4` | Maximum CPU Karpenter nodes |
 | `gpu_max_size` | `1` | Maximum GPU Karpenter nodes |
-| `gpu_node_instance_types` | G4dn, G5, G6, and G6f allowlist | Server-private EC2 types backing public GPU classes; G6f remains unavailable to sandboxes until nvproxy supports its vGPU ABI |
-| `gpu_spot_node_instance_types` | `["g5.xlarge", "g4dn.xlarge", "g6.xlarge"]` | Equivalent GPU types used to diversify Spot capacity |
+| `gpu_node_instance_types` | G4dn, G5, G6, G7, G7e, and G6f allowlist | Server-private EC2 types backing public GPU classes; G7/G7e are limited to single-GPU sizes and G6f remains unavailable to sandboxes until nvproxy supports its vGPU ABI |
+| `gpu_spot_node_instance_types` | Diversified GPU size allowlist | Compatible sizes used across Availability Zones for Spot-first scheduling with On-Demand fallback |
 | `gpu_driver_version` | `590.48.01` | Driver ABI pinned to the gVisor release |
 | `enable_karpenter` | `true` | Karpenter, Fargate controller, IAM, and interruption handling |
 | `karpenter_version` | `1.13.1` | Stable Karpenter version compatible with EKS 1.36 |

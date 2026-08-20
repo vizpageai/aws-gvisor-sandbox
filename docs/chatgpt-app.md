@@ -189,9 +189,13 @@ Pass Terraform outputs into `GVISOR_APP_PUBLIC_SITE_BUCKET` and
 Set `GVISOR_APP_GPU_ENABLED=true` to expose GPU discovery and creation. Call
 `list_gpu_types` to see public GPU model, memory, and fractional-GPU size, then
 pass its `type` to `create_gpu_sandbox`. The service maps that capability to a
-private Karpenter instance choice; EC2 instance types are never returned to the
-user. Requestable classes are T4 16 GB, A10G 24 GB, and full L4 24 GB. The
-catalog also reports G6f-backed fractional L4 profiles with 3, 6, or 12 GB as
+private Karpenter instance family; EC2 instance types are never returned to the
+user. Family-based scheduling lets Karpenter diversify across compatible sizes,
+Availability Zones, Spot, and On-Demand capacity. Requestable classes are T4
+16 GB, A10G 24 GB, full L4 24 GB, RTX PRO 4500 Blackwell 32 GB, and RTX PRO
+6000 Blackwell 96 GB. Only the single-GPU G7 and G7e sizes are admitted to the
+NodePool. The catalog also reports G6f-backed fractional L4 profiles with 3,
+6, or 12 GB as
 unavailable: G6f requires the proprietary GRID vGPU driver, whose vGPU-only
 allocation ABI is not currently supported by gVisor nvproxy. The Karpenter
 capacity, pinned GRID bootstrap, and public catalog entries are retained so

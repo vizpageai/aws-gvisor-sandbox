@@ -98,7 +98,7 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:198db0775efcf78c6cedaa3c070108aca03174b77a2332d2bc718674a74e537d
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:572e8866c2e08c92ceb02259099c6357e9ce6c1913eaa43adba20cd6c123241d
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
@@ -148,7 +148,7 @@ spec:
         - name: GVISOR_APP_GPU_ENABLED
           value: "true"
         - name: GVISOR_APP_GPU_TYPES
-          value: t4-16gb,a10g-24gb,l4-24gb,l4-3gb,l4-6gb,l4-12gb
+          value: t4-16gb,a10g-24gb,l4-24gb,blackwell-32gb,blackwell-96gb,l4-3gb,l4-6gb,l4-12gb
         - name: GVISOR_APP_DEFAULT_GPU_TYPE
           value: t4-16gb
         - name: GVISOR_APP_ALLOWED_GPU_IMAGES

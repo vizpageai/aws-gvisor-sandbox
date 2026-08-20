@@ -104,12 +104,14 @@ variable "enable_gpu_node_group" {
 }
 
 variable "gpu_node_instance_types" {
-  description = "EC2 instance types for the GPU node group. The defaults provide nvproxy-supported A10G, T4, and L4 capacity options."
+  description = "EC2 instance types for the GPU node group. The defaults provide nvproxy-supported T4, A10G, L4, and Blackwell capacity options."
   type        = list(string)
   default = [
     "g4dn.xlarge", "g4dn.2xlarge",
     "g5.xlarge", "g5.2xlarge",
     "g6.xlarge", "g6.2xlarge",
+    "g7.2xlarge", "g7.4xlarge", "g7.8xlarge",
+    "g7e.2xlarge", "g7e.4xlarge", "g7e.8xlarge",
     "g6f.large", "g6f.xlarge", "g6f.2xlarge", "g6f.4xlarge",
   ]
 }
@@ -127,6 +129,8 @@ variable "gpu_spot_node_instance_types" {
     "g4dn.xlarge", "g4dn.2xlarge",
     "g5.xlarge", "g5.2xlarge",
     "g6.xlarge", "g6.2xlarge",
+    "g7.2xlarge", "g7.4xlarge", "g7.8xlarge",
+    "g7e.2xlarge", "g7e.4xlarge", "g7e.8xlarge",
     "g6f.large", "g6f.xlarge", "g6f.2xlarge", "g6f.4xlarge",
   ]
 

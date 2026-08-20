@@ -237,6 +237,8 @@ class ChatGptAppTests(unittest.TestCase):
         self.assertEqual(profiles["l4-3gb"].memory_gb, 3)
         self.assertEqual(profiles["l4-3gb"].gpu_fraction, "1/8")
         self.assertFalse(profiles["l4-3gb"].runtime_supported)
+        self.assertEqual(profiles["blackwell-32gb"].memory_gb, 32)
+        self.assertEqual(profiles["blackwell-96gb"].memory_gb, 96)
         for profile in profiles.values():
             self.assertNotIn("instance", profile.public())
 
@@ -478,9 +480,51 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spec.gpu.type, "l4-24gb")
         self.assertEqual(
             spec.gpu.node_selector,
-            {"node.kubernetes.io/instance-type": "g6.xlarge"},
+            {"karpenter.k8s.aws/instance-family": "g6"},
         )
         self.assertEqual(spec.env["SANDBOX_GPU_MEMORY_GB"], "24")
+
+    async def test_blackwell_gpu_uses_diversified_instance_family(self) -> None:
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        platform = MagicMock()
+        platform.list_sandboxes.return_value = []
+        platform.create.return_value.status.return_value = SandboxStatus(
+            name="internal",
+            namespace="tenant-test",
+            phase="Pending",
+            ready=False,
+            node_name=None,
+            runtime_class_name="gvisor-nvproxy",
+            image="gpu",
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_GPU_ENABLED": "true",
+                },
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_platform", return_value=platform),
+            patch.object(server, "_ensure_tenant_resources"),
+            patch.object(server, "_ensure_user_storage", return_value=EBSBlockStorage(pvc_name="storage-default")),
+            patch.object(server, "_assert_storage_available"),
+        ):
+            app = server.create_app()
+            await app.call_tool("create_gpu_sandbox", {"sandbox": "blackwell", "gpu_type": "blackwell-96gb"})
+
+        spec = platform.create.call_args.args[1]
+        self.assertEqual(spec.gpu.node_selector, {"karpenter.k8s.aws/instance-family": "g7e"})
+        self.assertEqual(spec.env["SANDBOX_GPU_MEMORY_GB"], "96")
 
     async def test_gpu_sandbox_rejects_fractional_vgpu_until_nvproxy_supports_it(self) -> None:
         token = AccessToken(

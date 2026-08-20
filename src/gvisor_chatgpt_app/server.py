@@ -62,7 +62,8 @@ class GPUProfile:
     model: str
     memory_gb: int
     gpu_fraction: str
-    instance_type: str
+    selector_key: str
+    selector_value: str
     runtime_supported: bool = True
     unavailable_reason: str | None = None
 
@@ -78,15 +79,67 @@ class GPUProfile:
 GPU_PROFILES = {
     profile.type: profile
     for profile in (
-        GPUProfile("t4-16gb", "NVIDIA T4", 16, "1", "g4dn.xlarge"),
-        GPUProfile("a10g-24gb", "NVIDIA A10G", 24, "1", "g5.xlarge"),
-        GPUProfile("l4-24gb", "NVIDIA L4", 24, "1", "g6.xlarge"),
-        GPUProfile("l4-3gb", "NVIDIA L4", 3, "1/8", "g6f.xlarge", False, "AWS fractional L4 vGPU is not yet supported by gVisor nvproxy"),
-        GPUProfile("l4-6gb", "NVIDIA L4", 6, "1/4", "g6f.2xlarge", False, "AWS fractional L4 vGPU is not yet supported by gVisor nvproxy"),
-        GPUProfile("l4-12gb", "NVIDIA L4", 12, "1/2", "g6f.4xlarge", False, "AWS fractional L4 vGPU is not yet supported by gVisor nvproxy"),
+        GPUProfile("t4-16gb", "NVIDIA T4", 16, "1", "karpenter.k8s.aws/instance-family", "g4dn"),
+        GPUProfile("a10g-24gb", "NVIDIA A10G", 24, "1", "karpenter.k8s.aws/instance-family", "g5"),
+        GPUProfile("l4-24gb", "NVIDIA L4", 24, "1", "karpenter.k8s.aws/instance-family", "g6"),
+        GPUProfile(
+            "blackwell-32gb",
+            "NVIDIA RTX PRO 4500 Blackwell Server Edition",
+            32,
+            "1",
+            "karpenter.k8s.aws/instance-family",
+            "g7",
+        ),
+        GPUProfile(
+            "blackwell-96gb",
+            "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+            96,
+            "1",
+            "karpenter.k8s.aws/instance-family",
+            "g7e",
+        ),
+        GPUProfile(
+            "l4-3gb",
+            "NVIDIA L4",
+            3,
+            "1/8",
+            "node.kubernetes.io/instance-type",
+            "g6f.xlarge",
+            False,
+            "AWS fractional L4 vGPU is not yet supported by gVisor nvproxy",
+        ),
+        GPUProfile(
+            "l4-6gb",
+            "NVIDIA L4",
+            6,
+            "1/4",
+            "node.kubernetes.io/instance-type",
+            "g6f.2xlarge",
+            False,
+            "AWS fractional L4 vGPU is not yet supported by gVisor nvproxy",
+        ),
+        GPUProfile(
+            "l4-12gb",
+            "NVIDIA L4",
+            12,
+            "1/2",
+            "node.kubernetes.io/instance-type",
+            "g6f.4xlarge",
+            False,
+            "AWS fractional L4 vGPU is not yet supported by gVisor nvproxy",
+        ),
     )
 }
-GPUType = Literal["t4-16gb", "a10g-24gb", "l4-24gb", "l4-3gb", "l4-6gb", "l4-12gb"]
+GPUType = Literal[
+    "t4-16gb",
+    "a10g-24gb",
+    "l4-24gb",
+    "blackwell-32gb",
+    "blackwell-96gb",
+    "l4-3gb",
+    "l4-6gb",
+    "l4-12gb",
+]
 TERMINAL_KEYS = {
     "enter": "Enter",
     "tab": "Tab",
@@ -1165,7 +1218,7 @@ def create_app() -> FastMCP:
             gpu=GPU(
                 type=profile.type,
                 count=1,
-                node_selector={"node.kubernetes.io/instance-type": profile.instance_type},
+                node_selector={profile.selector_key: profile.selector_value},
             ),
             env={
                 **_sandbox_s3_env(alias),
