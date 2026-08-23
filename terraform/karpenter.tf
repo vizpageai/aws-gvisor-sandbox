@@ -69,6 +69,24 @@ resource "aws_iam_role_policy" "g6f_grid_driver" {
   })
 }
 
+resource "aws_iam_role_policy" "checkpoint_restore_shim" {
+  count = var.enable_karpenter && var.enable_checkpoint_restore ? 1 : 0
+
+  name = "ReadPinnedGVisorRestoreShim"
+  role = module.karpenter[0].node_iam_role_name
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = ["s3:GetObject"]
+      Resource = [
+        "arn:aws:s3:::${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_shim_s3_key}",
+        "arn:aws:s3:::${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_criu_bundle_s3_key}",
+      ]
+    }]
+  })
+}
+
 resource "helm_release" "karpenter_crd" {
   count = var.enable_karpenter ? 1 : 0
 
@@ -144,6 +162,8 @@ resource "helm_release" "karpenter_resources" {
     subnetIDs       = module.vpc.private_subnets
     securityGroupID = module.eks.node_security_group_id
     tags            = local.tags
+    gvisorRelease   = var.gvisor_release_version
+    restoreEnabled  = var.enable_checkpoint_restore
     cpu = {
       instanceTypes = var.gvisor_node_instance_types
       maxNodes      = var.gvisor_max_size
@@ -153,6 +173,12 @@ resource "helm_release" "karpenter_resources" {
         cluster_ca             = module.eks.cluster_certificate_authority_data
         gvisor_release_channel = var.gvisor_release_channel
         gvisor_release_version = var.gvisor_release_version
+        containerd_version     = var.containerd_version
+        containerd_sha256      = var.containerd_amd64_sha256
+        restore_shim_s3_uri    = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_shim_s3_key}" : ""
+        restore_shim_sha256    = var.enable_checkpoint_restore ? var.checkpoint_restore_shim_sha256 : ""
+        criu_bundle_s3_uri     = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_criu_bundle_s3_key}" : ""
+        criu_bundle_sha256     = var.enable_checkpoint_restore ? var.checkpoint_criu_bundle_sha256 : ""
       })
     }
     gpu = {
@@ -170,6 +196,12 @@ resource "helm_release" "karpenter_resources" {
         cluster_ca             = module.eks.cluster_certificate_authority_data
         gvisor_release_channel = var.gvisor_release_channel
         gvisor_release_version = var.gvisor_release_version
+        containerd_version     = var.containerd_version
+        containerd_sha256      = var.containerd_amd64_sha256
+        restore_shim_s3_uri    = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_shim_s3_key}" : ""
+        restore_shim_sha256    = var.enable_checkpoint_restore ? var.checkpoint_restore_shim_sha256 : ""
+        criu_bundle_s3_uri     = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_criu_bundle_s3_key}" : ""
+        criu_bundle_sha256     = var.enable_checkpoint_restore ? var.checkpoint_criu_bundle_sha256 : ""
         gpu_driver_version     = var.gpu_driver_version
         grid_driver_s3_uri     = ""
         grid_driver_sha256     = ""
@@ -180,6 +212,12 @@ resource "helm_release" "karpenter_resources" {
         cluster_ca             = module.eks.cluster_certificate_authority_data
         gvisor_release_channel = var.gvisor_release_channel
         gvisor_release_version = var.gvisor_release_version
+        containerd_version     = var.containerd_version
+        containerd_sha256      = var.containerd_amd64_sha256
+        restore_shim_s3_uri    = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_shim_s3_key}" : ""
+        restore_shim_sha256    = var.enable_checkpoint_restore ? var.checkpoint_restore_shim_sha256 : ""
+        criu_bundle_s3_uri     = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_criu_bundle_s3_key}" : ""
+        criu_bundle_sha256     = var.enable_checkpoint_restore ? var.checkpoint_criu_bundle_sha256 : ""
         gpu_driver_version     = local.g6f_grid_driver.version
         grid_driver_s3_uri     = local.g6f_grid_driver.s3_uri
         grid_driver_sha256     = local.g6f_grid_driver.sha256
@@ -187,5 +225,5 @@ resource "helm_release" "karpenter_resources" {
     }
   })]
 
-  depends_on = [helm_release.karpenter, aws_iam_role_policy.g6f_grid_driver]
+  depends_on = [helm_release.karpenter, aws_iam_role_policy.g6f_grid_driver, aws_iam_role_policy.checkpoint_restore_shim]
 }

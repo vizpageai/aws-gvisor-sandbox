@@ -112,6 +112,8 @@ gvisor-sandbox exec gpu-agent -- `
 - [Changelog](CHANGELOG.md): version history.
 - [ChatGPT App](docs/chatgpt-app.md): connect ChatGPT to tenant-scoped AWS
   gVisor execution with persistent EBS and S3 artifacts.
+- [Checkpoint/restore](docs/checkpoint-restore.md): feature-gated process
+  checkpoints, EBS snapshots, Spot recovery, and the upstream shim status.
 
 ## Install only the client
 

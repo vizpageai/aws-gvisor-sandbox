@@ -49,7 +49,7 @@ rules:
   resources: ["namespaces"]
   verbs: ["create", "get", "patch"]
 - apiGroups: [""]
-  resources: ["pods", "pods/log", "persistentvolumeclaims", "events", "serviceaccounts", "resourcequotas", "limitranges"]
+  resources: ["pods", "pods/log", "persistentvolumeclaims", "events", "serviceaccounts", "resourcequotas", "limitranges", "configmaps"]
   verbs: ["create", "get", "list", "watch", "patch", "delete"]
 - apiGroups: [""]
   resources: ["pods/exec"]
@@ -63,6 +63,9 @@ rules:
 - apiGroups: ["networking.k8s.io"]
   resources: ["networkpolicies"]
   verbs: ["create", "get", "list", "patch", "delete"]
+- apiGroups: ["sandbox.gvisor.dev"]
+  resources: ["sandboxcheckpoints"]
+  verbs: ["create", "get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -91,14 +94,13 @@ spec:
     metadata:
       labels:
         app: gvisor-chatgpt-app
+        sandbox.gvisor.dev/control-plane: "true"
     spec:
       serviceAccountName: gvisor-chatgpt-app
-      nodeSelector:
-        runtime.gvisor.dev/enabled: "true"
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:572e8866c2e08c92ceb02259099c6357e9ce6c1913eaa43adba20cd6c123241d
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:8656d44081d128a55026456c84ba13356e7f283df14d9071ec4b9dd927e1c030
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
@@ -155,6 +157,10 @@ spec:
           value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:c0002fce939def52def3d00a8bf9c3e9cd0d26f1ae89b215db64c50123b5dd2c
         - name: GVISOR_APP_GPU_SANDBOX_TTL
           value: "7200"
+        - name: GVISOR_APP_CHECKPOINT_RESTORE
+          value: "true"
+        - name: GVISOR_APP_CHECKPOINT_HELPER_IMAGE
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:8656d44081d128a55026456c84ba13356e7f283df14d9071ec4b9dd927e1c030
         - name: GVISOR_APP_READ_SCOPE
           value: https://sandbox.vizpageai.com/mcp/read
         - name: GVISOR_APP_WRITE_SCOPE

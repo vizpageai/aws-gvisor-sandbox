@@ -7,6 +7,10 @@ spec:
     metadata:
       labels:
         runtime.gvisor.dev/enabled: "true"
+        sandbox.gvisor.dev/runtime-release: {{ .Values.gvisorRelease | quote }}
+{{- if .Values.restoreEnabled }}
+        sandbox.gvisor.dev/restore-format: "directory-v1"
+{{- end }}
     spec:
       nodeClassRef:
         group: karpenter.k8s.aws
@@ -26,6 +30,7 @@ spec:
           values: ["spot", "on-demand"]
         - key: node.kubernetes.io/instance-type
           operator: In
+          minValues: 3
           values:
 {{- range .Values.cpu.instanceTypes }}
             - {{ . | quote }}
@@ -36,7 +41,7 @@ spec:
     consolidationPolicy: WhenEmpty
     consolidateAfter: 1m
     budgets:
-      - nodes: "20%"
+      - nodes: "1"
 ---
 {{- if .Values.gpu.enabled }}
 apiVersion: karpenter.sh/v1
@@ -45,6 +50,12 @@ metadata:
   name: gvisor-gpu
 spec:
   template:
+    metadata:
+      labels:
+        sandbox.gvisor.dev/runtime-release: {{ .Values.gvisorRelease | quote }}
+{{- if .Values.restoreEnabled }}
+        sandbox.gvisor.dev/restore-format: "directory-v1"
+{{- end }}
     spec:
       nodeClassRef:
         group: karpenter.k8s.aws
@@ -80,7 +91,7 @@ spec:
     consolidationPolicy: WhenEmpty
     consolidateAfter: 1m
     budgets:
-      - nodes: "100%"
+      - nodes: "1"
 {{- if .Values.gpu.fractionalInstanceTypes }}
 ---
 apiVersion: karpenter.sh/v1
@@ -89,6 +100,12 @@ metadata:
   name: gvisor-gpu-fractional
 spec:
   template:
+    metadata:
+      labels:
+        sandbox.gvisor.dev/runtime-release: {{ .Values.gvisorRelease | quote }}
+{{- if .Values.restoreEnabled }}
+        sandbox.gvisor.dev/restore-format: "directory-v1"
+{{- end }}
     spec:
       nodeClassRef:
         group: karpenter.k8s.aws
@@ -122,6 +139,6 @@ spec:
     consolidationPolicy: WhenEmpty
     consolidateAfter: 1m
     budgets:
-      - nodes: "100%"
+      - nodes: "1"
 {{- end }}
 {{- end }}

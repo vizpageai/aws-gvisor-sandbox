@@ -99,6 +99,37 @@ class ChatGptAppTests(unittest.TestCase):
             "users/0123456789abcdef/home",
         )
 
+    def test_user_storage_resolves_cross_az_replacement_pvc(self) -> None:
+        original = MagicMock()
+        original.metadata.name = "storage-default"
+        original.metadata.labels = {
+            "gvisor-sandbox/owner": "tenant-a",
+            "gvisor-sandbox/storage": "default",
+            "gvisor-sandbox/kind": "user-storage",
+        }
+        migrated = MagicMock()
+        migrated.metadata.name = "sandbox-xaz-123"
+        migrated.metadata.labels = {
+            **original.metadata.labels,
+            "sandbox.gvisor.dev/migrated": "true",
+        }
+        core = MagicMock()
+        core.list_namespaced_persistent_volume_claim.return_value.items = [original, migrated]
+        platform = MagicMock(namespace="tenant-a")
+        platform._core_api.return_value = core
+
+        with (
+            patch.object(server, "_platform", return_value=platform),
+            patch.object(server, "_tenant_id", return_value="tenant-a"),
+        ):
+            resolved = server._find_user_storage_claim("default")
+
+        self.assertIs(resolved, migrated)
+        selector = core.list_namespaced_persistent_volume_claim.call_args.kwargs[
+            "label_selector"
+        ]
+        self.assertIn("gvisor-sandbox/owner=tenant-a", selector)
+
     def test_tenant_policy_allows_eks_dns_service_ip(self) -> None:
         core = MagicMock()
         networking = MagicMock()

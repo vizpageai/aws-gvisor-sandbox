@@ -22,6 +22,46 @@ install -o root -g root -m 0755 containerd-shim-runsc-v1 /usr/local/bin/containe
 install -o root -g root -d /usr/local/bin/gvisor-bin
 find gvisor-bin -maxdepth 1 -type f -exec install -o root -g root -m 0755 '{}' /usr/local/bin/gvisor-bin/ \;
 
+%{ if restore_shim_s3_uri != "" ~}
+# Kubernetes restore support is not in a stable gVisor release yet. Replace
+# only the shim with the reviewed, private, checksum-pinned integration build.
+aws s3 cp "${restore_shim_s3_uri}" restore-containerd-shim-runsc-v1
+echo "${restore_shim_sha256}  restore-containerd-shim-runsc-v1" | sha256sum -c -
+install -o root -g root -m 0755 restore-containerd-shim-runsc-v1 /usr/local/bin/containerd-shim-runsc-v1
+
+# Install the complete, immutable CRIU dependency set without contacting APT
+# mirrors. Network-bound package resolution cannot fit a Spot warning window.
+aws s3 cp "${criu_bundle_s3_uri}" checkpoint-criu-bundle.tar.gz --only-show-errors
+echo "${criu_bundle_sha256}  checkpoint-criu-bundle.tar.gz" | sha256sum -c -
+mkdir checkpoint-criu-debs
+tar -xzf checkpoint-criu-bundle.tar.gz -C checkpoint-criu-debs
+export DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC
+for attempt in 1 2 3; do
+  if dpkg -i checkpoint-criu-debs/*.deb; then
+    break
+  fi
+  [ "$${attempt}" -lt 3 ]
+done
+criu --version | grep -E '^Version: 3\.(1[6-9]|[2-9][0-9])|^Version: ([4-9]|[1-9][0-9])\.'
+%{ endif ~}
+
+# Canonical's current EKS 1.36 image ships containerd 2.2.1. Install the
+# security-patched upstream release and verify the publisher's pinned digest
+# before the node joins the cluster.
+CONTAINERD_ARCHIVE="containerd-${containerd_version}-linux-amd64.tar.gz"
+curl -fsSLo "$${CONTAINERD_ARCHIVE}" "https://github.com/containerd/containerd/releases/download/v${containerd_version}/$${CONTAINERD_ARCHIVE}"
+echo "${containerd_sha256}  $${CONTAINERD_ARCHIVE}" | sha256sum -c -
+tar -xzf "$${CONTAINERD_ARCHIVE}" -C /usr/local
+/usr/local/bin/containerd --version | grep -F -- " v${containerd_version} "
+mkdir -p /etc/systemd/system/containerd.service.d
+cat > /etc/systemd/system/containerd.service.d/10-upstream-containerd.conf <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/containerd
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+EOF
+systemctl daemon-reload
+
 /etc/eks/bootstrap.sh "${cluster_name}" \
   --apiserver-endpoint "${cluster_endpoint}" \
   --b64-cluster-ca "${cluster_ca}" \
@@ -38,12 +78,16 @@ if ! grep -q 'runtimes.runsc' /etc/containerd/config.toml; then
 
 [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]
   runtime_type = "io.containerd.runsc.v1"
+  pod_annotations = ["dev.gvisor.internal.cpufeatures", "dev.gvisor.internal.restore.*", "dev.gvisor.internal.checkpoint.*"]
 EOF
 fi
 
 systemctl restart containerd
-if systemctl list-unit-files --type=service | grep -q '^snap.kubelet-eks.daemon.service'; then
+if systemctl cat snap.kubelet-eks.daemon.service >/dev/null 2>&1; then
   systemctl restart snap.kubelet-eks.daemon.service
-else
+elif systemctl cat kubelet.service >/dev/null 2>&1; then
   systemctl restart kubelet.service
+else
+  echo "No supported kubelet systemd unit found" >&2
+  exit 1
 fi

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import functools
 import hashlib
 import hmac
@@ -12,7 +13,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal, ParamSpec, TypeVar
 
 import jwt
@@ -26,6 +27,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from gvisor_sandbox import GPU, ComputeResources, EBSBlockStorage, SandboxPlatform, SandboxSpec
+
+CUDA_CHECKPOINT_SHA256 = "707fa7f54136824d6c1d6dd724b9b1717610f831033c00d06da474de363a06db"
+CUDA_CHECKPOINT_CONFIG_MAP = f"gvisor-cuda-checkpoint-{CUDA_CHECKPOINT_SHA256[:12]}"
 
 APP_VERSION = "0.8.0"
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
@@ -510,6 +514,11 @@ def _platform() -> SandboxPlatform:
         namespace=_tenant_namespace(),
         service_account_name=service_account,
         gpu_node_selector={},
+        checkpoint_restore_enabled=os.getenv("GVISOR_APP_CHECKPOINT_RESTORE", "false").lower() == "true",
+        checkpoint_helper_image=os.getenv("GVISOR_APP_CHECKPOINT_HELPER_IMAGE") or None,
+        checkpoint_helper_config_map=os.getenv(
+            "GVISOR_APP_CUDA_CHECKPOINT_CONFIG_MAP", CUDA_CHECKPOINT_CONFIG_MAP
+        ),
     )
 
 
@@ -651,6 +660,36 @@ def _ensure_tenant_resources(default_size_gib: int | None = None) -> dict[str, s
             lambda: networking.patch_namespaced_network_policy("tenant-default-isolation", namespace, policy),
         )
 
+    if os.getenv("GVISOR_APP_CHECKPOINT_RESTORE", "false").lower() == "true":
+        helper_path = Path(os.getenv("GVISOR_APP_CUDA_CHECKPOINT_PATH", "/usr/local/bin/cuda-checkpoint"))
+        helper = helper_path.read_bytes()
+        actual_digest = hashlib.sha256(helper).hexdigest()
+        expected_digest = os.getenv("GVISOR_APP_CUDA_CHECKPOINT_SHA256", CUDA_CHECKPOINT_SHA256)
+        if actual_digest != expected_digest:
+            raise RuntimeError(
+                f"cuda-checkpoint digest mismatch: expected {expected_digest}, got {actual_digest}"
+            )
+        config_map_name = os.getenv("GVISOR_APP_CUDA_CHECKPOINT_CONFIG_MAP", CUDA_CHECKPOINT_CONFIG_MAP)
+        config_map = client.V1ConfigMap(
+            metadata=client.V1ObjectMeta(
+                name=config_map_name,
+                namespace=namespace,
+                labels={"app.kubernetes.io/managed-by": "gvisor-chatgpt-app"},
+            ),
+            binary_data={"cuda-checkpoint": base64.b64encode(helper).decode("ascii")},
+            immutable=True,
+        )
+        try:
+            core.create_namespaced_config_map(namespace, config_map)
+        except Exception as exc:
+            if getattr(exc, "status", None) != 409:
+                raise
+            existing = core.read_namespaced_config_map(config_map_name, namespace)
+            if (existing.binary_data or {}).get("cuda-checkpoint") != config_map.binary_data["cuda-checkpoint"]:
+                raise RuntimeError(
+                    f"immutable CUDA checkpoint ConfigMap {config_map_name} has wrong content"
+                ) from exc
+
     _ensure_user_storage(
         "default",
         default_size_gib or int(os.getenv("GVISOR_APP_DEFAULT_EBS_GIB", "8")),
@@ -667,6 +706,36 @@ def _storage_pvc_name(storage: str) -> str:
     return f"storage-{_storage_alias(storage)}"
 
 
+def _find_user_storage_claim(storage: str) -> Any | None:
+    """Resolve the current PVC, including a controller-created cross-AZ replacement."""
+
+    platform = _platform()
+    alias = _storage_alias(storage)
+    claims = platform._core_api().list_namespaced_persistent_volume_claim(
+        platform.namespace,
+        label_selector=(
+            f"gvisor-sandbox/owner={_tenant_id()},"
+            f"gvisor-sandbox/storage={alias},gvisor-sandbox/kind=user-storage"
+        ),
+    ).items
+    migrated = [
+        claim
+        for claim in claims
+        if (claim.metadata.labels or {}).get("sandbox.gvisor.dev/migrated") == "true"
+    ]
+    if len(migrated) > 1:
+        raise RuntimeError(f"storage {alias!r} has multiple migrated PVCs")
+    if migrated:
+        return migrated[0]
+    expected = _storage_pvc_name(alias)
+    exact = [claim for claim in claims if claim.metadata.name == expected]
+    if exact:
+        return exact[0]
+    if len(claims) > 1:
+        raise RuntimeError(f"storage {alias!r} has multiple PVCs")
+    return claims[0] if claims else None
+
+
 def _ensure_user_storage(storage: str, size_gib: int, *, provision_tenant: bool = True) -> EBSBlockStorage:
     from kubernetes import client
 
@@ -675,7 +744,8 @@ def _ensure_user_storage(storage: str, size_gib: int, *, provision_tenant: bool 
     if not 1 <= size_gib <= int(os.getenv("GVISOR_APP_MAX_EBS_GIB", "50")):
         raise ValueError("size_gib is outside the configured per-volume limit")
     platform = _platform()
-    pvc_name = _storage_pvc_name(storage)
+    existing = _find_user_storage_claim(storage)
+    pvc_name = existing.metadata.name if existing is not None else _storage_pvc_name(storage)
     claim = client.V1PersistentVolumeClaim(
         metadata=client.V1ObjectMeta(
             name=pvc_name,
@@ -692,8 +762,11 @@ def _ensure_user_storage(storage: str, size_gib: int, *, provision_tenant: bool 
             resources=client.V1VolumeResourceRequirements(requests={"storage": f"{size_gib}Gi"}),
         ),
     )
-    _api_create(platform._core_api().create_namespaced_persistent_volume_claim, platform.namespace, claim)
-    existing = platform._core_api().read_namespaced_persistent_volume_claim(pvc_name, platform.namespace)
+    if existing is None:
+        _api_create(platform._core_api().create_namespaced_persistent_volume_claim, platform.namespace, claim)
+        existing = platform._core_api().read_namespaced_persistent_volume_claim(
+            pvc_name, platform.namespace
+        )
     requested = str(existing.spec.resources.requests["storage"])
     existing_size = int(requested.removesuffix("Gi"))
     return EBSBlockStorage(
@@ -705,19 +778,14 @@ def _ensure_user_storage(storage: str, size_gib: int, *, provision_tenant: bool 
 
 
 def _existing_user_storage(storage: str) -> EBSBlockStorage:
-    platform = _platform()
-    pvc_name = _storage_pvc_name(storage)
-    try:
-        pvc = platform._core_api().read_namespaced_persistent_volume_claim(pvc_name, platform.namespace)
-    except Exception as exc:
-        if getattr(exc, "status", None) == 404:
-            raise KeyError(f"storage {_storage_alias(storage)!r} does not exist") from exc
-        raise
+    pvc = _find_user_storage_claim(storage)
+    if pvc is None:
+        raise KeyError(f"storage {_storage_alias(storage)!r} does not exist")
     requested = str(pvc.spec.resources.requests["storage"])
     return EBSBlockStorage(
         size_gib=int(requested.removesuffix("Gi")),
         storage_class_name=pvc.spec.storage_class_name,
-        pvc_name=pvc_name,
+        pvc_name=pvc.metadata.name,
         access_mode="ReadWriteOncePod",
     )
 
@@ -989,7 +1057,10 @@ def create_app() -> FastMCP:
         if confirm_storage != alias:
             raise ValueError("confirm_storage must exactly match storage")
         platform = _platform()
-        pvc_name = _storage_pvc_name(alias)
+        claim = _find_user_storage_claim(alias)
+        if claim is None:
+            raise KeyError(f"storage {alias!r} does not exist")
+        pvc_name = claim.metadata.name
         consumers = platform.storage_consumers(pvc_name, active_only=False)
         if consumers:
             raise RuntimeError("storage is referenced by sandboxes; delete those sandboxes first: " + ", ".join(consumers))
@@ -1261,6 +1332,16 @@ def create_app() -> FastMCP:
         if spec.ebs is not None:
             _assert_storage_available(spec.ebs, exclude=_sandbox_name(alias))
         platform.update_env(_sandbox_name(alias), _sandbox_s3_env(alias))
+        if os.getenv("GVISOR_APP_CHECKPOINT_RESTORE", "false").lower() == "true" and platform.latest_checkpoint(
+            _sandbox_name(alias)
+        ):
+            request = platform.request_restore(_sandbox_name(alias))
+            return {
+                "sandbox": alias,
+                "phase": "RestoreRequested",
+                "checkpoint_request": request["metadata"]["name"],
+                "poll_with": "get_checkpoint_operation",
+            }
         status = platform.start(_sandbox_name(alias), wait=False)
         return _status_payload(status, alias)
 
@@ -1288,10 +1369,31 @@ def create_app() -> FastMCP:
     @app.tool(title="Stop sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
     def stop_sandbox(sandbox: str) -> dict[str, Any]:
-        """Begin stopping sandbox compute and return promptly while preserving EBS and S3 data."""
+        """Checkpoint and stop compute when restore is enabled; EBS and S3 data are preserved."""
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
+        if os.getenv("GVISOR_APP_CHECKPOINT_RESTORE", "false").lower() == "true":
+            request = _platform().request_checkpoint(_sandbox_name(alias), stop=True)
+            return {
+                "sandbox": alias,
+                "phase": "CheckpointRequested",
+                "checkpoint_request": request["metadata"]["name"],
+                "poll_with": "get_checkpoint_operation",
+            }
         return _status_payload(_platform().stop(_sandbox_name(alias), wait=False), alias)
+
+    @app.tool(title="Get checkpoint operation", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
+    def get_checkpoint_operation(request: str) -> dict[str, Any]:
+        """Poll an asynchronous checkpoint or restore request until phase is Completed or Failed."""
+        _require_scope(_read_scope())
+        operation = _platform().checkpoint_status(request)
+        return {
+            "request": operation["metadata"]["name"],
+            "sandbox": operation["spec"]["sandbox"].removeprefix(f"u-{_tenant_id()}-"),
+            "operation": operation["spec"]["operation"],
+            **operation.get("status", {"phase": "Pending"}),
+        }
 
     @app.tool(title="Run Python code", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload

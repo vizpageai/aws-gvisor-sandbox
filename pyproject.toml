@@ -45,6 +45,7 @@ chatgpt-app = [
 [project.scripts]
 gvisor-sandbox = "gvisor_sandbox.cli:main"
 gvisor-chatgpt-app = "gvisor_chatgpt_app.server:main"
+gvisor-checkpoint-controller = "gvisor_checkpoint.controller:main"
 
 [project.urls]
 Homepage = "https://github.com/vizpageai/aws-gvisor-sandbox"

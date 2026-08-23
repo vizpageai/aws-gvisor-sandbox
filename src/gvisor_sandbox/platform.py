@@ -35,9 +35,32 @@ NAME_LABEL = "sandbox.platform/name"
 KIND_LABEL = "sandbox.platform/kind"
 SPEC_ANNOTATION = "sandbox.platform/spec"
 EXPIRES_ANNOTATION = "sandbox.platform/expires-at"
+CHECKPOINT_GROUP = "sandbox.gvisor.dev"
+CHECKPOINT_VERSION = "v1alpha1"
+CHECKPOINT_PLURAL = "sandboxcheckpoints"
 DEVELOPER_CAPABILITIES = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETGID", "SETUID", "SETFCAP"]
 TERMINAL_KEY_NAMES = {"Enter", "Tab", "Escape", "BSpace", "Up", "Down", "Left", "Right", "C-c", "C-d", "C-z"}
 TMUX_SOCKET_NAME = "gvisor-mcp"
+KARPENTER_PROTECTION_ANNOTATION = "karpenter.sh/do-not-disrupt"
+CUDA_CHECKPOINT_PATH_ANNOTATION = "dev.gvisor.internal.checkpoint.cuda-checkpoint-path"
+CUDA_CHECKPOINT_SEQUENTIAL_ANNOTATION = "dev.gvisor.internal.checkpoint.cuda-checkpoint-sequential"
+CUDA_CHECKPOINT_MOUNT = "/opt/gvisor-checkpoint"
+CUDA_CHECKPOINT_CONFIG_MAP = "gvisor-cuda-checkpoint-707fa7f54136"
+CPU_FEATURES_ANNOTATION = "dev.gvisor.internal.cpufeatures"
+# Common x86-64-v2/AVX2 features across the allowed current-generation AWS
+# CPU and GPU shapes. Hiding host-specific extensions makes gVisor checkpoints
+# portable between diversified Spot offerings.
+PORTABLE_AMD64_CPU_FEATURES = ",".join(
+    (
+        "fpu", "vme", "de", "pse", "tsc", "msr", "pae", "mce", "cx8", "apic",
+        "sep", "mtrr", "pge", "mca", "cmov", "pat", "pse36", "clflush", "mmx",
+        "fxsr", "sse", "sse2", "syscall", "nx", "rdtscp", "lm", "pni",
+        "cx16", "sse4_1",
+        "sse4_2", "popcnt", "aes", "xsave", "avx", "f16c", "rdrand", "hypervisor",
+        "lahf_lm", "abm", "fsgsbase", "bmi1", "avx2", "smep", "bmi2",
+        "xsaveopt",
+    )
+)
 
 
 class SandboxPlatform:
@@ -57,15 +80,22 @@ class SandboxPlatform:
         cpu_node_selector: Mapping[str, str] | None = None,
         gpu_node_selector: Mapping[str, str] | None = None,
         service_account_name: str | None = None,
+        checkpoint_restore_enabled: bool = False,
+        checkpoint_helper_image: str | None = None,
+        checkpoint_helper_config_map: str = CUDA_CHECKPOINT_CONFIG_MAP,
     ) -> None:
         self.namespace = namespace
         self.kube_context = kube_context
         self.cpu_node_selector = dict(cpu_node_selector or {"runtime.gvisor.dev/enabled": "true"})
         self.gpu_node_selector = dict(gpu_node_selector or {})
         self.service_account_name = service_account_name
+        self.checkpoint_restore_enabled = checkpoint_restore_enabled
+        self.checkpoint_helper_image = checkpoint_helper_image
+        self.checkpoint_helper_config_map = checkpoint_helper_config_map
         self._core = None
         self._apps = None
         self._batch = None
+        self._custom = None
 
     def create(
         self,
@@ -209,6 +239,65 @@ class SandboxPlatform:
                 raise TimeoutError(f"Sandbox {name} did not stop within {timeout_seconds}s")
         return self.status(name)
 
+    def request_checkpoint(self, name: str, *, stop: bool = True) -> dict:
+        """Request an asynchronous, controller-managed process checkpoint.
+
+        The checkpoint controller owns node-proxy and host-path privileges; the
+        caller receives only a namespaced custom resource and never a host path.
+        """
+
+        name = self._validate_name(name)
+        self._apps_api().read_namespaced_deployment(name, self.namespace)
+        request_name = f"{name}-{uuid.uuid4().hex[:10]}"
+        body = {
+            "apiVersion": f"{CHECKPOINT_GROUP}/{CHECKPOINT_VERSION}",
+            "kind": "SandboxCheckpoint",
+            "metadata": {"name": request_name, "namespace": self.namespace},
+            "spec": {"sandbox": name, "operation": "checkpoint", "stopAfterCheckpoint": stop},
+        }
+        return self._custom_api().create_namespaced_custom_object(
+            CHECKPOINT_GROUP, CHECKPOINT_VERSION, self.namespace, CHECKPOINT_PLURAL, body
+        )
+
+    def request_restore(self, name: str) -> dict:
+        """Request restoration of the latest verified checkpoint for a sandbox."""
+
+        name = self._validate_name(name)
+        self._apps_api().read_namespaced_deployment(name, self.namespace)
+        request_name = f"{name}-{uuid.uuid4().hex[:10]}"
+        body = {
+            "apiVersion": f"{CHECKPOINT_GROUP}/{CHECKPOINT_VERSION}",
+            "kind": "SandboxCheckpoint",
+            "metadata": {"name": request_name, "namespace": self.namespace},
+            "spec": {"sandbox": name, "operation": "restore"},
+        }
+        return self._custom_api().create_namespaced_custom_object(
+            CHECKPOINT_GROUP, CHECKPOINT_VERSION, self.namespace, CHECKPOINT_PLURAL, body
+        )
+
+    def checkpoint_status(self, request_name: str) -> dict:
+        """Read one tenant-scoped checkpoint request."""
+
+        return self._custom_api().get_namespaced_custom_object(
+            CHECKPOINT_GROUP,
+            CHECKPOINT_VERSION,
+            self.namespace,
+            CHECKPOINT_PLURAL,
+            self._validate_name(request_name),
+        )
+
+    def latest_checkpoint(self, name: str) -> dict[str, str] | None:
+        """Return controller-owned checkpoint metadata, if one exists."""
+
+        deployment = self._apps_api().read_namespaced_deployment(self._validate_name(name), self.namespace)
+        prefix = "sandbox.gvisor.dev/checkpoint-"
+        values = {
+            key.removeprefix(prefix): value
+            for key, value in (deployment.metadata.annotations or {}).items()
+            if key.startswith(prefix)
+        }
+        return values or None
+
     def delete(self, name: str, *, delete_storage: bool = False) -> None:
         name = self._validate_name(name)
         apps = self._apps_api()
@@ -324,6 +413,14 @@ class SandboxPlatform:
 
         labels = self._labels(name, "sandbox", spec.labels)
         annotations = self._annotations(spec)
+        if self.checkpoint_restore_enabled:
+            annotations[KARPENTER_PROTECTION_ANNOTATION] = "true"
+            annotations[CPU_FEATURES_ANNOTATION] = PORTABLE_AMD64_CPU_FEATURES
+        if self.checkpoint_restore_enabled and spec.gpu is not None:
+            if not re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", self.checkpoint_helper_config_map):
+                raise ValueError("GPU checkpointing requires a valid immutable helper ConfigMap name")
+            annotations[CUDA_CHECKPOINT_PATH_ANNOTATION] = f"{CUDA_CHECKPOINT_MOUNT}/cuda-checkpoint"
+            annotations[CUDA_CHECKPOINT_SEQUENTIAL_ANNOTATION] = "false"
         template = client.V1PodTemplateSpec(
             metadata=client.V1ObjectMeta(labels=labels, annotations=annotations),
             spec=self._pod_spec(name, spec, restart_policy="Always"),
@@ -415,6 +512,7 @@ class SandboxPlatform:
 
         mounts = []
         volumes = []
+        init_containers = None
         if spec.ebs is not None:
             mounts.append(client.V1VolumeMount(name="workspace", mount_path=spec.ebs.mount_path))
             volumes.append(
@@ -422,6 +520,31 @@ class SandboxPlatform:
                     name="workspace",
                     persistent_volume_claim=client.V1PersistentVolumeClaimVolumeSource(
                         claim_name=self._pvc_name(name, spec.ebs)
+                    ),
+                )
+            )
+
+        if self.checkpoint_restore_enabled and spec.gpu is not None:
+            mounts.append(
+                client.V1VolumeMount(
+                    name="gvisor-checkpoint-tools",
+                    mount_path=CUDA_CHECKPOINT_MOUNT,
+                    read_only=True,
+                )
+            )
+            volumes.append(
+                client.V1Volume(
+                    name="gvisor-checkpoint-tools",
+                    config_map=client.V1ConfigMapVolumeSource(
+                        name=self.checkpoint_helper_config_map,
+                        default_mode=0o555,
+                        items=[
+                            client.V1KeyToPath(
+                                key="cuda-checkpoint",
+                                path="cuda-checkpoint",
+                                mode=0o555,
+                            )
+                        ],
                     ),
                 )
             )
@@ -450,6 +573,7 @@ class SandboxPlatform:
             node_selector=self._node_selector(spec) or None,
             service_account_name=self._service_account(spec),
             containers=[container],
+            init_containers=init_containers,
             tolerations=tolerations,
             volumes=volumes or None,
             security_context=client.V1PodSecurityContext(seccomp_profile=client.V1SeccompProfile(type="RuntimeDefault")),
@@ -526,6 +650,25 @@ class SandboxPlatform:
         if pod is None and require:
             raise RuntimeError(f"Sandbox {name!r} is stopped or has no active pod")
         return pod
+
+    def _ready_sandbox_pod(self, name: str, timeout_seconds: int):
+        """Wait through scheduling or Spot recovery before starting new work.
+
+        This wait happens before command dispatch. Commands that were already
+        running are never replayed automatically because doing so could repeat
+        non-idempotent side effects.
+        """
+
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            pod = self._sandbox_pod(name, require=False)
+            if pod is not None and self._pod_ready(pod):
+                return pod
+            deployment = self._apps_api().read_namespaced_deployment(name, self.namespace)
+            if (deployment.spec.replicas or 0) == 0:
+                raise RuntimeError(f"Sandbox {name!r} is stopped")
+            time.sleep(1)
+        raise TimeoutError(f"Sandbox {name!r} did not become ready before command dispatch")
 
     def _job_pod(self, name: str, *, require: bool = True):
         pods = self._core_api().list_namespaced_pod(
@@ -670,6 +813,14 @@ class SandboxPlatform:
     def _batch_api(self):
         return self._apis()[2]
 
+    def _custom_api(self):
+        self._apis()
+        if self._custom is None:
+            from kubernetes import client
+
+            self._custom = client.CustomObjectsApi()
+        return self._custom
+
 
 class SandboxHandle:
     """Agent-friendly connection to one reusable sandbox."""
@@ -691,7 +842,7 @@ class SandboxHandle:
         self.platform.delete(self.name, delete_storage=delete_storage)
 
     def exec(self, command: Sequence[str], *, timeout_seconds: int = 300) -> str:
-        pod = self.platform._sandbox_pod(self.name, require=True)
+        pod = self.platform._ready_sandbox_pod(self.name, timeout_seconds)
         return stream(
             self.platform._core_api().connect_get_namespaced_pod_exec,
             pod.metadata.name,

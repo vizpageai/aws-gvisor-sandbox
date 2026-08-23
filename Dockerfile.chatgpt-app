@@ -1,16 +1,29 @@
-ARG BASE_IMAGE=python:3.12-slim
-FROM ${BASE_IMAGE}
+ARG BUILDER_IMAGE=cgr.dev/chainguard/python@sha256:4bf7e945777010672b8ccd5d2ae2c41c91ad6d3478878347c731ae536d506bef
+ARG RUNTIME_IMAGE=cgr.dev/chainguard/python@sha256:1f6779775c9f466890da563e411cb677045a6c20b6a65160eefad1deffb5012c
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+FROM ${BUILDER_IMAGE} AS builder
 
-RUN addgroup --system app && adduser --system --ingroup app app
-WORKDIR /app
+ARG CUDA_CHECKPOINT_URL=https://raw.githubusercontent.com/NVIDIA/cuda-checkpoint/00d5cce84c628088d6caa203fc4af40c1538b6f7/bin/x86_64_Linux/cuda-checkpoint
+ARG CUDA_CHECKPOINT_SHA256=707fa7f54136824d6c1d6dd724b9b1717610f831033c00d06da474de363a06db
 
+USER root
+WORKDIR /build
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
-RUN python -m pip install --no-cache-dir ".[chatgpt-app]"
+RUN python -m venv /venv && \
+    /venv/bin/pip install --no-cache-dir ".[chatgpt-app]" && \
+    python -c "import hashlib, pathlib, urllib.request; p=pathlib.Path('/cuda-checkpoint'); data=urllib.request.urlopen('${CUDA_CHECKPOINT_URL}', timeout=60).read(); actual=hashlib.sha256(data).hexdigest(); expected='${CUDA_CHECKPOINT_SHA256}'; actual == expected or (_ for _ in ()).throw(RuntimeError(f'cuda-checkpoint SHA-256 mismatch: {actual}')); p.write_bytes(data); p.chmod(0o755)"
 
-USER app
+FROM ${RUNTIME_IMAGE}
+
+ENV PATH=/venv/bin:$PATH \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+COPY --from=builder /venv /venv
+COPY --from=builder /cuda-checkpoint /usr/local/bin/cuda-checkpoint
+
+WORKDIR /app
+USER 65532
 EXPOSE 8000
-ENTRYPOINT ["gvisor-chatgpt-app"]
+ENTRYPOINT ["/venv/bin/gvisor-chatgpt-app"]

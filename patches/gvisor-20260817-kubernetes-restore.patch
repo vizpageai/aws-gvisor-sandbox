@@ -1,0 +1,204 @@
+diff --git a/pkg/shim/v1/runsc/container.go b/pkg/shim/v1/runsc/container.go
+index 2cf6f91..4027ecb 100644
+--- a/pkg/shim/v1/runsc/container.go
++++ b/pkg/shim/v1/runsc/container.go
+@@ -71,6 +71,31 @@ type Container struct {
+ 
+ 	// cgroup is the cgroups mode that is being used by the container.
+ 	cgroup CgroupMode
++
++	// restoreHostImagePath is an absolute host path containing a gVisor
++	// checkpoint. This is used for Kubernetes sandbox restore: the pod sandbox
++	// must enter runsc's restoring state before workload subcontainers start,
++	// but the workload container is not available when kubelet starts the
++	// sandbox.
++	restoreHostImagePath string
++
++	// restoreDirect controls runsc restore --direct.
++	restoreDirect bool
++
++	// saveRestoreExecArgv, if set, is passed to `runsc checkpoint
++	// --save-restore-exec-argv`: a hook runsc runs inside the sandbox before
++	// saving and after restoring. Sourced from a checkpoint annotation.
++	saveRestoreExecArgv string
++
++	// saveRestoreExecTimeout optionally bounds that hook.
++	saveRestoreExecTimeout string
++
++	// cudaCheckpointPath is the in-sandbox NVIDIA cuda-checkpoint helper used
++	// to preserve live CUDA device state around a gVisor checkpoint.
++	cudaCheckpointPath string
++
++	// cudaCheckpointSequential runs GPU process checkpointing sequentially.
++	cudaCheckpointSequential bool
+ }
+ 
+ // ContainerConfig contains configuration for creating a container.
+@@ -305,6 +330,23 @@ func (c *Container) Start(ctx context.Context, r *task.StartRequest) (extension.
+ 	return p, nil
+ }
+ 
++// pendingRestore reports whether an init-process Start RPC for this container
++// should be served as a checkpoint restore instead of a cold boot. It is true
++// only for the init process (empty ExecID) of a container created with a
++// gVisor checkpoint annotation whose checkpoint image actually exists on disk;
++// otherwise the container starts normally.
++func (c *Container) pendingRestore(execID string) (string, bool) {
++	if execID != "" || c.restoreHostImagePath == "" {
++		return "", false
++	}
++	stateFile := filepath.Join(c.restoreHostImagePath, "checkpoint.img")
++	if _, err := os.Stat(stateFile); err != nil {
++		log.L.Debugf("pendingRestore: no checkpoint at %s; falling back to normal start", stateFile)
++		return "", false
++	}
++	return c.restoreHostImagePath, true
++}
++
+ // Delete the container or a process by id
+ func (c *Container) Delete(ctx context.Context, r *task.DeleteRequest) (extension.Process, error) {
+ 	p, err := c.Process(r.ExecID)
+diff --git a/pkg/shim/v1/runsc/service.go b/pkg/shim/v1/runsc/service.go
+index 2653ca2..c4391a5 100644
+--- a/pkg/shim/v1/runsc/service.go
++++ b/pkg/shim/v1/runsc/service.go
+@@ -24,6 +24,7 @@ import (
+ 	"path/filepath"
+ 	"strings"
+ 	"sync"
++	"time"
+ 
+ 	taskServer "gvisor.dev/gvisor/pkg/shim/v1/taskserver"
+ 	pb "gvisor.dev/gvisor/pkg/shim/v1/taskserver/task_server_go_proto"
+@@ -186,12 +187,61 @@ func (s *runscService) Create(ctx context.Context, r *task.CreateTaskRequest) (*
+ 	})
+ }
+ 
++const (
++	RestoreHostPathAnnotation = "dev.gvisor.internal.restore.host-image-path"
++	RestoreDirectAnnotation = "dev.gvisor.internal.restore.direct"
++	CheckpointSaveRestoreExecArgvAnnotation = "dev.gvisor.internal.checkpoint.save-restore-exec-argv"
++	CheckpointSaveRestoreExecTimeoutAnnotation = "dev.gvisor.internal.checkpoint.save-restore-exec-timeout"
++	CheckpointCudaPathAnnotation = "dev.gvisor.internal.checkpoint.cuda-checkpoint-path"
++	CheckpointCudaSequentialAnnotation = "dev.gvisor.internal.checkpoint.cuda-checkpoint-sequential"
++	restoreAnnotationPrefix = "dev.gvisor.internal.restore."
++	criContainerTypeAnnotation = "io.kubernetes.cri.container-type"
++	criSandboxContainerType = "sandbox"
++)
++
++func stripGVisorRestoreAnnotations(spec *specs.Spec) {
++	if spec == nil {
++		return
++	}
++	for key := range spec.Annotations {
++		if strings.HasPrefix(key, restoreAnnotationPrefix) {
++			delete(spec.Annotations, key)
++		}
++	}
++}
++
+ // CreateWithFSRestore is the same as Create, but it additionally restores the
+ // container's filesystem from a snapshot.
+ func (s *runscService) CreateWithFSRestore(ctx context.Context, rfs *extension.CreateWithFSRestoreRequest) (*task.CreateTaskResponse, error) {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+ 
++	spec, specErr := utils.ReadSpec(rfs.Create.Bundle)
++	var restoreHostPath, saveRestoreExecArgv, saveRestoreExecTimeout, cudaCheckpointPath string
++	var restoreDirect bool
++	var cudaCheckpointSequential bool
++	if specErr == nil && spec != nil {
++		restoreHostPath = spec.Annotations[RestoreHostPathAnnotation]
++		restoreDirect = spec.Annotations[RestoreDirectAnnotation] == "true"
++		saveRestoreExecArgv = spec.Annotations[CheckpointSaveRestoreExecArgvAnnotation]
++		saveRestoreExecTimeout = spec.Annotations[CheckpointSaveRestoreExecTimeoutAnnotation]
++		cudaCheckpointPath = spec.Annotations[CheckpointCudaPathAnnotation]
++		cudaSequentialValue := spec.Annotations[CheckpointCudaSequentialAnnotation]
++		if cudaSequentialValue != "" && cudaSequentialValue != "true" && cudaSequentialValue != "false" {
++			return nil, fmt.Errorf("invalid %s=%q: expected true or false", CheckpointCudaSequentialAnnotation, cudaSequentialValue)
++		}
++		cudaCheckpointSequential = cudaSequentialValue == "true"
++		if saveRestoreExecTimeout != "" {
++			if _, err := time.ParseDuration(saveRestoreExecTimeout); err != nil {
++				return nil, fmt.Errorf("invalid %s=%q: %w", CheckpointSaveRestoreExecTimeoutAnnotation, saveRestoreExecTimeout, err)
++			}
++		}
++		stripGVisorRestoreAnnotations(spec)
++		if err := utils.WriteSpec(rfs.Create.Bundle, spec); err != nil {
++			return nil, fmt.Errorf("write stripped restore annotations: %w", err)
++		}
++	}
++
+ 	c, err := NewContainer(ctx, s.platform, &ContainerConfig{
+ 		ID:                 rfs.Create.ID,
+ 		Bundle:             rfs.Create.Bundle,
+@@ -207,6 +257,21 @@ func (s *runscService) CreateWithFSRestore(ctx context.Context, rfs *extension.C
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	// Kubernetes copies pod annotations to the pause sandbox, init
++	// containers, and application containers. Only the pause sandbox owns the
++	// gVisor kernel state in the checkpoint. Applying restore to a workload
++	// subcontainer attempts to restore the sandbox a second time and, for GPU
++	// pods, fails device remapping before the application container starts.
++	if restoreHostPath != "" && spec != nil && spec.Annotations[criContainerTypeAnnotation] == criSandboxContainerType {
++		c.restoreHostImagePath = restoreHostPath
++		c.restoreDirect = restoreDirect
++	}
++	if saveRestoreExecArgv != "" {
++		c.saveRestoreExecArgv = saveRestoreExecArgv
++		c.saveRestoreExecTimeout = saveRestoreExecTimeout
++	}
++	c.cudaCheckpointPath = cudaCheckpointPath
++	c.cudaCheckpointSequential = cudaCheckpointSequential
+ 
+ 	s.containers[rfs.Create.ID] = c
+ 
+@@ -256,7 +321,15 @@ func (s *runscService) Start(ctx context.Context, r *task.StartRequest) (*task.S
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	p, err := c.Start(ctx, r)
++	var p extension.Process
++	if path, ok := c.pendingRestore(r.ExecID); ok {
++		p, err = c.Restore(ctx, &extension.RestoreRequest{
++			Start: r,
++			Conf: extension.RestoreConfig{ImagePath: path, Direct: c.restoreDirect},
++		})
++	} else {
++		p, err = c.Start(ctx, r)
++	}
+ 	if err != nil {
+ 		return nil, errgrpc.ToGRPC(err)
+ 	}
+@@ -474,9 +547,28 @@ func (s *runscService) CloseIO(ctx context.Context, r *task.CloseIORequest) (*ty
+ 	return empty, nil
+ }
+ 
+-// Checkpoint checkpoints the container.
++// Checkpoint checkpoints the entire gVisor sandbox and leaves it running.
+ func (s *runscService) Checkpoint(ctx context.Context, r *task.CheckpointTaskRequest) (*types.Empty, error) {
+-	return empty, errdefs.ErrNotImplemented
++	c, err := s.getContainer(r.ID)
++	if err != nil {
++		return empty, err
++	}
++	if c.task == nil || r.Path == "" {
++		return empty, fmt.Errorf("container %s has no task or checkpoint path", r.ID)
++	}
++	if err := os.MkdirAll(r.Path, 0o755); err != nil {
++		return empty, fmt.Errorf("create checkpoint path: %w", err)
++	}
++	if err := c.task.Runtime().Checkpoint(ctx, r.ID, &runsccmd.CheckpointOpts{
++		ImagePath: r.Path, LeaveRunning: true,
++		SaveRestoreExecArgv: c.saveRestoreExecArgv,
++		SaveRestoreExecTimeout: c.saveRestoreExecTimeout,
++		CudaCheckpointPath: c.cudaCheckpointPath,
++		CudaCheckpointSequential: c.cudaCheckpointSequential,
++	}); err != nil {
++		return empty, fmt.Errorf("runsc checkpoint: %w", err)
++	}
++	return empty, nil
+ }
+ 
+ // Restore restores the container.

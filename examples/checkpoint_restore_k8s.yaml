@@ -1,0 +1,196 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: sandboxcheckpoints.sandbox.gvisor.dev
+spec:
+  group: sandbox.gvisor.dev
+  scope: Namespaced
+  names:
+    plural: sandboxcheckpoints
+    singular: sandboxcheckpoint
+    kind: SandboxCheckpoint
+    shortNames: [gvscheckpoint]
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    subresources:
+      status: {}
+    additionalPrinterColumns:
+    - name: Sandbox
+      type: string
+      jsonPath: .spec.sandbox
+    - name: Operation
+      type: string
+      jsonPath: .spec.operation
+    - name: Phase
+      type: string
+      jsonPath: .status.phase
+    schema:
+      openAPIV3Schema:
+        type: object
+        required: [spec]
+        properties:
+          spec:
+            type: object
+            required: [sandbox, operation]
+            properties:
+              sandbox:
+                type: string
+                maxLength: 63
+                pattern: '^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$'
+              operation:
+                type: string
+                enum: [checkpoint, restore]
+              stopAfterCheckpoint:
+                type: boolean
+                default: true
+              resumeAfterCheckpoint:
+                type: boolean
+                default: false
+              reason:
+                type: string
+                maxLength: 128
+          status:
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gvisor-checkpoint-system
+  labels:
+    # Only this trusted namespace may run native privileged host helpers.
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gvisor-checkpoint-controller
+  namespace: gvisor-checkpoint-system
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::045064753427:role/gvisor-eks-checkpoint-controller
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: gvisor-checkpoint-controller
+rules:
+- apiGroups: [sandbox.gvisor.dev]
+  resources: [sandboxcheckpoints]
+  verbs: [create, delete, get, list, watch]
+- apiGroups: [sandbox.gvisor.dev]
+  resources: [sandboxcheckpoints/status]
+  verbs: [get, patch, update]
+- apiGroups: [apps]
+  resources: [deployments]
+  verbs: [get, list, patch]
+- apiGroups: [apps]
+  resources: [deployments/scale]
+  verbs: [get, patch]
+- apiGroups: [""]
+  resources: [pods, pods/log, persistentvolumeclaims, persistentvolumes]
+  verbs: [create, get, list, watch, patch, delete]
+- apiGroups: [""]
+  resources: [nodes]
+  verbs: [get, list, watch, patch]
+- apiGroups: [""]
+  resources: [nodes/proxy]
+  verbs: [create, get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: gvisor-checkpoint-controller
+subjects:
+- kind: ServiceAccount
+  name: gvisor-checkpoint-controller
+  namespace: gvisor-checkpoint-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: gvisor-checkpoint-controller
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gvisor-checkpoint-controller
+  namespace: gvisor-checkpoint-system
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: gvisor-checkpoint-controller
+  template:
+    metadata:
+      labels:
+        app: gvisor-checkpoint-controller
+        sandbox.gvisor.dev/control-plane: "true"
+    spec:
+      serviceAccountName: gvisor-checkpoint-controller
+      containers:
+      - name: controller
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:8656d44081d128a55026456c84ba13356e7f283df14d9071ec4b9dd927e1c030
+        command: [gvisor-checkpoint-controller]
+        env:
+        - name: CHECKPOINT_S3_BUCKET
+          value: gvisor-chatgpt-artifacts-045064753427-us-east-1
+        - name: CHECKPOINT_HELPER_IMAGE
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:8656d44081d128a55026456c84ba13356e7f283df14d9071ec4b9dd927e1c030
+        - name: CHECKPOINT_SERVICE_ACCOUNT
+          value: gvisor-checkpoint-controller
+        - name: CHECKPOINT_MAX_BYTES
+          value: "21474836480"
+        - name: CHECKPOINT_INTERRUPTION_QUEUE_URL
+          value: https://sqs.us-east-1.amazonaws.com/045064753427/gvisor-eks-checkpoint-interruptions
+        - name: CHECKPOINT_PERIODIC_CPU_SECONDS
+          value: "600"
+        - name: CHECKPOINT_PERIODIC_GPU_SECONDS
+          value: "900"
+        - name: CHECKPOINT_RESTORE_TIMEOUT_SECONDS
+          value: "900"
+        # Prefer reattaching the existing volume. If that AZ cannot schedule
+        # within this bound, stage in another enabled regional AZ and restore
+        # a replacement EBS volume from the controller-owned snapshot.
+        - name: CHECKPOINT_SAME_AZ_CPU_TIMEOUT_SECONDS
+          value: "180"
+        - name: CHECKPOINT_SAME_AZ_GPU_TIMEOUT_SECONDS
+          value: "600"
+        - name: CHECKPOINT_REQUEST_RETENTION_SECONDS
+          value: "86400"
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+          runAsNonRoot: true
+          runAsUser: 100
+          runAsGroup: 101
+        livenessProbe:
+          exec:
+            command:
+            - python
+            - -c
+            - "import os,sys,time; p='/tmp/gvisor-checkpoint-controller.heartbeat'; sys.exit(0 if os.path.exists(p) and time.time()-os.path.getmtime(p) < 150 else 1)"
+          initialDelaySeconds: 150
+          periodSeconds: 30
+          timeoutSeconds: 5
+          failureThreshold: 2
+        resources:
+          # Fargate capacity is selected from requests plus platform overhead,
+          # not from limits. The Kubernetes/AWS clients exceed the 0.5-Gi tier
+          # while reconciling a busy multi-tenant request set.
+          requests: {cpu: 250m, memory: 1Gi}
+          limits: {cpu: "1", memory: 2Gi}
+---
+# Bind this role in each tenant namespace. The ChatGPT app can submit and poll
+# requests but cannot use node proxy, read checkpoint artifacts, or run helpers.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: gvisor-checkpoint-requester
+rules:
+- apiGroups: [sandbox.gvisor.dev]
+  resources: [sandboxcheckpoints]
+  verbs: [create, get, list]

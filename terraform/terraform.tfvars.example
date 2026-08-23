@@ -12,14 +12,22 @@ gvisor_node_instance_types = ["m7i.large", "m7a.large", "m6i.large", "m6a.large"
 gvisor_max_size            = 4
 
 gvisor_release_channel = "release"
-gvisor_release_version = "20260803.0"
+gvisor_release_version = "20260817.0"
+containerd_version      = "2.2.5"
+containerd_amd64_sha256 = "d4031557773a8e969d604b4ee809c64ed3c6cd024d38d521d93984fa17d37b89"
+enable_checkpoint_restore = false
+# checkpoint_restore_shim_s3_bucket = "private-platform-artifacts"
+# checkpoint_restore_shim_s3_key    = "platform/gvisor/20260817.0/containerd-shim-runsc-v1"
+# checkpoint_restore_shim_sha256    = "replace-with-reviewed-build-sha256"
+# checkpoint_criu_bundle_s3_key     = "platform/gvisor/20260817.0/checkpoint-criu-3.16.1-noble-amd64-<sha256-prefix>.tar.gz"
+# checkpoint_criu_bundle_sha256     = "replace-with-bundle-sha256"
 enable_smoke_test      = false
 
 enable_gpu_node_group   = true
-gpu_node_instance_types = ["g4dn.xlarge", "g4dn.2xlarge", "g5.xlarge", "g5.2xlarge", "g6.xlarge", "g6.2xlarge", "g7.2xlarge", "g7.4xlarge", "g7.8xlarge", "g7e.2xlarge", "g7e.4xlarge", "g7e.8xlarge", "g6f.large", "g6f.xlarge", "g6f.2xlarge", "g6f.4xlarge"]
-gpu_max_size            = 1
+gpu_node_instance_types = ["g4dn.2xlarge", "g4dn.4xlarge", "g4dn.8xlarge", "g5.2xlarge", "g5.4xlarge", "g5.8xlarge", "g6.2xlarge", "g6.4xlarge", "g6.8xlarge", "g7.4xlarge", "g7.8xlarge", "g7e.4xlarge", "g7e.8xlarge", "g6f.large", "g6f.xlarge", "g6f.2xlarge", "g6f.4xlarge"]
+gpu_max_size            = 3
 gpu_accelerator_label   = "nvidia-gpu"
-gpu_spot_node_instance_types = ["g4dn.xlarge", "g4dn.2xlarge", "g5.xlarge", "g5.2xlarge", "g6.xlarge", "g6.2xlarge", "g7.2xlarge", "g7.4xlarge", "g7.8xlarge", "g7e.2xlarge", "g7e.4xlarge", "g7e.8xlarge", "g6f.large", "g6f.xlarge", "g6f.2xlarge", "g6f.4xlarge"]
+gpu_spot_node_instance_types = ["g4dn.2xlarge", "g4dn.4xlarge", "g4dn.8xlarge", "g5.2xlarge", "g5.4xlarge", "g5.8xlarge", "g6.2xlarge", "g6.4xlarge", "g6.8xlarge", "g7.4xlarge", "g7.8xlarge", "g7e.4xlarge", "g7e.8xlarge", "g6f.large", "g6f.xlarge", "g6f.2xlarge", "g6f.4xlarge"]
 gpu_operator_chart_version = "v26.3.3"
 gpu_driver_version         = "590.48.01"
 

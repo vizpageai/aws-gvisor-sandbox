@@ -1,0 +1,1422 @@
+from __future__ import annotations
+
+import ast
+import hashlib
+import inspect
+import json
+import logging
+import os
+import re
+import threading
+import time
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+
+import boto3
+from kubernetes import client, config
+from kubernetes.config.config_exception import ConfigException
+
+GROUP = "sandbox.gvisor.dev"
+VERSION = "v1alpha1"
+PLURAL = "sandboxcheckpoints"
+MANAGED_LABEL = "sandbox.platform/managed"
+KIND_LABEL = "sandbox.platform/kind"
+RESTORE_ANNOTATION = "dev.gvisor.internal.restore.host-image-path"
+LATEST_PREFIX = "sandbox.gvisor.dev/checkpoint-"
+ACTIVE_NODE_ANNOTATION = "sandbox.gvisor.dev/active-node"
+ACTIVE_WORKSPACE_PVC_ANNOTATION = "sandbox.gvisor.dev/active-workspace-pvc"
+PREVIOUS_WORKSPACE_PVC_ANNOTATION = "sandbox.gvisor.dev/previous-workspace-pvc"
+MIGRATED_WORKSPACE_PV_ANNOTATION = "sandbox.gvisor.dev/migrated-workspace-pv"
+SPOT_TAINT_KEY = "sandbox.gvisor.dev/spot-interruption"
+TERMINAL_PHASES = {"Completed", "Failed"}
+SPOT_REASONS = {"EC2 Spot Instance Interruption Warning", "EC2 Instance Rebalance Recommendation"}
+LOGGER = logging.getLogger("gvisor-checkpoint-controller")
+HEARTBEAT_PATH = "/tmp/gvisor-checkpoint-controller.heartbeat"
+
+
+def _parse_helper_result(logs: str) -> dict[str, Any]:
+    line = logs.strip().splitlines()[-1]
+    try:
+        result = json.loads(line)
+    except json.JSONDecodeError:
+        # kubernetes-python 36 can deserialize a JSON-only log body and then
+        # stringify the resulting mapping with single quotes. This is trusted
+        # helper output; literal_eval accepts literals and never executes input.
+        result = ast.literal_eval(line)
+    if not isinstance(result, dict):
+        raise RuntimeError("checkpoint helper returned a non-object result")
+    return result
+
+
+@dataclass(frozen=True)
+class ControllerConfig:
+    bucket: str
+    image: str
+    service_account: str = "gvisor-checkpoint-controller"
+    helper_namespace: str = "gvisor-checkpoint-system"
+    poll_seconds: int = 5
+    max_bytes: int = 20 * 1024**3
+    snapshot_copy_regions: tuple[str, ...] = ()
+    snapshot_kms_key_id: str | None = None
+    interruption_queue_url: str | None = None
+    periodic_cpu_seconds: int = 600
+    periodic_gpu_seconds: int = 900
+    restore_timeout_seconds: int = 900
+    same_az_cpu_timeout_seconds: int = 180
+    same_az_gpu_timeout_seconds: int = 600
+    request_retention_seconds: int = 86400
+
+    @classmethod
+    def from_env(cls) -> ControllerConfig:
+        bucket = os.environ.get("CHECKPOINT_S3_BUCKET", "")
+        image = os.environ.get("CHECKPOINT_HELPER_IMAGE", "")
+        if not bucket or not image:
+            raise RuntimeError("CHECKPOINT_S3_BUCKET and CHECKPOINT_HELPER_IMAGE are required")
+        regions = tuple(filter(None, (item.strip() for item in os.getenv("CHECKPOINT_COPY_REGIONS", "").split(","))))
+        return cls(
+            bucket=bucket,
+            image=image,
+            service_account=os.getenv("CHECKPOINT_SERVICE_ACCOUNT", "gvisor-checkpoint-controller"),
+            helper_namespace=os.getenv("CHECKPOINT_HELPER_NAMESPACE", "gvisor-checkpoint-system"),
+            poll_seconds=int(os.getenv("CHECKPOINT_POLL_SECONDS", "5")),
+            max_bytes=int(os.getenv("CHECKPOINT_MAX_BYTES", str(20 * 1024**3))),
+            snapshot_copy_regions=regions,
+            snapshot_kms_key_id=os.getenv("CHECKPOINT_SNAPSHOT_KMS_KEY_ID") or None,
+            interruption_queue_url=os.getenv("CHECKPOINT_INTERRUPTION_QUEUE_URL") or None,
+            periodic_cpu_seconds=int(os.getenv("CHECKPOINT_PERIODIC_CPU_SECONDS", "600")),
+            periodic_gpu_seconds=int(os.getenv("CHECKPOINT_PERIODIC_GPU_SECONDS", "900")),
+            restore_timeout_seconds=int(os.getenv("CHECKPOINT_RESTORE_TIMEOUT_SECONDS", "900")),
+            same_az_cpu_timeout_seconds=int(os.getenv("CHECKPOINT_SAME_AZ_CPU_TIMEOUT_SECONDS", "180")),
+            same_az_gpu_timeout_seconds=int(os.getenv("CHECKPOINT_SAME_AZ_GPU_TIMEOUT_SECONDS", "600")),
+            request_retention_seconds=int(os.getenv("CHECKPOINT_REQUEST_RETENTION_SECONDS", "86400")),
+        )
+
+
+class CheckpointController:
+    def __init__(self, settings: ControllerConfig) -> None:
+        self.settings = settings
+        try:
+            config.load_incluster_config()
+        except ConfigException:
+            config.load_kube_config()
+        self.api_client = client.ApiClient()
+        self.core = client.CoreV1Api(self.api_client)
+        self.apps = client.AppsV1Api(self.api_client)
+        self.custom = client.CustomObjectsApi(self.api_client)
+        self.ec2 = boto3.client("ec2")
+        self.s3 = boto3.client("s3")
+        self.sqs = boto3.client("sqs") if settings.interruption_queue_url else None
+        self._heartbeat_lock = threading.Lock()
+
+    def _heartbeat(self) -> None:
+        """Publish reconciliation progress for the Kubernetes liveness probe."""
+
+        with self._heartbeat_lock:
+            now = time.time()
+            try:
+                os.utime(HEARTBEAT_PATH, (now, now))
+            except FileNotFoundError:
+                with open(HEARTBEAT_PATH, "a", encoding="utf-8"):
+                    pass
+
+    def run(self) -> None:
+        backoff = self.settings.poll_seconds
+        while True:
+            try:
+                self._heartbeat()
+                self.reconcile_once()
+                self._heartbeat()
+                backoff = self.settings.poll_seconds
+            except Exception:
+                LOGGER.exception("controller reconciliation failed")
+                backoff = min(max(backoff * 2, self.settings.poll_seconds), 60)
+            time.sleep(backoff)
+
+    def reconcile_once(self) -> None:
+        self._drain_interruption_events()
+        requests = self.custom.list_cluster_custom_object(GROUP, VERSION, PLURAL).get("items", [])
+        for request in requests:
+            phase = request.get("status", {}).get("phase", "Pending")
+            if phase in TERMINAL_PHASES:
+                continue
+            try:
+                self._set_status(request, "Running", "Request accepted")
+                if request["spec"]["operation"] == "checkpoint":
+                    result = self._checkpoint_metadata_for_request(request)
+                    if result is None:
+                        result = self._checkpoint(request)
+                    elif request["spec"].get("stopAfterCheckpoint", True):
+                        self._stop_sandbox(request["metadata"]["namespace"], request["spec"]["sandbox"])
+                    if request["spec"].get("resumeAfterCheckpoint", False):
+                        restored = self._restore(request)
+                        result = {**result, **restored, "recoveryMode": "process-restore"}
+                else:
+                    result = self._restore(request)
+                self._set_status(request, "Completed", "Operation completed", result)
+            except Exception as exc:
+                reason = request.get("spec", {}).get("reason", "")
+                if reason.startswith("spot-"):
+                    try:
+                        result = self._cold_restart(request, str(exc))
+                        self._set_status(request, "Completed", "Checkpoint failed; sandbox restarted safely", result)
+                        LOGGER.warning(
+                            "spot checkpoint failed; cold restart completed",
+                            extra={"namespace": request["metadata"]["namespace"], "sandbox": request["spec"]["sandbox"]},
+                        )
+                        continue
+                    except Exception as restart_exc:
+                        exc = RuntimeError(f"checkpoint failed: {exc}; cold restart failed: {restart_exc}")
+                self._set_status(request, "Failed", str(exc)[:2048])
+                LOGGER.exception("checkpoint request failed")
+        self._schedule_periodic_checkpoints()
+        self._recover_missing_nodes()
+        self._track_active_nodes()
+        self._gc_checkpoint_requests()
+
+    def _managed_deployment(self, namespace: str, sandbox: str):
+        deployment = self.apps.read_namespaced_deployment(sandbox, namespace)
+        labels = deployment.metadata.labels or {}
+        if labels.get(MANAGED_LABEL) != "true" or labels.get(KIND_LABEL) != "sandbox":
+            raise PermissionError("target is not a managed sandbox deployment")
+        return deployment
+
+    def _drain_interruption_events(self) -> None:
+        if self.sqs is None or not self.settings.interruption_queue_url:
+            return
+        self._heartbeat()
+        response = self.sqs.receive_message(
+            QueueUrl=self.settings.interruption_queue_url,
+            MaxNumberOfMessages=10,
+            WaitTimeSeconds=0,
+            VisibilityTimeout=300,
+            AttributeNames=["ApproximateReceiveCount"],
+        )
+        self._heartbeat()
+        for message in response.get("Messages", []):
+            try:
+                event = json.loads(message["Body"])
+                detail_type = event.get("detail-type", "")
+                instance_id = event.get("detail", {}).get("instance-id")
+                if detail_type not in SPOT_REASONS or not re.fullmatch(r"i-[0-9a-f]+", instance_id or ""):
+                    LOGGER.warning("discarding unsupported interruption event", extra={"detail_type": detail_type})
+                else:
+                    self._enqueue_interrupted_node(instance_id, event.get("id", ""), detail_type)
+                self.sqs.delete_message(
+                    QueueUrl=self.settings.interruption_queue_url,
+                    ReceiptHandle=message["ReceiptHandle"],
+                )
+            except Exception:
+                LOGGER.exception("failed to process interruption event; leaving it for retry")
+
+    def _enqueue_interrupted_node(self, instance_id: str, event_id: str, detail_type: str) -> None:
+        nodes = self.core.list_node().items
+        node = next(
+            (
+                item
+                for item in nodes
+                if (item.spec.provider_id or "").rsplit("/", 1)[-1] == instance_id
+            ),
+            None,
+        )
+        if node is None:
+            LOGGER.info("interruption event does not target a registered node", extra={"instance_id": instance_id})
+            return
+        self._taint_interrupted_node(node, event_id)
+        pods = self.core.list_pod_for_all_namespaces(
+            field_selector=f"spec.nodeName={node.metadata.name}",
+            label_selector=f"{MANAGED_LABEL}=true,{KIND_LABEL}=sandbox",
+        ).items
+        for pod in pods:
+            if pod.metadata.deletion_timestamp is not None:
+                continue
+            sandbox = (pod.metadata.labels or {}).get("sandbox.platform/name")
+            if not sandbox:
+                continue
+            token = hashlib.sha256(f"{instance_id}:{event_id}:{pod.metadata.namespace}:{sandbox}".encode()).hexdigest()[:10]
+            name = f"{sandbox[:45].rstrip('-')}-spot-{token}"
+            body = {
+                "apiVersion": f"{GROUP}/{VERSION}",
+                "kind": "SandboxCheckpoint",
+                "metadata": {"name": name, "namespace": pod.metadata.namespace},
+                "spec": {
+                    "sandbox": sandbox,
+                    "operation": "checkpoint",
+                    "stopAfterCheckpoint": True,
+                    "resumeAfterCheckpoint": True,
+                    "reason": f"spot-{detail_type}",
+                },
+            }
+            try:
+                self.custom.create_namespaced_custom_object(
+                    GROUP, VERSION, pod.metadata.namespace, PLURAL, body
+                )
+            except Exception as exc:
+                if getattr(exc, "status", None) != 409:
+                    raise
+            LOGGER.warning(
+                "queued proactive Spot recovery",
+                extra={"instance_id": instance_id, "node": node.metadata.name, "sandbox": sandbox},
+            )
+
+    def _taint_interrupted_node(self, node: Any, event_id: str) -> None:
+        """Keep checkpoint helpers and replacement pods off a doomed node.
+
+        A hostname ``NotIn`` affinity prevents Karpenter from provisioning a
+        replacement. A NoSchedule taint has the same safety property for new
+        pods while leaving the running sandbox available for its final
+        checkpoint. Karpenter can then provision normally from the remaining
+        well-known and custom selectors.
+        """
+
+        taints = [self.api_client.sanitize_for_serialization(item) for item in (node.spec.taints or [])]
+        token = hashlib.sha256(event_id.encode()).hexdigest()[:12]
+        desired = {"key": SPOT_TAINT_KEY, "value": token, "effect": "NoSchedule"}
+        taints = [item for item in taints if item.get("key") != SPOT_TAINT_KEY]
+        taints.append(desired)
+        self.core.patch_node(
+            node.metadata.name,
+            {
+                "metadata": {
+                    "annotations": {
+                        f"{SPOT_TAINT_KEY}-event": event_id[:128],
+                        f"{SPOT_TAINT_KEY}-at": datetime.now(timezone.utc).isoformat(),
+                    }
+                },
+                "spec": {"taints": taints},
+            },
+        )
+
+    def _schedule_periodic_checkpoints(self) -> None:
+        deployments = self.apps.list_deployment_for_all_namespaces(
+            label_selector=f"{MANAGED_LABEL}=true,{KIND_LABEL}=sandbox"
+        ).items
+        now = datetime.now(timezone.utc)
+        for deployment in deployments:
+            if (deployment.spec.replicas or 0) != 1:
+                continue
+            namespace = deployment.metadata.namespace
+            sandbox = deployment.metadata.name
+            pods = self.core.list_namespaced_pod(
+                namespace,
+                label_selector=f"sandbox.platform/name={sandbox},sandbox.platform/kind=sandbox",
+            ).items
+            active = [pod for pod in pods if pod.metadata.deletion_timestamp is None and pod.spec.node_name]
+            if len(active) != 1:
+                continue
+            pod = active[0]
+            node = self.core.read_node(pod.spec.node_name)
+            if (node.metadata.labels or {}).get("karpenter.sh/capacity-type") != "spot":
+                continue
+            gpu = self._pod_uses_gpu(pod)
+            interval = self.settings.periodic_gpu_seconds if gpu else self.settings.periodic_cpu_seconds
+            if interval <= 0:
+                continue
+            annotations = deployment.metadata.annotations or {}
+            if gpu and not (pod.metadata.annotations or {}).get(
+                "dev.gvisor.internal.checkpoint.cuda-checkpoint-path"
+            ):
+                LOGGER.error("GPU Spot sandbox lacks cuda-checkpoint injection", extra={"sandbox": sandbox})
+                continue
+            last = deployment.metadata.creation_timestamp
+            raw_last = annotations.get(f"{LATEST_PREFIX}createdAt")
+            if raw_last:
+                with suppress(ValueError):
+                    last = datetime.fromisoformat(raw_last)
+            if last is not None and (now - last).total_seconds() < interval:
+                continue
+            requests = self.custom.list_namespaced_custom_object(
+                GROUP, VERSION, namespace, PLURAL
+            ).get("items", [])
+            if any(
+                item.get("spec", {}).get("sandbox") == sandbox
+                and item.get("status", {}).get("phase", "Pending") not in TERMINAL_PHASES
+                for item in requests
+            ):
+                continue
+            token = hashlib.sha256(f"periodic:{namespace}:{sandbox}:{int(now.timestamp()) // interval}".encode()).hexdigest()[:10]
+            body = {
+                "apiVersion": f"{GROUP}/{VERSION}",
+                "kind": "SandboxCheckpoint",
+                "metadata": {"name": f"{sandbox[:47].rstrip('-')}-periodic-{token}", "namespace": namespace},
+                "spec": {
+                    "sandbox": sandbox,
+                    "operation": "checkpoint",
+                    "stopAfterCheckpoint": False,
+                    "resumeAfterCheckpoint": False,
+                    "reason": "periodic-spot-recovery-point",
+                },
+            }
+            try:
+                self.custom.create_namespaced_custom_object(GROUP, VERSION, namespace, PLURAL, body)
+            except Exception as exc:
+                if getattr(exc, "status", None) != 409:
+                    raise
+
+    @staticmethod
+    def _pod_uses_gpu(pod) -> bool:
+        for container in pod.spec.containers or []:
+            resources = container.resources
+            limits = resources.limits if resources else None
+            if limits and any(str(key).startswith("nvidia.com/") for key in limits):
+                return True
+        return False
+
+    def _checkpoint(self, request: dict[str, Any]) -> dict[str, Any]:
+        namespace = request["metadata"]["namespace"]
+        sandbox = request["spec"]["sandbox"]
+        deployment = self._managed_deployment(namespace, sandbox)
+        previous = dict(deployment.metadata.annotations or {})
+        pods = self.core.list_namespaced_pod(
+            namespace, label_selector=f"sandbox.platform/name={sandbox},sandbox.platform/kind=sandbox"
+        ).items
+        pods = [pod for pod in pods if pod.metadata.deletion_timestamp is None]
+        if len(pods) != 1 or not pods[0].spec.node_name:
+            raise RuntimeError("sandbox must have exactly one scheduled pod")
+        pod = pods[0]
+        source_node = self.core.read_node(pod.spec.node_name)
+        node_labels = source_node.metadata.labels or {}
+        self._kubelet_checkpoint(pod.spec.node_name, namespace, pod.metadata.name)
+        uid = request["metadata"]["uid"]
+        key = f"checkpoints/{namespace}/{sandbox}/{uid}.tar"
+        artifact = self._run_helper(
+            "upload",
+            pod.spec.node_name,
+            namespace,
+            sandbox,
+            pod_name=pod.metadata.name,
+            key=key,
+        )
+        reason = request.get("spec", {}).get("reason", "")
+        spot_recovery = reason.startswith("spot-")
+        # Persist the process artifact before stopping a Spot sandbox so a
+        # controller restart can resume the deterministic request. The marker
+        # makes recovery finish a crash-consistent disk snapshot after the pod
+        # is gone instead of pairing new process memory with an older workspace.
+        snapshot = self._previous_snapshot_metadata(previous) if spot_recovery else {}
+        metadata = {
+            "s3Bucket": self.settings.bucket,
+            "s3Key": key,
+            "sha256": artifact["sha256"],
+            "size": artifact["size"],
+            "s3VersionId": artifact.get("versionId", ""),
+            "sourceNode": pod.spec.node_name,
+            "runtimeClass": pod.spec.runtime_class_name or "",
+            "runtimeRelease": node_labels.get("sandbox.gvisor.dev/runtime-release", ""),
+            "restoreFormat": node_labels.get("sandbox.gvisor.dev/restore-format", ""),
+            "image": pod.spec.containers[0].image,
+            "createdAt": datetime.now(timezone.utc).isoformat(),
+            **snapshot,
+        }
+        if spot_recovery:
+            metadata["workspaceSnapshotRequired"] = "true"
+            self._patch_checkpoint_metadata(namespace, sandbox, metadata)
+        if request["spec"].get("stopAfterCheckpoint", True):
+            self._stop_sandbox(namespace, sandbox)
+        snapshot = self._snapshot_workspace(
+            deployment,
+            namespace,
+            sandbox,
+            uid,
+            wait=not spot_recovery,
+        )
+        metadata.update(snapshot)
+        metadata.pop("workspaceSnapshotRequired", None)
+        self._patch_checkpoint_metadata(
+            namespace,
+            sandbox,
+            metadata,
+            remove=("workspaceSnapshotRequired",),
+        )
+        self._cleanup_host_checkpoint(pod.spec.node_name, artifact["sourceFile"])
+        # Keep the previous completed disk point until the asynchronous Spot
+        # snapshot is known-good. A later completed checkpoint garbage-collects
+        # it; the new process object can replace the old process object now.
+        retained_snapshot = previous.get(f"{LATEST_PREFIX}ebsSnapshotId") if spot_recovery else snapshot.get("ebsSnapshotId")
+        self._delete_previous_checkpoint(previous, key, retained_snapshot)
+        return metadata
+
+    def _patch_checkpoint_metadata(
+        self,
+        namespace: str,
+        sandbox: str,
+        metadata: dict[str, Any],
+        *,
+        remove: tuple[str, ...] = (),
+    ) -> None:
+        annotations: dict[str, Any] = {
+            f"{LATEST_PREFIX}{key}": str(value)
+            for key, value in metadata.items()
+            if value not in (None, "")
+        }
+        annotations.update({f"{LATEST_PREFIX}{key}": None for key in remove})
+        self.apps.patch_namespaced_deployment(
+            sandbox,
+            namespace,
+            {"metadata": {"annotations": annotations}},
+        )
+
+    def _checkpoint_metadata_for_request(self, request: dict[str, Any]) -> dict[str, Any] | None:
+        """Recover a durable checkpoint written before controller interruption."""
+
+        namespace = request["metadata"]["namespace"]
+        sandbox = request["spec"]["sandbox"]
+        deployment = self._managed_deployment(namespace, sandbox)
+        annotations = deployment.metadata.annotations or {}
+        expected_key = f"checkpoints/{namespace}/{sandbox}/{request['metadata']['uid']}.tar"
+        if annotations.get(f"{LATEST_PREFIX}s3Key") != expected_key:
+            return None
+        metadata = {
+            key.removeprefix(LATEST_PREFIX): value
+            for key, value in annotations.items()
+            if key.startswith(LATEST_PREFIX)
+        }
+        required = {"s3Bucket", "s3Key", "sha256", "runtimeRelease", "restoreFormat", "image"}
+        if not required.issubset(metadata):
+            return None
+        if metadata.get("workspaceSnapshotRequired") == "true":
+            self._stop_sandbox(namespace, sandbox)
+            snapshot = self._snapshot_workspace(
+                deployment,
+                namespace,
+                sandbox,
+                request["metadata"]["uid"],
+                wait=False,
+            )
+            metadata.update(snapshot)
+            metadata.pop("workspaceSnapshotRequired", None)
+            self._patch_checkpoint_metadata(
+                namespace,
+                sandbox,
+                metadata,
+                remove=("workspaceSnapshotRequired",),
+            )
+        return metadata
+
+    def _stop_sandbox(self, namespace: str, sandbox: str) -> None:
+        deployment = self._managed_deployment(namespace, sandbox)
+        if (deployment.spec.replicas or 0) != 0:
+            self.apps.patch_namespaced_deployment_scale(sandbox, namespace, {"spec": {"replicas": 0}})
+        self._wait_pod_gone(namespace, sandbox)
+
+    def _restore(self, request: dict[str, Any]) -> dict[str, Any]:
+        namespace = request["metadata"]["namespace"]
+        sandbox = request["spec"]["sandbox"]
+        deployment = self._managed_deployment(namespace, sandbox)
+        if (deployment.spec.replicas or 0) != 0:
+            raise RuntimeError("sandbox must be stopped before restore")
+        annotations = deployment.metadata.annotations or {}
+        bucket = annotations.get(f"{LATEST_PREFIX}s3Bucket")
+        key = annotations.get(f"{LATEST_PREFIX}s3Key")
+        sha256 = annotations.get(f"{LATEST_PREFIX}sha256")
+        if bucket != self.settings.bucket or not key or not sha256 or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            raise RuntimeError("sandbox has no controller-verified checkpoint")
+        head = self.s3.head_object(Bucket=bucket, Key=key)
+        if head.get("Metadata", {}).get("sha256") != sha256:
+            raise RuntimeError("S3 checkpoint metadata digest does not match")
+        expected_image = annotations.get(f"{LATEST_PREFIX}image")
+        current_image = deployment.spec.template.spec.containers[0].image
+        expected_runtime = annotations.get(f"{LATEST_PREFIX}runtimeClass", "")
+        current_runtime = deployment.spec.template.spec.runtime_class_name or ""
+        runtime_release = annotations.get(f"{LATEST_PREFIX}runtimeRelease")
+        restore_format = annotations.get(f"{LATEST_PREFIX}restoreFormat")
+        if not expected_image or current_image != expected_image:
+            raise RuntimeError("sandbox image changed after checkpoint; refusing incompatible restore")
+        if current_runtime != expected_runtime:
+            raise RuntimeError("sandbox runtime class changed after checkpoint; refusing incompatible restore")
+        if not runtime_release or restore_format != "directory-v1":
+            raise RuntimeError("checkpoint has no compatible gVisor runtime metadata")
+        workspace = self._workspace_binding(deployment, namespace)
+        source_zone = workspace["zone"] if workspace else None
+        gpu = self._deployment_uses_gpu(deployment)
+        same_az_timeout = (
+            self.settings.same_az_gpu_timeout_seconds
+            if gpu
+            else self.settings.same_az_cpu_timeout_seconds
+        )
+        try:
+            staged = self._run_helper(
+                "download",
+                None,
+                namespace,
+                sandbox,
+                key=key,
+                sha256=sha256,
+                deployment=deployment,
+                runtime_release=runtime_release,
+                target_zone=source_zone,
+                timeout=same_az_timeout,
+            )
+        except TimeoutError:
+            if not source_zone:
+                raise
+            LOGGER.warning(
+                "same-AZ restore capacity timed out; checking other regional AZs",
+                extra={"namespace": namespace, "sandbox": sandbox, "source_zone": source_zone},
+            )
+            staged = self._run_helper(
+                "download",
+                None,
+                namespace,
+                sandbox,
+                key=key,
+                sha256=sha256,
+                deployment=deployment,
+                runtime_release=runtime_release,
+                excluded_zone=source_zone,
+                timeout=self.settings.restore_timeout_seconds,
+            )
+        destination_node = self.core.read_node(staged["nodeName"])
+        destination_zone = (destination_node.metadata.labels or {}).get("topology.kubernetes.io/zone")
+        cross_az = bool(workspace and destination_zone and destination_zone != source_zone)
+        reservation = self._reserve_restore_node(staged["nodeName"]) if cross_az else None
+        migration = None
+        try:
+            if cross_az:
+                snapshot_id = annotations.get(f"{LATEST_PREFIX}ebsSnapshotId", "")
+                migration = self._migrate_workspace(
+                    deployment,
+                    namespace,
+                    sandbox,
+                    destination_zone,
+                    snapshot_id,
+                    request["metadata"]["uid"],
+                )
+                deployment = self._managed_deployment(namespace, sandbox)
+            patch = {
+                "spec": {
+                    "template": {
+                        "metadata": {"annotations": {RESTORE_ANNOTATION: staged["hostPath"]}},
+                        "spec": {"nodeName": staged["nodeName"]},
+                    }
+                }
+            }
+            self.apps.patch_namespaced_deployment(sandbox, namespace, patch)
+            self.apps.patch_namespaced_deployment_scale(sandbox, namespace, {"spec": {"replicas": 1}})
+            pod = self._wait_pod_ready(namespace, sandbox, self.settings.restore_timeout_seconds)
+            if migration:
+                self._finalize_workspace_migration(namespace, sandbox, migration)
+            else:
+                self._finalize_pending_workspace_migration(
+                    self._managed_deployment(namespace, sandbox)
+                )
+            self._set_active_node(namespace, sandbox, staged["nodeName"])
+        finally:
+            if reservation:
+                self._release_restore_node(reservation)
+        result = {
+            "restoredFrom": key,
+            "sha256": sha256,
+            "nodeName": staged["nodeName"],
+            "podName": pod.metadata.name,
+        }
+        if migration:
+            result.update(
+                {
+                    "workspaceRecovery": "snapshot-cross-az",
+                    "sourceZone": source_zone,
+                    "destinationZone": destination_zone,
+                    "workspaceVolumeId": migration["newVolumeId"],
+                }
+            )
+        else:
+            result["workspaceRecovery"] = (
+                "existing-volume-same-az" if workspace else "process-state-only"
+            )
+        return result
+
+    def _reserve_restore_node(self, node_name: str) -> str:
+        """Keep a staged checkpoint's node alive while its EBS volume is materialized."""
+
+        name = f"checkpoint-reservation-{os.urandom(5).hex()}"
+        pod = client.V1Pod(
+            metadata=client.V1ObjectMeta(
+                name=name,
+                namespace=self.settings.helper_namespace,
+                labels={"app": "gvisor-checkpoint-reservation"},
+                annotations={"karpenter.sh/do-not-disrupt": "true"},
+            ),
+            spec=client.V1PodSpec(
+                automount_service_account_token=False,
+                restart_policy="Never",
+                node_name=node_name,
+                termination_grace_period_seconds=0,
+                containers=[
+                    client.V1Container(
+                        name="reservation",
+                        image=self.settings.image,
+                        command=["python", "-c", "import time; time.sleep(7200)"],
+                        resources=client.V1ResourceRequirements(
+                            requests={"cpu": "10m", "memory": "32Mi"},
+                            limits={"cpu": "100m", "memory": "64Mi"},
+                        ),
+                        security_context=client.V1SecurityContext(
+                            allow_privilege_escalation=False,
+                            read_only_root_filesystem=True,
+                            run_as_non_root=True,
+                        ),
+                    )
+                ],
+            ),
+        )
+        self.core.create_namespaced_pod(self.settings.helper_namespace, pod)
+        return name
+
+    def _release_restore_node(self, reservation: str) -> None:
+        try:
+            self.core.delete_namespaced_pod(
+                reservation,
+                self.settings.helper_namespace,
+                grace_period_seconds=0,
+            )
+        except Exception as exc:
+            if getattr(exc, "status", None) != 404:
+                LOGGER.warning("failed to remove restore-node reservation", exc_info=True)
+
+    def _set_active_node(self, namespace: str, sandbox: str, node_name: str) -> None:
+        """Publish the restore destination before node-loss reconciliation runs."""
+
+        self.apps.patch_namespaced_deployment(
+            sandbox,
+            namespace,
+            {"metadata": {"annotations": {ACTIVE_NODE_ANNOTATION: node_name}}},
+        )
+
+    def _kubelet_checkpoint(self, node: str, namespace: str, pod: str) -> str:
+        path = "/api/v1/nodes/{node}/proxy/checkpoint/{namespace}/{pod}/sandbox"
+        kwargs: dict[str, Any] = {
+            "path_params": {"node": node, "namespace": namespace, "pod": pod},
+            "auth_settings": ["BearerToken"],
+            "_return_http_data_only": True,
+        }
+        # kubernetes-python 36 renamed response_type to response_types_map.
+        # Keep the controller compatible with both client generations because
+        # the package's supported range also includes Kubernetes 30-35.
+        parameters = inspect.signature(self.api_client.call_api).parameters
+        if "response_types_map" in parameters:
+            kwargs["response_types_map"] = {"200": "str", "default": "str"}
+        else:
+            kwargs["response_type"] = "str"
+        kwargs["_request_timeout"] = 105
+        return self.api_client.call_api(path, "POST", **kwargs)
+
+    def _run_helper(
+        self,
+        operation: str,
+        node_name: str | None,
+        namespace: str,
+        sandbox: str,
+        *,
+        pod_name: str | None = None,
+        key: str,
+        sha256: str | None = None,
+        deployment=None,
+        runtime_release: str | None = None,
+        target_zone: str | None = None,
+        excluded_zone: str | None = None,
+        timeout: int | None = None,
+    ) -> dict[str, Any]:
+        helper_name = f"checkpoint-{operation}-{os.urandom(5).hex()}"
+        command = ["python", "-m", "gvisor_checkpoint.helper", operation, "--bucket", self.settings.bucket, "--key", key]
+        if operation == "upload":
+            command.extend(
+                [
+                    "--pod",
+                    pod_name or "",
+                    "--namespace",
+                    namespace,
+                    "--max-bytes",
+                    str(self.settings.max_bytes),
+                ]
+            )
+        else:
+            command.extend(["--sha256", sha256 or ""])
+        host_path = "/var/lib/kubelet/checkpoints" if operation == "upload" else "/var/lib/criu-dumps"
+        volumes = [client.V1Volume(name="checkpoint-host", host_path=client.V1HostPathVolumeSource(path=host_path, type="DirectoryOrCreate"))]
+        mounts = [client.V1VolumeMount(name="checkpoint-host", mount_path="/checkpoint-host")]
+        node_selector = None
+        tolerations: list[Any] = []
+        if not node_name:
+            if not runtime_release:
+                raise RuntimeError("restore helper requires a pinned gVisor runtime release")
+            node_selector = dict(deployment.spec.template.spec.node_selector or {})
+            node_selector["sandbox.gvisor.dev/runtime-release"] = runtime_release
+            node_selector["sandbox.gvisor.dev/restore-format"] = "directory-v1"
+            if target_zone:
+                node_selector["topology.kubernetes.io/zone"] = target_zone
+            template_pod = deployment.spec.template.spec
+            if any(
+                container.resources
+                and container.resources.limits
+                and any(str(key).startswith("nvidia.com/") for key in container.resources.limits)
+                for container in template_pod.containers or []
+            ):
+                tolerations.append(
+                    client.V1Toleration(key="nvidia.com/gpu", operator="Exists", effect="NoSchedule")
+                )
+        affinity = None
+        if excluded_zone:
+            affinity = client.V1Affinity(
+                node_affinity=client.V1NodeAffinity(
+                    required_during_scheduling_ignored_during_execution=client.V1NodeSelector(
+                        node_selector_terms=[
+                            client.V1NodeSelectorTerm(
+                                match_expressions=[
+                                    client.V1NodeSelectorRequirement(
+                                        key="topology.kubernetes.io/zone",
+                                        operator="NotIn",
+                                        values=[excluded_zone],
+                                    )
+                                ]
+                            )
+                        ]
+                    )
+                )
+            )
+        pod = client.V1Pod(
+            metadata=client.V1ObjectMeta(name=helper_name, namespace=self.settings.helper_namespace, labels={"app": "gvisor-checkpoint-helper"}),
+            spec=client.V1PodSpec(
+                automount_service_account_token=True,
+                service_account_name=self.settings.service_account,
+                restart_policy="Never",
+                node_name=node_name,
+                node_selector=node_selector,
+                affinity=affinity,
+                tolerations=tolerations or None,
+                containers=[client.V1Container(
+                    name="helper",
+                    image=self.settings.image,
+                    command=command,
+                    security_context=client.V1SecurityContext(privileged=True, run_as_user=0),
+                    volume_mounts=mounts,
+                    resources=client.V1ResourceRequirements(requests={"cpu": "100m", "memory": "256Mi"}, limits={"cpu": "1", "memory": "2Gi"}),
+                )],
+                volumes=volumes,
+            ),
+        )
+        self.core.create_namespaced_pod(self.settings.helper_namespace, pod)
+        try:
+            completed = self._wait_helper(helper_name, timeout or 900)
+            logs = self.core.read_namespaced_pod_log(helper_name, self.settings.helper_namespace, container="helper")
+            if completed.status.phase != "Succeeded":
+                raise RuntimeError(f"checkpoint helper failed: {logs[-1500:]}")
+            result = _parse_helper_result(logs)
+            result["nodeName"] = completed.spec.node_name
+            return result
+        finally:
+            self.core.delete_namespaced_pod(helper_name, self.settings.helper_namespace, grace_period_seconds=0)
+
+    def _workspace_zone(self, deployment, namespace: str) -> str | None:
+        for volume in deployment.spec.template.spec.volumes or []:
+            if not volume.persistent_volume_claim:
+                continue
+            pvc = self.core.read_namespaced_persistent_volume_claim(
+                volume.persistent_volume_claim.claim_name, namespace
+            )
+            if not pvc.spec.volume_name:
+                return None
+            pv = self.core.read_persistent_volume(pvc.spec.volume_name)
+            affinity = pv.spec.node_affinity
+            terms = affinity.required.node_selector_terms if affinity and affinity.required else []
+            for term in terms:
+                for expression in term.match_expressions or []:
+                    if (
+                        expression.key in {"topology.kubernetes.io/zone", "topology.ebs.csi.aws.com/zone"}
+                        and expression.operator == "In"
+                        and len(expression.values or []) == 1
+                    ):
+                        return expression.values[0]
+        return None
+
+    @staticmethod
+    def _deployment_uses_gpu(deployment: Any) -> bool:
+        return any(
+            container.resources
+            and container.resources.limits
+            and any(str(key).startswith("nvidia.com/") for key in container.resources.limits)
+            for container in deployment.spec.template.spec.containers or []
+        )
+
+    def _workspace_binding(self, deployment: Any, namespace: str) -> dict[str, Any] | None:
+        for volume in deployment.spec.template.spec.volumes or []:
+            claim = getattr(volume, "persistent_volume_claim", None)
+            if not claim:
+                continue
+            pvc = self.core.read_namespaced_persistent_volume_claim(claim.claim_name, namespace)
+            if not pvc.spec.volume_name:
+                raise RuntimeError("workspace PVC is not bound")
+            pv = self.core.read_persistent_volume(pvc.spec.volume_name)
+            csi = getattr(pv.spec, "csi", None)
+            in_tree = getattr(pv.spec, "aws_elastic_block_store", None)
+            volume_id = getattr(csi, "volume_handle", None) or getattr(in_tree, "volume_id", None)
+            if not volume_id or not re.fullmatch(r"vol-[0-9a-f]+", volume_id):
+                raise RuntimeError("workspace is not backed by an EBS volume")
+            fs_type = getattr(csi, "fs_type", None) or getattr(in_tree, "fs_type", None) or "ext4"
+            return {
+                "templateVolumeName": volume.name,
+                "pvcName": claim.claim_name,
+                "pvc": pvc,
+                "pv": pv,
+                "volumeId": volume_id,
+                "zone": self._workspace_zone(deployment, namespace),
+                "fsType": fs_type,
+            }
+        return None
+
+    def _wait_snapshot_completed(self, snapshot_id: str) -> None:
+        deadline = time.monotonic() + max(self.settings.restore_timeout_seconds, 1800)
+        while time.monotonic() < deadline:
+            self._heartbeat()
+            snapshots = self.ec2.describe_snapshots(SnapshotIds=[snapshot_id]).get("Snapshots", [])
+            state = snapshots[0].get("State") if snapshots else None
+            if state == "completed":
+                return
+            if state == "error":
+                raise RuntimeError(f"workspace snapshot {snapshot_id} failed")
+            time.sleep(10)
+        raise TimeoutError(f"workspace snapshot {snapshot_id} did not complete")
+
+    def _wait_volume_available(self, volume_id: str) -> None:
+        deadline = time.monotonic() + max(self.settings.restore_timeout_seconds, 900)
+        while time.monotonic() < deadline:
+            self._heartbeat()
+            volumes = self.ec2.describe_volumes(VolumeIds=[volume_id]).get("Volumes", [])
+            state = volumes[0].get("State") if volumes else None
+            if state == "available":
+                return
+            if state in {"error", "deleted"}:
+                raise RuntimeError(f"replacement workspace volume {volume_id} entered state {state}")
+            time.sleep(5)
+        raise TimeoutError(f"replacement workspace volume {volume_id} did not become available")
+
+    def _migrate_workspace(
+        self,
+        deployment: Any,
+        namespace: str,
+        sandbox: str,
+        target_zone: str,
+        snapshot_id: str,
+        request_uid: str,
+    ) -> dict[str, str]:
+        if not re.fullmatch(r"[a-z]{2}-[a-z]+-\d[a-z]", target_zone):
+            raise RuntimeError("restore destination has an invalid Availability Zone")
+        if not re.fullmatch(r"snap-[0-9a-f]+", snapshot_id):
+            raise RuntimeError("cross-AZ recovery requires a controller-created EBS snapshot")
+        binding = self._workspace_binding(deployment, namespace)
+        if not binding or binding["zone"] == target_zone:
+            raise RuntimeError("workspace migration requires a different source and destination AZ")
+
+        self._wait_snapshot_completed(snapshot_id)
+        source = self.ec2.describe_volumes(VolumeIds=[binding["volumeId"]])["Volumes"][0]
+        token = hashlib.sha256(f"{namespace}:{sandbox}:{request_uid}:{target_zone}".encode()).hexdigest()
+        create_args: dict[str, Any] = {
+            "AvailabilityZone": target_zone,
+            "SnapshotId": snapshot_id,
+            "VolumeType": source["VolumeType"],
+            "Size": source["Size"],
+            "ClientToken": token,
+            "TagSpecifications": [
+                {
+                    "ResourceType": "volume",
+                    "Tags": [
+                        {"Key": "sandbox.gvisor.dev/managed", "Value": "true"},
+                        {"Key": "sandbox.gvisor.dev/namespace", "Value": namespace},
+                        {"Key": "sandbox.gvisor.dev/sandbox", "Value": sandbox},
+                        {"Key": "sandbox.gvisor.dev/migration", "Value": request_uid},
+                    ],
+                }
+            ],
+        }
+        if source["VolumeType"] in {"gp3", "io1", "io2"} and source.get("Iops"):
+            create_args["Iops"] = source["Iops"]
+        if source["VolumeType"] == "gp3" and source.get("Throughput"):
+            create_args["Throughput"] = source["Throughput"]
+        new_volume_id = self.ec2.create_volume(**create_args)["VolumeId"]
+        self._wait_volume_available(new_volume_id)
+
+        suffix = token[:10]
+        namespace_hash = hashlib.sha256(namespace.encode()).hexdigest()[:8]
+        pv_name = f"gvisor-xaz-{namespace_hash}-{sandbox[:31].rstrip('-')}-{suffix}".lower()
+        pvc_name = f"{sandbox[:41].rstrip('-')}-xaz-{suffix}".lower()
+        capacity = f"{source['Size']}Gi"
+        access_modes = list(binding["pvc"].spec.access_modes or ["ReadWriteOnce"])
+        storage_class = binding["pvc"].spec.storage_class_name or ""
+        volume_mode = binding["pvc"].spec.volume_mode or "Filesystem"
+        pv_body = {
+            "apiVersion": "v1",
+            "kind": "PersistentVolume",
+            "metadata": {
+                "name": pv_name,
+                "labels": {
+                    MANAGED_LABEL: "true",
+                    "sandbox.gvisor.dev/namespace": namespace,
+                    "sandbox.gvisor.dev/sandbox": sandbox,
+                },
+                "annotations": {"pv.kubernetes.io/provisioned-by": "ebs.csi.aws.com"},
+            },
+            "spec": {
+                "accessModes": access_modes,
+                "capacity": {"storage": capacity},
+                "csi": {
+                    "driver": "ebs.csi.aws.com",
+                    "fsType": binding["fsType"],
+                    "volumeHandle": new_volume_id,
+                },
+                "nodeAffinity": {
+                    "required": {
+                        "nodeSelectorTerms": [
+                            {
+                                "matchExpressions": [
+                                    {
+                                        "key": "topology.kubernetes.io/zone",
+                                        "operator": "In",
+                                        "values": [target_zone],
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                },
+                "persistentVolumeReclaimPolicy": "Retain",
+                "storageClassName": storage_class,
+                "volumeMode": volume_mode,
+            },
+        }
+        try:
+            self.core.create_persistent_volume(pv_body)
+        except Exception as exc:
+            if getattr(exc, "status", None) != 409:
+                raise
+            existing = self.core.read_persistent_volume(pv_name)
+            if not existing.spec.csi or existing.spec.csi.volume_handle != new_volume_id:
+                raise RuntimeError("cross-AZ PV name conflicts with another volume") from exc
+        pvc_metadata = getattr(binding["pvc"], "metadata", None)
+        pvc_labels = dict(getattr(pvc_metadata, "labels", {}) or {})
+        pvc_labels.update(
+            {
+                MANAGED_LABEL: "true",
+                "sandbox.gvisor.dev/sandbox": sandbox,
+                "sandbox.gvisor.dev/migrated": "true",
+            }
+        )
+        pvc_body = {
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {
+                "name": pvc_name,
+                "namespace": namespace,
+                # Preserve the tenant/user-storage identity labels. The public
+                # service resolves a migrated claim through these labels after
+                # the original deterministic PVC name is retired.
+                "labels": pvc_labels,
+            },
+            "spec": {
+                "accessModes": access_modes,
+                "resources": {"requests": {"storage": capacity}},
+                "storageClassName": storage_class,
+                "volumeMode": volume_mode,
+                "volumeName": pv_name,
+            },
+        }
+        try:
+            self.core.create_namespaced_persistent_volume_claim(namespace, pvc_body)
+        except Exception as exc:
+            if getattr(exc, "status", None) != 409:
+                raise
+            existing = self.core.read_namespaced_persistent_volume_claim(pvc_name, namespace)
+            if existing.spec.volume_name != pv_name:
+                raise RuntimeError("cross-AZ PVC name conflicts with another PV") from exc
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            self._heartbeat()
+            pvc = self.core.read_namespaced_persistent_volume_claim(pvc_name, namespace)
+            if pvc.status.phase == "Bound":
+                break
+            time.sleep(2)
+        else:
+            raise TimeoutError(f"replacement workspace PVC {namespace}/{pvc_name} did not bind")
+
+        consumers = self.apps.list_namespaced_deployment(
+            namespace,
+            label_selector=f"{MANAGED_LABEL}=true,{KIND_LABEL}=sandbox",
+        ).items
+        patched = 0
+        for consumer in consumers:
+            replacements = [
+                {"name": item.name, "persistentVolumeClaim": {"claimName": pvc_name}}
+                for item in consumer.spec.template.spec.volumes or []
+                if item.persistent_volume_claim
+                and item.persistent_volume_claim.claim_name == binding["pvcName"]
+            ]
+            if not replacements:
+                continue
+            self.apps.patch_namespaced_deployment(
+                consumer.metadata.name,
+                namespace,
+                {
+                    "metadata": {
+                        "annotations": {
+                            ACTIVE_WORKSPACE_PVC_ANNOTATION: pvc_name,
+                            PREVIOUS_WORKSPACE_PVC_ANNOTATION: binding["pvcName"],
+                            MIGRATED_WORKSPACE_PV_ANNOTATION: pv_name,
+                        }
+                    },
+                    "spec": {"template": {"spec": {"volumes": replacements}}},
+                },
+            )
+            patched += 1
+        if not patched:
+            raise RuntimeError("no managed sandbox consumes the workspace PVC selected for migration")
+        return {
+            "oldPvcName": binding["pvcName"],
+            "newPvcName": pvc_name,
+            "newPvName": pv_name,
+            "newVolumeId": new_volume_id,
+        }
+
+    def _finalize_workspace_migration(
+        self,
+        namespace: str,
+        sandbox: str,
+        migration: dict[str, str],
+    ) -> None:
+        self.core.patch_persistent_volume(
+            migration["newPvName"],
+            {"spec": {"persistentVolumeReclaimPolicy": "Delete"}},
+        )
+        try:
+            self.core.delete_namespaced_persistent_volume_claim(
+                migration["oldPvcName"],
+                namespace,
+                grace_period_seconds=0,
+            )
+        except Exception as exc:
+            if getattr(exc, "status", None) != 404:
+                raise
+        consumers = self.apps.list_namespaced_deployment(
+            namespace,
+            label_selector=f"{MANAGED_LABEL}=true,{KIND_LABEL}=sandbox",
+        ).items
+        for consumer in consumers:
+            annotations = consumer.metadata.annotations or {}
+            if annotations.get(PREVIOUS_WORKSPACE_PVC_ANNOTATION) != migration["oldPvcName"]:
+                continue
+            self.apps.patch_namespaced_deployment(
+                consumer.metadata.name,
+                namespace,
+                {"metadata": {"annotations": {PREVIOUS_WORKSPACE_PVC_ANNOTATION: None}}},
+            )
+
+    def _finalize_pending_workspace_migration(self, deployment: Any) -> None:
+        annotations = deployment.metadata.annotations or {}
+        old_pvc = annotations.get(PREVIOUS_WORKSPACE_PVC_ANNOTATION)
+        new_pv = annotations.get(MIGRATED_WORKSPACE_PV_ANNOTATION)
+        if not old_pvc or not new_pv:
+            return
+        binding = self._workspace_binding(deployment, deployment.metadata.namespace)
+        if not binding or binding["pv"].metadata.name != new_pv:
+            raise RuntimeError("pending workspace migration annotations do not match the active PVC")
+        self._finalize_workspace_migration(
+            deployment.metadata.namespace,
+            deployment.metadata.name,
+            {
+                "oldPvcName": old_pvc,
+                "newPvcName": binding["pvcName"],
+                "newPvName": new_pv,
+                "newVolumeId": binding["volumeId"],
+            },
+        )
+
+    def _wait_helper(self, name: str, timeout: int = 900):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self._heartbeat()
+            pod = self.core.read_namespaced_pod(name, self.settings.helper_namespace)
+            if pod.status.phase in {"Succeeded", "Failed"}:
+                return pod
+            time.sleep(2)
+        raise TimeoutError(f"checkpoint helper {name} timed out")
+
+    def _wait_pod_ready(self, namespace: str, sandbox: str, timeout: int) -> Any:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self._heartbeat()
+            pods = self.core.list_namespaced_pod(
+                namespace,
+                label_selector=f"sandbox.platform/name={sandbox},sandbox.platform/kind=sandbox",
+            ).items
+            active = [pod for pod in pods if pod.metadata.deletion_timestamp is None]
+            for pod in active:
+                if pod.status.phase == "Running" and any(
+                    condition.type == "Ready" and condition.status == "True"
+                    for condition in (pod.status.conditions or [])
+                ):
+                    return pod
+                if pod.status.phase == "Failed":
+                    raise RuntimeError(f"restored sandbox pod {pod.metadata.name} failed")
+                for container_status in pod.status.container_statuses or []:
+                    waiting = container_status.state.waiting if container_status.state else None
+                    if waiting and waiting.reason in {
+                        "CreateContainerError",
+                        "RunContainerError",
+                        "CrashLoopBackOff",
+                        "InvalidImageName",
+                        "ErrImagePull",
+                        "ImagePullBackOff",
+                    }:
+                        detail = (waiting.message or waiting.reason)[:1024]
+                        raise RuntimeError(f"recovered sandbox pod {pod.metadata.name} cannot start: {detail}")
+            time.sleep(2)
+        raise TimeoutError(f"sandbox {namespace}/{sandbox} did not become ready after recovery")
+
+    def _cold_restart(self, request: dict[str, Any], checkpoint_error: str) -> dict[str, Any]:
+        namespace = request["metadata"]["namespace"]
+        sandbox = request["spec"]["sandbox"]
+        deployment = self._managed_deployment(namespace, sandbox)
+        self.apps.patch_namespaced_deployment_scale(sandbox, namespace, {"spec": {"replicas": 0}})
+        self._wait_pod_gone(namespace, sandbox)
+        self.apps.patch_namespaced_deployment(
+            sandbox,
+            namespace,
+            {
+                "spec": {
+                    "template": {
+                        "metadata": {"annotations": {RESTORE_ANNOTATION: None}},
+                        "spec": {"nodeName": None},
+                    }
+                }
+            },
+        )
+        self.apps.patch_namespaced_deployment_scale(sandbox, namespace, {"spec": {"replicas": 1}})
+        pod = self._wait_pod_ready(namespace, sandbox, self.settings.restore_timeout_seconds)
+        self._finalize_pending_workspace_migration(self._managed_deployment(namespace, sandbox))
+        return {
+            "recoveryMode": "cold-restart",
+            "checkpointError": checkpoint_error[:1024],
+            "nodeName": pod.spec.node_name,
+            "podName": pod.metadata.name,
+            "persistentStoragePreserved": bool(deployment.spec.template.spec.volumes),
+        }
+
+    def _delete_previous_checkpoint(
+        self,
+        annotations: dict[str, str],
+        current_key: str,
+        current_snapshot: str | None,
+    ) -> None:
+        old_key = annotations.get(f"{LATEST_PREFIX}s3Key")
+        old_version = annotations.get(f"{LATEST_PREFIX}s3VersionId")
+        if old_key and old_key != current_key:
+            kwargs: dict[str, str] = {"Bucket": self.settings.bucket, "Key": old_key}
+            if old_version:
+                kwargs["VersionId"] = old_version
+            with suppress(Exception):
+                self.s3.delete_object(**kwargs)
+        old_snapshot = annotations.get(f"{LATEST_PREFIX}ebsSnapshotId")
+        if old_snapshot and old_snapshot != current_snapshot and re.fullmatch(r"snap-[0-9a-f]+", old_snapshot):
+            with suppress(Exception):
+                self.ec2.delete_snapshot(SnapshotId=old_snapshot)
+        with suppress(ValueError, TypeError):
+            copies = json.loads(annotations.get(f"{LATEST_PREFIX}ebsSnapshotCopies", "{}"))
+            for region, snapshot_id in copies.items():
+                if re.fullmatch(r"[a-z]{2}-[a-z]+-\d", region) and re.fullmatch(r"snap-[0-9a-f]+", snapshot_id):
+                    with suppress(Exception):
+                        boto3.client("ec2", region_name=region).delete_snapshot(SnapshotId=snapshot_id)
+
+    @staticmethod
+    def _previous_snapshot_metadata(annotations: dict[str, str]) -> dict[str, str]:
+        result: dict[str, str] = {}
+        for key in ("ebsSnapshotId", "ebsSnapshotCopies"):
+            value = annotations.get(f"{LATEST_PREFIX}{key}")
+            if value:
+                result[key] = value
+        return result
+
+    def _wait_pod_gone(self, namespace: str, sandbox: str, timeout: int = 120) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self._heartbeat()
+            pods = self.core.list_namespaced_pod(namespace, label_selector=f"sandbox.platform/name={sandbox}").items
+            if not [pod for pod in pods if pod.metadata.deletion_timestamp is None]:
+                return
+            time.sleep(1)
+        raise TimeoutError("sandbox pod did not stop before checkpoint upload")
+
+    def _snapshot_workspace(
+        self,
+        deployment,
+        namespace: str,
+        sandbox: str,
+        uid: str,
+        *,
+        wait: bool = True,
+    ) -> dict[str, str]:
+        claims = [volume.persistent_volume_claim.claim_name for volume in deployment.spec.template.spec.volumes or [] if volume.persistent_volume_claim]
+        if not claims:
+            return {}
+        pvc = self.core.read_namespaced_persistent_volume_claim(claims[0], namespace)
+        if not pvc.spec.volume_name:
+            raise RuntimeError("workspace PVC is not bound")
+        pv = self.core.read_persistent_volume(pvc.spec.volume_name)
+        csi = getattr(pv.spec, "csi", None)
+        in_tree = getattr(pv.spec, "aws_elastic_block_store", None)
+        volume_id = getattr(csi, "volume_handle", None) or getattr(in_tree, "volume_id", None)
+        if not volume_id or not re.fullmatch(r"vol-[0-9a-f]+", volume_id):
+            raise RuntimeError("workspace is not backed by an EBS volume")
+        response = self.ec2.create_snapshot(
+            VolumeId=volume_id,
+            Description=f"gVisor checkpoint {namespace}/{sandbox}/{uid}",
+            TagSpecifications=[{"ResourceType": "snapshot", "Tags": [
+                {"Key": "sandbox.gvisor.dev/namespace", "Value": namespace},
+                {"Key": "sandbox.gvisor.dev/sandbox", "Value": sandbox},
+                {"Key": "sandbox.gvisor.dev/checkpoint", "Value": uid},
+            ]}],
+        )
+        snapshot_id = response["SnapshotId"]
+        if not wait:
+            return {"ebsSnapshotId": snapshot_id, "ebsSnapshotCopies": "{}"}
+        # CopySnapshot requires a completed source. Waiting here also makes a
+        # Completed custom resource mean that both process and disk artifacts
+        # are durable, rather than merely accepted by EC2.
+        self.ec2.get_waiter("snapshot_completed").wait(
+            SnapshotIds=[snapshot_id], WaiterConfig={"Delay": 10, "MaxAttempts": 180}
+        )
+        copies: dict[str, str] = {}
+        source_region = self.ec2.meta.region_name
+        for region in self.settings.snapshot_copy_regions:
+            if region == source_region:
+                continue
+            target = boto3.client("ec2", region_name=region)
+            kwargs: dict[str, Any] = {
+                "SourceRegion": source_region,
+                "SourceSnapshotId": snapshot_id,
+                "Description": f"Cross-region gVisor checkpoint {namespace}/{sandbox}/{uid}",
+                "Encrypted": True,
+            }
+            if self.settings.snapshot_kms_key_id:
+                kwargs["KmsKeyId"] = self.settings.snapshot_kms_key_id
+            copy_id = target.copy_snapshot(**kwargs)["SnapshotId"]
+            target.get_waiter("snapshot_completed").wait(
+                SnapshotIds=[copy_id], WaiterConfig={"Delay": 15, "MaxAttempts": 240}
+            )
+            copies[region] = copy_id
+        return {"ebsSnapshotId": snapshot_id, "ebsSnapshotCopies": json.dumps(copies, separators=(",", ":"))}
+
+    def _cleanup_host_checkpoint(self, node: str, filename: str) -> None:
+        # Cleanup is intentionally delegated to a short trusted helper. Failure
+        # does not invalidate the durable S3 copy and is handled by node GC.
+        with suppress(Exception):
+            self._run_cleanup_helper(node, filename)
+
+    def _run_cleanup_helper(self, node: str, filename: str) -> None:
+        name = f"checkpoint-cleanup-{os.urandom(5).hex()}"
+        pod = client.V1Pod(
+            metadata=client.V1ObjectMeta(name=name, namespace=self.settings.helper_namespace),
+            spec=client.V1PodSpec(
+                restart_policy="Never", node_name=node, tolerations=[client.V1Toleration(operator="Exists")],
+                containers=[client.V1Container(
+                    name="helper", image=self.settings.image,
+                    command=["python", "-m", "gvisor_checkpoint.helper", "delete", "--file", filename],
+                    security_context=client.V1SecurityContext(privileged=True, run_as_user=0),
+                    volume_mounts=[client.V1VolumeMount(name="checkpoint-host", mount_path="/checkpoint-host")],
+                )],
+                volumes=[client.V1Volume(name="checkpoint-host", host_path=client.V1HostPathVolumeSource(path="/var/lib/kubelet/checkpoints", type="Directory"))],
+            ),
+        )
+        self.core.create_namespaced_pod(self.settings.helper_namespace, pod)
+        try:
+            self._wait_helper(name, 120)
+        finally:
+            self.core.delete_namespaced_pod(name, self.settings.helper_namespace, grace_period_seconds=0)
+
+    def _recover_missing_nodes(self) -> None:
+        deployments = self.apps.list_deployment_for_all_namespaces(label_selector=f"{MANAGED_LABEL}=true,{KIND_LABEL}=sandbox").items
+        for deployment in deployments:
+            annotations = deployment.metadata.annotations or {}
+            node = annotations.get(ACTIVE_NODE_ANNOTATION) or deployment.spec.template.spec.node_name
+            if not node or not annotations.get(f"{LATEST_PREFIX}s3Key") or (deployment.spec.replicas or 0) != 1:
+                continue
+            try:
+                self.core.read_node(node)
+            except Exception as exc:
+                if getattr(exc, "status", None) != 404:
+                    continue
+                body = {
+                    "apiVersion": f"{GROUP}/{VERSION}", "kind": "SandboxCheckpoint",
+                    "metadata": {"generateName": f"{deployment.metadata.name}-recovery-", "namespace": deployment.metadata.namespace},
+                    "spec": {"sandbox": deployment.metadata.name, "operation": "restore", "reason": "source-node-lost"},
+                }
+                self.apps.patch_namespaced_deployment_scale(deployment.metadata.name, deployment.metadata.namespace, {"spec": {"replicas": 0}})
+                self.custom.create_namespaced_custom_object(GROUP, VERSION, deployment.metadata.namespace, PLURAL, body)
+
+    def _track_active_nodes(self) -> None:
+        deployments = self.apps.list_deployment_for_all_namespaces(
+            label_selector=f"{MANAGED_LABEL}=true,{KIND_LABEL}=sandbox"
+        ).items
+        for deployment in deployments:
+            if (deployment.spec.replicas or 0) != 1:
+                continue
+            namespace = deployment.metadata.namespace
+            sandbox = deployment.metadata.name
+            pods = self.core.list_namespaced_pod(
+                namespace,
+                label_selector=f"sandbox.platform/name={sandbox},sandbox.platform/kind=sandbox",
+            ).items
+            active = [pod for pod in pods if pod.metadata.deletion_timestamp is None and pod.spec.node_name]
+            if len(active) != 1:
+                continue
+            node_name = active[0].spec.node_name
+            try:
+                self.core.read_node(node_name)
+            except Exception:
+                continue
+            annotations = deployment.metadata.annotations or {}
+            if annotations.get(ACTIVE_NODE_ANNOTATION) != node_name:
+                self.apps.patch_namespaced_deployment(
+                    sandbox,
+                    namespace,
+                    {"metadata": {"annotations": {ACTIVE_NODE_ANNOTATION: node_name}}},
+                )
+
+    def _gc_checkpoint_requests(self) -> None:
+        cutoff = datetime.now(timezone.utc).timestamp() - self.settings.request_retention_seconds
+        requests = self.custom.list_cluster_custom_object(GROUP, VERSION, PLURAL).get("items", [])
+        for request in requests:
+            status = request.get("status", {})
+            if status.get("phase") not in TERMINAL_PHASES or not status.get("completedAt"):
+                continue
+            try:
+                completed = datetime.fromisoformat(status["completedAt"]).timestamp()
+            except (TypeError, ValueError):
+                continue
+            if completed < cutoff:
+                self.custom.delete_namespaced_custom_object(
+                    GROUP,
+                    VERSION,
+                    request["metadata"]["namespace"],
+                    PLURAL,
+                    request["metadata"]["name"],
+                )
+
+    def _set_status(self, request: dict[str, Any], phase: str, message: str, result: dict[str, Any] | None = None) -> None:
+        status: dict[str, Any] = {"phase": phase, "message": message, "observedGeneration": request["metadata"].get("generation", 1)}
+        if result is not None:
+            status["result"] = result
+        if phase in TERMINAL_PHASES:
+            status["completedAt"] = datetime.now(timezone.utc).isoformat()
+        self.custom.patch_namespaced_custom_object_status(
+            GROUP, VERSION, request["metadata"]["namespace"], PLURAL, request["metadata"]["name"], {"status": status}
+        )
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    CheckpointController(ControllerConfig.from_env()).run()
+
+
+if __name__ == "__main__":
+    main()
