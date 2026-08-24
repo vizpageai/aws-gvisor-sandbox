@@ -152,6 +152,28 @@ variable "checkpoint_restore_shim_sha256" {
   }
 }
 
+variable "checkpoint_restore_runsc_s3_key" {
+  description = "Exact private S3 object key for the restore-compatible runsc binary."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = !var.enable_checkpoint_restore || (var.checkpoint_restore_runsc_s3_key != null && startswith(var.checkpoint_restore_runsc_s3_key, "platform/gvisor/"))
+    error_message = "checkpoint_restore_runsc_s3_key must use the platform/gvisor/ prefix when checkpoint restore is enabled."
+  }
+}
+
+variable "checkpoint_restore_runsc_sha256" {
+  description = "SHA-256 of the custom restore-compatible runsc binary."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = !var.enable_checkpoint_restore || (var.checkpoint_restore_runsc_sha256 != null && can(regex("^[0-9a-f]{64}$", var.checkpoint_restore_runsc_sha256)))
+    error_message = "checkpoint_restore_runsc_sha256 must be a lowercase SHA-256 when checkpoint restore is enabled."
+  }
+}
+
 variable "checkpoint_criu_bundle_s3_key" {
   description = "Exact private S3 object key for the offline CRIU package bundle used by checkpoint workers."
   type        = string
@@ -195,7 +217,6 @@ variable "gpu_node_instance_types" {
     "g6.2xlarge", "g6.4xlarge", "g6.8xlarge",
     "g7.4xlarge", "g7.8xlarge",
     "g7e.4xlarge", "g7e.8xlarge",
-    "g6f.large", "g6f.xlarge", "g6f.2xlarge", "g6f.4xlarge",
   ]
 }
 
@@ -214,7 +235,6 @@ variable "gpu_spot_node_instance_types" {
     "g6.2xlarge", "g6.4xlarge", "g6.8xlarge",
     "g7.4xlarge", "g7.8xlarge",
     "g7e.4xlarge", "g7e.8xlarge",
-    "g6f.large", "g6f.xlarge", "g6f.2xlarge", "g6f.4xlarge",
   ]
 
   validation {

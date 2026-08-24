@@ -19,15 +19,17 @@ enable_checkpoint_restore = false
 # checkpoint_restore_shim_s3_bucket = "private-platform-artifacts"
 # checkpoint_restore_shim_s3_key    = "platform/gvisor/20260817.0/containerd-shim-runsc-v1"
 # checkpoint_restore_shim_sha256    = "replace-with-reviewed-build-sha256"
+# checkpoint_restore_runsc_s3_key   = "platform/gvisor/20260817.0/runsc"
+# checkpoint_restore_runsc_sha256   = "replace-with-reviewed-build-sha256"
 # checkpoint_criu_bundle_s3_key     = "platform/gvisor/20260817.0/checkpoint-criu-3.16.1-noble-amd64-<sha256-prefix>.tar.gz"
 # checkpoint_criu_bundle_sha256     = "replace-with-bundle-sha256"
 enable_smoke_test      = false
 
 enable_gpu_node_group   = true
-gpu_node_instance_types = ["g4dn.2xlarge", "g4dn.4xlarge", "g4dn.8xlarge", "g5.2xlarge", "g5.4xlarge", "g5.8xlarge", "g6.2xlarge", "g6.4xlarge", "g6.8xlarge", "g7.4xlarge", "g7.8xlarge", "g7e.4xlarge", "g7e.8xlarge", "g6f.large", "g6f.xlarge", "g6f.2xlarge", "g6f.4xlarge"]
+gpu_node_instance_types = ["g4dn.2xlarge", "g4dn.4xlarge", "g4dn.8xlarge", "g5.2xlarge", "g5.4xlarge", "g5.8xlarge", "g6.2xlarge", "g6.4xlarge", "g6.8xlarge", "g7.4xlarge", "g7.8xlarge", "g7e.4xlarge", "g7e.8xlarge"]
 gpu_max_size            = 3
 gpu_accelerator_label   = "nvidia-gpu"
-gpu_spot_node_instance_types = ["g4dn.2xlarge", "g4dn.4xlarge", "g4dn.8xlarge", "g5.2xlarge", "g5.4xlarge", "g5.8xlarge", "g6.2xlarge", "g6.4xlarge", "g6.8xlarge", "g7.4xlarge", "g7.8xlarge", "g7e.4xlarge", "g7e.8xlarge", "g6f.large", "g6f.xlarge", "g6f.2xlarge", "g6f.4xlarge"]
+gpu_spot_node_instance_types = ["g4dn.2xlarge", "g4dn.4xlarge", "g4dn.8xlarge", "g5.2xlarge", "g5.4xlarge", "g5.8xlarge", "g6.2xlarge", "g6.4xlarge", "g6.8xlarge", "g7.4xlarge", "g7.8xlarge", "g7e.4xlarge", "g7e.8xlarge"]
 gpu_operator_chart_version = "v26.3.3"
 gpu_driver_version         = "590.48.01"
 

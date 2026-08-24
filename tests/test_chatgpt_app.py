@@ -323,9 +323,11 @@ class ChatGptAppTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             profiles = server._enabled_gpu_profiles()
 
-        self.assertEqual(profiles["l4-3gb"].memory_gb, 3)
-        self.assertEqual(profiles["l4-3gb"].gpu_fraction, "1/8")
-        self.assertFalse(profiles["l4-3gb"].runtime_supported)
+        self.assertEqual(profiles["l4-24gb"].memory_gb, 24)
+        self.assertEqual(profiles["l4-24gb"].gpu_fraction, "1")
+        self.assertNotIn("l4-3gb", profiles)
+        self.assertNotIn("l4-6gb", profiles)
+        self.assertNotIn("l4-12gb", profiles)
         self.assertEqual(profiles["blackwell-32gb"].memory_gb, 32)
         self.assertEqual(profiles["blackwell-96gb"].memory_gb, 96)
         for profile in profiles.values():
@@ -341,15 +343,15 @@ class ChatGptAppTests(unittest.TestCase):
             runtime_class_name="gvisor-nvproxy",
             image="gpu",
             gpu=GPU(
-                type="l4-6gb",
-                node_selector={"node.kubernetes.io/instance-type": "g6f.2xlarge"},
+                type="l4-24gb",
+                node_selector={"karpenter.k8s.aws/instance-family": "g6"},
             ),
         )
 
         payload = server._status_payload(status, "gpu-test")
 
         self.assertEqual(payload["gpu"]["model"], "NVIDIA L4")
-        self.assertEqual(payload["gpu"]["memory_gb"], 6)
+        self.assertEqual(payload["gpu"]["memory_gb"], 24)
         self.assertNotIn("node_selector", payload["gpu"])
         self.assertNotIn("instance", str(payload))
 
@@ -563,7 +565,9 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
 
         catalog_by_type = {item["type"]: item for item in catalog[1]["gpu_types"]}
         self.assertTrue(catalog_by_type["l4-24gb"]["available"])
-        self.assertFalse(catalog_by_type["l4-3gb"]["available"])
+        self.assertNotIn("l4-3gb", catalog_by_type)
+        self.assertNotIn("l4-6gb", catalog_by_type)
+        self.assertNotIn("l4-12gb", catalog_by_type)
         self.assertNotIn("instance", str(catalog[1]))
         spec = platform.create.call_args.args[1]
         self.assertEqual(spec.gpu.type, "l4-24gb")
@@ -615,7 +619,7 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spec.gpu.node_selector, {"karpenter.k8s.aws/instance-family": "g7e"})
         self.assertEqual(spec.env["SANDBOX_GPU_MEMORY_GB"], "96")
 
-    async def test_gpu_sandbox_rejects_fractional_vgpu_until_nvproxy_supports_it(self) -> None:
+    async def test_gpu_sandbox_rejects_removed_fractional_vgpu_type(self) -> None:
         token = AccessToken(
             token="secret",
             client_id="chatgpt",
@@ -636,7 +640,7 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
             patch.object(server, "get_access_token", return_value=token),
         ):
             app = server.create_app()
-            with self.assertRaisesRegex(ToolError, "not yet supported by gVisor nvproxy"):
+            with self.assertRaisesRegex(ToolError, "Input should be.*l4-24gb"):
                 await app.call_tool("create_gpu_sandbox", {"sandbox": "gpu-test", "gpu_type": "l4-6gb"})
 
     async def test_chatgpt_can_write_sign_and_publish_s3_site(self) -> None:

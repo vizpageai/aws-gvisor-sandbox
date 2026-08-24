@@ -26,6 +26,7 @@ KIND_LABEL = "sandbox.platform/kind"
 RESTORE_ANNOTATION = "dev.gvisor.internal.restore.host-image-path"
 LATEST_PREFIX = "sandbox.gvisor.dev/checkpoint-"
 ACTIVE_NODE_ANNOTATION = "sandbox.gvisor.dev/active-node"
+RECOVERY_REQUEST_ANNOTATION = "sandbox.gvisor.dev/recovery-request"
 ACTIVE_WORKSPACE_PVC_ANNOTATION = "sandbox.gvisor.dev/active-workspace-pvc"
 PREVIOUS_WORKSPACE_PVC_ANNOTATION = "sandbox.gvisor.dev/previous-workspace-pvc"
 MIGRATED_WORKSPACE_PV_ANNOTATION = "sandbox.gvisor.dev/migrated-workspace-pv"
@@ -306,7 +307,23 @@ class CheckpointController:
             if len(active) != 1:
                 continue
             pod = active[0]
-            node = self.core.read_node(pod.spec.node_name)
+            try:
+                node = self.core.read_node(pod.spec.node_name)
+            except Exception as exc:
+                if getattr(exc, "status", None) != 404:
+                    raise
+                # A terminated Spot node can disappear between listing the pod
+                # and reading its node. Do not abort the whole reconciliation;
+                # _recover_missing_nodes runs next and owns recovery.
+                LOGGER.info(
+                    "skipping periodic checkpoint for pod on a deleted node",
+                    extra={
+                        "namespace": namespace,
+                        "sandbox": sandbox,
+                        "node": pod.spec.node_name,
+                    },
+                )
+                continue
             if (node.metadata.labels or {}).get("karpenter.sh/capacity-type") != "spot":
                 continue
             gpu = self._pod_uses_gpu(pod)
@@ -546,6 +563,7 @@ class CheckpointController:
                 deployment=deployment,
                 runtime_release=runtime_release,
                 target_zone=source_zone,
+                capacity_type="on-demand",
                 timeout=same_az_timeout,
             )
         except TimeoutError:
@@ -565,6 +583,7 @@ class CheckpointController:
                 deployment=deployment,
                 runtime_release=runtime_release,
                 excluded_zone=source_zone,
+                capacity_type="on-demand",
                 timeout=self.settings.restore_timeout_seconds,
             )
         destination_node = self.core.read_node(staged["nodeName"])
@@ -680,7 +699,14 @@ class CheckpointController:
         self.apps.patch_namespaced_deployment(
             sandbox,
             namespace,
-            {"metadata": {"annotations": {ACTIVE_NODE_ANNOTATION: node_name}}},
+            {
+                "metadata": {
+                    "annotations": {
+                        ACTIVE_NODE_ANNOTATION: node_name,
+                        RECOVERY_REQUEST_ANNOTATION: None,
+                    }
+                }
+            },
         )
 
     def _kubelet_checkpoint(self, node: str, namespace: str, pod: str) -> str:
@@ -715,6 +741,7 @@ class CheckpointController:
         runtime_release: str | None = None,
         target_zone: str | None = None,
         excluded_zone: str | None = None,
+        capacity_type: str | None = None,
         timeout: int | None = None,
     ) -> dict[str, Any]:
         helper_name = f"checkpoint-{operation}-{os.urandom(5).hex()}"
@@ -743,6 +770,10 @@ class CheckpointController:
             node_selector = dict(deployment.spec.template.spec.node_selector or {})
             node_selector["sandbox.gvisor.dev/runtime-release"] = runtime_release
             node_selector["sandbox.gvisor.dev/restore-format"] = "directory-v1"
+            if capacity_type:
+                if capacity_type not in {"spot", "on-demand"}:
+                    raise ValueError("restore helper capacity type must be spot or on-demand")
+                node_selector["karpenter.sh/capacity-type"] = capacity_type
             if target_zone:
                 node_selector["topology.kubernetes.io/zone"] = target_zone
             template_pod = deployment.spec.template.spec
@@ -1165,7 +1196,7 @@ class CheckpointController:
                         "ErrImagePull",
                         "ImagePullBackOff",
                     }:
-                        detail = (waiting.message or waiting.reason)[:1024]
+                        detail = (waiting.message or waiting.reason)[:2048]
                         raise RuntimeError(f"recovered sandbox pod {pod.metadata.name} cannot start: {detail}")
             time.sleep(2)
         raise TimeoutError(f"sandbox {namespace}/{sandbox} did not become ready after recovery")
@@ -1337,18 +1368,43 @@ class CheckpointController:
             node = annotations.get(ACTIVE_NODE_ANNOTATION) or deployment.spec.template.spec.node_name
             if not node or not annotations.get(f"{LATEST_PREFIX}s3Key") or (deployment.spec.replicas or 0) != 1:
                 continue
+            if annotations.get(RECOVERY_REQUEST_ANNOTATION):
+                # A failed automatic recovery remains stopped for an explicit
+                # user/admin retry instead of creating an unbounded stream of
+                # GPU NodeClaims and restore requests. Success clears this
+                # guard in _set_active_node.
+                continue
             try:
                 self.core.read_node(node)
             except Exception as exc:
                 if getattr(exc, "status", None) != 404:
                     continue
+                recovery_token = hashlib.sha256(
+                    f"{node}:{annotations[f'{LATEST_PREFIX}s3Key']}".encode()
+                ).hexdigest()[:10]
+                request_name = f"{deployment.metadata.name[:42]}-recovery-{recovery_token}"
                 body = {
                     "apiVersion": f"{GROUP}/{VERSION}", "kind": "SandboxCheckpoint",
-                    "metadata": {"generateName": f"{deployment.metadata.name}-recovery-", "namespace": deployment.metadata.namespace},
+                    "metadata": {"name": request_name, "namespace": deployment.metadata.namespace},
                     "spec": {"sandbox": deployment.metadata.name, "operation": "restore", "reason": "source-node-lost"},
                 }
-                self.apps.patch_namespaced_deployment_scale(deployment.metadata.name, deployment.metadata.namespace, {"spec": {"replicas": 0}})
-                self.custom.create_namespaced_custom_object(GROUP, VERSION, deployment.metadata.namespace, PLURAL, body)
+                try:
+                    self.custom.create_namespaced_custom_object(
+                        GROUP, VERSION, deployment.metadata.namespace, PLURAL, body
+                    )
+                except Exception as create_exc:
+                    if getattr(create_exc, "status", None) != 409:
+                        raise
+                self.apps.patch_namespaced_deployment(
+                    deployment.metadata.name,
+                    deployment.metadata.namespace,
+                    {"metadata": {"annotations": {RECOVERY_REQUEST_ANNOTATION: request_name}}},
+                )
+                self.apps.patch_namespaced_deployment_scale(
+                    deployment.metadata.name,
+                    deployment.metadata.namespace,
+                    {"spec": {"replicas": 0}},
+                )
 
     def _track_active_nodes(self) -> None:
         deployments = self.apps.list_deployment_for_all_namespaces(

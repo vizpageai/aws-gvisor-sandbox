@@ -202,3 +202,38 @@ index 2653ca2..c4391a5 100644
  }
  
  // Restore restores the container.
+diff --git a/runsc/container/container_test.go b/runsc/container/container_test.go
+index 6a57f09..a57b06f 100644
+--- a/runsc/container/container_test.go
++++ b/runsc/container/container_test.go
+@@ -5176,6 +5176,14 @@ func TestSpecValidation(t *testing.T) {
+ 			},
+ 			wantErr: "\"Args\" does not match across checkpoint restore",
+ 		},
++		{
++			name: "OOMScoreAdjMayChangeAcrossNodes",
++			mutate: func(spec, restoreSpec *specs.Spec, _, _ string) {
++				checkpointOOMScore, restoreOOMScore := 100, 900
++				spec.Process.OOMScoreAdj = &checkpointOOMScore
++				restoreSpec.Process.OOMScoreAdj = &restoreOOMScore
++			},
++		},
+ 		{
+ 			name: "Device",
+ 			mutate: func(spec, restoreSpec *specs.Spec, _, _ string) {
+diff --git a/runsc/specutils/restore.go b/runsc/specutils/restore.go
+index 65ed8ed..043f80d 100644
+--- a/runsc/specutils/restore.go
++++ b/runsc/specutils/restore.go
+@@ -467,6 +467,11 @@ func validateSpecForContainer(oSpec, nSpec *specs.Spec, cName string) error {
+ 	oldSpec.Hostname, newSpec.Hostname = "", ""
+ 	oldSpec.Domainname, newSpec.Domainname = "", ""
+ 	oldProcess.Env, newProcess.Env = nil, nil
++	// Kubernetes derives OOMScoreAdj from the container memory request and the
++	// destination node's allocatable memory. It can legitimately change when a
++	// pod is restored on another compatible node and does not affect the saved
++	// process or sandbox state.
++	oldProcess.OOMScoreAdj, newProcess.OOMScoreAdj = nil, nil
+ 	oldLinux.CgroupsPath, newLinux.CgroupsPath = "", ""
+ 	oldSpec.Hooks, newSpec.Hooks = nil, nil
+ 

@@ -10,8 +10,9 @@ asynchronous progress.
 > [!CAUTION]
 > Kubernetes-driven restore is based on the still-unmerged gVisor shim change
 > in upstream PR 13326. It is disabled by default. The build keeps stable
-> `runsc` 20260817.0, patches only `containerd-shim-runsc-v1`, and requires an
-> immutable private S3 object plus SHA-256. Re-review the patch whenever gVisor,
+> `runsc` 20260817.0 and patches both `runsc` and
+> `containerd-shim-runsc-v1`. Both artifacts require immutable private S3
+> objects plus SHA-256. Re-review the patch whenever gVisor,
 > containerd, Kubernetes, or the NVIDIA driver changes. GPU restore also needs
 > the checkpoint-compatible CUDA workload behavior documented by gVisor.
 
@@ -43,6 +44,8 @@ Build the reviewed shim on an x86-64 Docker host:
 .\scripts\build-checkpoint-criu-bundle.ps1
 aws s3 cp .\dist\gvisor-restore-shim\containerd-shim-runsc-v1 `
   s3://YOUR-PRIVATE-BUCKET/platform/gvisor/20260817.0/containerd-shim-runsc-v1
+aws s3 cp .\dist\gvisor-restore-shim\runsc `
+  s3://YOUR-PRIVATE-BUCKET/platform/gvisor/20260817.0/runsc
 aws s3 cp .\dist\checkpoint-criu-bundle\checkpoint-criu-3.16.1-noble-amd64.tar.gz `
   s3://YOUR-PRIVATE-BUCKET/platform/gvisor/20260817.0/checkpoint-criu-3.16.1-noble-amd64.tar.gz
 ```
@@ -54,6 +57,8 @@ enable_checkpoint_restore            = true
 checkpoint_restore_shim_s3_bucket    = "YOUR-PRIVATE-BUCKET"
 checkpoint_restore_shim_s3_key       = "platform/gvisor/20260817.0/containerd-shim-runsc-v1-spot-v3"
 checkpoint_restore_shim_sha256       = "SHA256_FROM_BUILD"
+checkpoint_restore_runsc_s3_key      = "platform/gvisor/20260817.0/runsc"
+checkpoint_restore_runsc_sha256      = "RUNSC_SHA256_FROM_BUILD"
 checkpoint_criu_bundle_s3_key        = "platform/gvisor/20260817.0/checkpoint-criu-3.16.1-noble-amd64-<sha256-prefix>.tar.gz"
 checkpoint_criu_bundle_sha256        = "BUNDLE_SHA256_FROM_BUILD"
 chatgpt_artifact_bucket_name         = "YOUR-CHECKPOINT-BUCKET"
@@ -136,8 +141,11 @@ and first stages the verified image on a compatible node in the EBS volume's
 availability zone. EBS volumes are zonal: the original volume is attached only
 when replacement capacity lands in that same AZ. If same-AZ capacity does not
 arrive within the configured CPU or GPU bound, the controller excludes that AZ
-and lets Karpenter evaluate every other AZ backed by the cluster's three private
-`us-east-1` subnets. It waits for the final regional EBS snapshot, creates and
+and lets Karpenter evaluate every other AZ backed by the platform's six private
+`us-east-1` worker subnets. The three overflow subnets are Karpenter-only and
+share the existing NAT route, so enabling all regional AZs does not replace the
+stable EKS, Fargate, Aurora, or load-balancer subnet sets or add NAT gateways.
+It waits for the final regional EBS snapshot, creates and
 statically binds an encrypted replacement volume in the selected AZ, and
 atomically switches every stopped consumer of the workspace PVC. The old PVC
 and the replacement PV both use `Retain` until the restored sandbox is Ready;
@@ -149,10 +157,17 @@ snapshot is materialized, preventing consolidation from discarding the staged
 memory image. The reservation is removed after success or failure. The source
 taint prevents a helper or restored pod from returning to the interrupted node
 without using hostname affinity that would block Karpenter provisioning. CPU
-NodePools and each GPU NodePool allow both `spot` and
-`on-demand`; Karpenter prefers Spot and falls back to On-Demand when a compatible
-Spot offering is unavailable. Disruption budgets permit one worker replacement
-at a time, and GPU pools allow a temporary second node during recovery.
+NodePools and each GPU NodePool allow both `spot` and `on-demand`. New sandboxes
+prefer Spot. Restore staging explicitly requests On-Demand capacity so Spot
+quota exhaustion and Karpenter's negative-offering cache cannot repeatedly
+delay recovery after an interruption. Disruption budgets permit one worker
+replacement at a time, and GPU pools allow a temporary second node during
+recovery.
+
+Both CPU and GPU NodePools must publish `runtime.gvisor.dev/enabled=true`;
+the `gvisor` and `gvisor-nvproxy` RuntimeClasses inject that selector. Omitting
+it from the GPU pool leaves GPU pods permanently pending even when EC2 capacity
+and quota are available.
 
 `CHECKPOINT_SAME_AZ_CPU_TIMEOUT_SECONDS` defaults to 180 seconds and the GPU
 equivalent defaults to 600 seconds, reflecting cold NVIDIA bootstrap and image
@@ -210,6 +225,22 @@ CUDA IPC shareable memory cannot be checkpointed by NVIDIA's current helper;
 those workloads take the safe cold-restart path. Maintain enough host RAM to
 hold GPU state during checkpointing, which is why very small full-GPU instance
 shapes are excluded from the internal allowlist.
+
+The implementation follows gVisor's documented lifecycle: checkpoint the
+running sandbox with `runsc checkpoint`, create a new container with the same
+top-level `runsc` configuration, and invoke `runsc restore`. GPU checkpointing
+passes the pinned `cuda-checkpoint` helper only while saving; its configuration
+is embedded in the checkpoint and restore needs no separate CUDA flag. The
+pinned patch permits `Process.OOMScoreAdj` to change because Kubernetes derives
+that value from destination-node capacity during cross-node restore; all other
+process fields remain subject to gVisor's strict compatibility validation. See
+the [gVisor checkpoint/restore guide](https://gvisor.dev/docs/user_guide/checkpoint_restore/).
+
+Checkpoints capture the running gVisor sandbox process, including its restore
+validator. A checkpoint created before the pinned OOM-score compatibility fix
+cannot be made cross-node compatible merely by upgrading `runsc` on the
+destination. Drain or cold-restart existing GPU sandboxes after a gVisor
+runtime upgrade and create a fresh checkpoint before relying on migration.
 
 Set both the EC2 On-Demand and Spot G/VT vCPU quotas high enough for the largest
 active GPU node plus a replacement node. For example, a 32-vCPU source needs at

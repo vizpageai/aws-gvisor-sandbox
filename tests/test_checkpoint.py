@@ -10,7 +10,12 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from gvisor_checkpoint import helper
-from gvisor_checkpoint.controller import LATEST_PREFIX, CheckpointController, _parse_helper_result
+from gvisor_checkpoint.controller import (
+    LATEST_PREFIX,
+    RECOVERY_REQUEST_ANNOTATION,
+    CheckpointController,
+    _parse_helper_result,
+)
 from gvisor_sandbox import GPU, SandboxPlatform, SandboxSpec
 
 
@@ -147,6 +152,30 @@ class CheckpointHelperTests(unittest.TestCase):
 
 
 class CheckpointControllerTests(unittest.TestCase):
+    def test_periodic_checkpoint_skips_pod_whose_spot_node_disappeared(self) -> None:
+        class NotFound(Exception):
+            status = 404
+
+        controller = CheckpointController.__new__(CheckpointController)
+        deployment = SimpleNamespace(
+            metadata=SimpleNamespace(namespace="tenant-a", name="demo"),
+            spec=SimpleNamespace(replicas=1),
+        )
+        pod = SimpleNamespace(
+            metadata=SimpleNamespace(deletion_timestamp=None),
+            spec=SimpleNamespace(node_name="deleted-spot-node"),
+        )
+        controller.apps = MagicMock()
+        controller.apps.list_deployment_for_all_namespaces.return_value.items = [deployment]
+        controller.core = MagicMock()
+        controller.core.list_namespaced_pod.return_value.items = [pod]
+        controller.core.read_node.side_effect = NotFound()
+        controller.custom = MagicMock()
+
+        controller._schedule_periodic_checkpoints()
+
+        controller.custom.list_namespaced_custom_object.assert_not_called()
+
     def test_helper_log_mapping_fallback_is_literal_only(self) -> None:
         self.assertEqual(
             _parse_helper_result("{'sha256': 'abc', 'size': 42}"),
@@ -328,10 +357,83 @@ class CheckpointControllerTests(unittest.TestCase):
         controller._set_active_node("tenant-a", "demo", "node-b")
 
         controller.apps.patch_namespaced_deployment.assert_called_once_with(
-            "demo",
-            "tenant-a",
-            {"metadata": {"annotations": {"sandbox.gvisor.dev/active-node": "node-b"}}},
+                    "demo",
+                    "tenant-a",
+                    {
+                        "metadata": {
+                            "annotations": {
+                                "sandbox.gvisor.dev/active-node": "node-b",
+                                RECOVERY_REQUEST_ANNOTATION: None,
+                            }
+                        }
+                    },
+                )
+
+    def test_missing_node_creates_one_deterministic_recovery_request(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.apps = MagicMock()
+        controller.core = MagicMock()
+        controller.custom = MagicMock()
+        deployment = SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="demo",
+                namespace="tenant-a",
+                annotations={
+                    "sandbox.gvisor.dev/active-node": "node-gone",
+                    f"{LATEST_PREFIX}s3Key": "checkpoints/tenant-a/demo/checkpoint.tar",
+                },
+            ),
+            spec=SimpleNamespace(
+                replicas=1,
+                template=SimpleNamespace(spec=SimpleNamespace(node_name="node-gone")),
+            ),
         )
+        controller.apps.list_deployment_for_all_namespaces.return_value.items = [deployment]
+        not_found = RuntimeError("node missing")
+        not_found.status = 404  # type: ignore[attr-defined]
+        controller.core.read_node.side_effect = not_found
+
+        controller._recover_missing_nodes()
+
+        request = controller.custom.create_namespaced_custom_object.call_args.args[-1]
+        self.assertEqual(request["metadata"]["name"], "demo-recovery-0d4e8301fc")
+        self.assertEqual(request["spec"]["reason"], "source-node-lost")
+        guard = controller.apps.patch_namespaced_deployment.call_args.args[2]
+        self.assertEqual(
+            guard["metadata"]["annotations"][RECOVERY_REQUEST_ANNOTATION],
+            request["metadata"]["name"],
+        )
+        controller.apps.patch_namespaced_deployment_scale.assert_called_once_with(
+            "demo", "tenant-a", {"spec": {"replicas": 0}}
+        )
+
+    def test_missing_node_recovery_guard_prevents_retry_loop(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.apps = MagicMock()
+        controller.core = MagicMock()
+        controller.custom = MagicMock()
+        controller.apps.list_deployment_for_all_namespaces.return_value.items = [
+            SimpleNamespace(
+                metadata=SimpleNamespace(
+                    name="demo",
+                    namespace="tenant-a",
+                    annotations={
+                        "sandbox.gvisor.dev/active-node": "node-gone",
+                        f"{LATEST_PREFIX}s3Key": "checkpoints/demo.tar",
+                        RECOVERY_REQUEST_ANNOTATION: "demo-recovery-existing",
+                    },
+                ),
+                spec=SimpleNamespace(
+                    replicas=1,
+                    template=SimpleNamespace(spec=SimpleNamespace(node_name="node-gone")),
+                ),
+            )
+        ]
+
+        controller._recover_missing_nodes()
+
+        controller.core.read_node.assert_not_called()
+        controller.custom.create_namespaced_custom_object.assert_not_called()
 
     def test_cross_az_helper_excludes_source_zone(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
@@ -372,6 +474,7 @@ class CheckpointControllerTests(unittest.TestCase):
             deployment=deployment,
             runtime_release="20260817.0",
             excluded_zone="us-east-1a",
+            capacity_type="on-demand",
             timeout=17,
         )
 
@@ -384,6 +487,7 @@ class CheckpointControllerTests(unittest.TestCase):
         self.assertEqual(requirement.key, "topology.kubernetes.io/zone")
         self.assertEqual(requirement.operator, "NotIn")
         self.assertEqual(requirement.values, ["us-east-1a"])
+        self.assertEqual(helper.spec.node_selector["karpenter.sh/capacity-type"], "on-demand")
         controller._wait_helper.assert_called_once_with(helper.metadata.name, 17)
         self.assertEqual(result["nodeName"], "node-c")
 

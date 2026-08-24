@@ -115,36 +115,6 @@ GPU_PROFILES = {
             "karpenter.k8s.aws/instance-family",
             "g7e",
         ),
-        GPUProfile(
-            "l4-3gb",
-            "NVIDIA L4",
-            3,
-            "1/8",
-            "node.kubernetes.io/instance-type",
-            "g6f.xlarge",
-            False,
-            "AWS fractional L4 vGPU is not yet supported by gVisor nvproxy",
-        ),
-        GPUProfile(
-            "l4-6gb",
-            "NVIDIA L4",
-            6,
-            "1/4",
-            "node.kubernetes.io/instance-type",
-            "g6f.2xlarge",
-            False,
-            "AWS fractional L4 vGPU is not yet supported by gVisor nvproxy",
-        ),
-        GPUProfile(
-            "l4-12gb",
-            "NVIDIA L4",
-            12,
-            "1/2",
-            "node.kubernetes.io/instance-type",
-            "g6f.4xlarge",
-            False,
-            "AWS fractional L4 vGPU is not yet supported by gVisor nvproxy",
-        ),
     )
 }
 GPUType = Literal[
@@ -153,9 +123,6 @@ GPUType = Literal[
     "l4-24gb",
     "blackwell-32gb",
     "blackwell-96gb",
-    "l4-3gb",
-    "l4-6gb",
-    "l4-12gb",
 ]
 TERMINAL_KEYS = {
     "enter": "Enter",

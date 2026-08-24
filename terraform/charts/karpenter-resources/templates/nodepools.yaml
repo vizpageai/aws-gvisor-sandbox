@@ -52,6 +52,7 @@ spec:
   template:
     metadata:
       labels:
+        runtime.gvisor.dev/enabled: "true"
         sandbox.gvisor.dev/runtime-release: {{ .Values.gvisorRelease | quote }}
 {{- if .Values.restoreEnabled }}
         sandbox.gvisor.dev/restore-format: "directory-v1"
@@ -92,53 +93,4 @@ spec:
     consolidateAfter: 1m
     budgets:
       - nodes: "1"
-{{- if .Values.gpu.fractionalInstanceTypes }}
----
-apiVersion: karpenter.sh/v1
-kind: NodePool
-metadata:
-  name: gvisor-gpu-fractional
-spec:
-  template:
-    metadata:
-      labels:
-        sandbox.gvisor.dev/runtime-release: {{ .Values.gvisorRelease | quote }}
-{{- if .Values.restoreEnabled }}
-        sandbox.gvisor.dev/restore-format: "directory-v1"
-{{- end }}
-    spec:
-      nodeClassRef:
-        group: karpenter.k8s.aws
-        kind: EC2NodeClass
-        name: gvisor-gpu-fractional
-      taints:
-        - key: nvidia.com/gpu
-          value: "true"
-          effect: NoSchedule
-      expireAfter: 720h
-      terminationGracePeriod: 10m
-      requirements:
-        - key: kubernetes.io/os
-          operator: In
-          values: ["linux"]
-        - key: kubernetes.io/arch
-          operator: In
-          values: ["amd64"]
-        - key: karpenter.sh/capacity-type
-          operator: In
-          values: ["spot", "on-demand"]
-        - key: node.kubernetes.io/instance-type
-          operator: In
-          values:
-{{- range .Values.gpu.fractionalInstanceTypes }}
-            - {{ . | quote }}
-{{- end }}
-  limits:
-    nodes: {{ .Values.gpu.maxNodes }}
-  disruption:
-    consolidationPolicy: WhenEmpty
-    consolidateAfter: 1m
-    budgets:
-      - nodes: "1"
-{{- end }}
 {{- end }}

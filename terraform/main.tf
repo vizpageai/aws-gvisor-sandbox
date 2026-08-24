@@ -59,6 +59,34 @@ module "vpc" {
   tags = local.tags
 }
 
+# Keep the EKS control plane, Fargate profiles, Aurora, and load-balancer subnet
+# sets stable while allowing Karpenter workers to reach GPU capacity advertised
+# in the remaining standard us-east-1 Availability Zones. The overflow subnets
+# share the existing NAT route table, so this adds no NAT gateways.
+resource "aws_subnet" "karpenter_gpu_overflow" {
+  count = var.enable_karpenter && var.enable_gpu_node_group ? 3 : 0
+
+  vpc_id                  = module.vpc.vpc_id
+  availability_zone       = data.aws_availability_zones.available.names[count.index + 3]
+  cidr_block              = cidrsubnet(var.vpc_cidr, 4, count.index + 3)
+  map_public_ip_on_launch = false
+
+  tags = merge(local.tags, {
+    Name                                     = "${var.name}-gpu-overflow-${data.aws_availability_zones.available.names[count.index + 3]}"
+    "kubernetes.io/cluster/${var.name}"      = "shared"
+    "kubernetes.io/role/internal-elb"        = "1"
+    "karpenter.sh/discovery"                 = var.name
+    "sandbox.gvisor.dev/gpu-overflow-subnet" = "true"
+  })
+}
+
+resource "aws_route_table_association" "karpenter_gpu_overflow" {
+  count = length(aws_subnet.karpenter_gpu_overflow)
+
+  subnet_id      = aws_subnet.karpenter_gpu_overflow[count.index].id
+  route_table_id = module.vpc.private_route_table_ids[0]
+}
+
 module "eks" {
   source  = "terraform-aws-modules/eks/aws"
   version = "~> 20.0"

@@ -27,7 +27,10 @@ find gvisor-bin -maxdepth 1 -type f -exec install -o root -g root -m 0755 '{}' /
 # only the shim with the reviewed, private, checksum-pinned integration build.
 aws s3 cp "${restore_shim_s3_uri}" restore-containerd-shim-runsc-v1
 echo "${restore_shim_sha256}  restore-containerd-shim-runsc-v1" | sha256sum -c -
+aws s3 cp "${restore_runsc_s3_uri}" restore-runsc
+echo "${restore_runsc_sha256}  restore-runsc" | sha256sum -c -
 install -o root -g root -m 0755 restore-containerd-shim-runsc-v1 /usr/local/bin/containerd-shim-runsc-v1
+install -o root -g root -m 0755 restore-runsc /usr/local/bin/runsc
 
 # Install the complete, immutable CRIU dependency set without contacting APT
 # mirrors. Network-bound package resolution cannot fit a Spot warning window.

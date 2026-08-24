@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$Release = "20260817.0",
-    [string]$UpstreamCommit = "7a438259cb425e4c973ca789a5175eb7812c828b",
+    [string]$UpstreamCommit = "50e1502a95d36ad2faf2c7ef33b8bf21fe975293",
     [string]$OutputDirectory = "dist/gvisor-restore-shim"
 )
 
@@ -10,12 +10,16 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $patchPath = Join-Path $repoRoot "patches/gvisor-20260817-kubernetes-restore.patch"
 $outputPath = Join-Path $repoRoot $OutputDirectory
 $binary = Join-Path $outputPath "containerd-shim-runsc-v1"
+$runscBinary = Join-Path $outputPath "runsc"
 $workPath = Join-Path ([IO.Path]::GetTempPath()) ("gvisor-restore-" + [guid]::NewGuid().ToString("N"))
 
 New-Item -ItemType Directory -Path $workPath | Out-Null
 New-Item -ItemType Directory -Force -Path $outputPath | Out-Null
 if (Test-Path -LiteralPath $binary) {
     Remove-Item -LiteralPath $binary -Force
+}
+if (Test-Path -LiteralPath $runscBinary) {
+    Remove-Item -LiteralPath $runscBinary -Force
 }
 git -c core.autocrlf=false clone --filter=blob:none --branch "release-$Release" https://github.com/google/gvisor.git $workPath
 if ($LASTEXITCODE -ne 0) {
@@ -42,7 +46,7 @@ docker run --rm `
     -v "${outputPath}:/output" `
     -w /workspace `
     us-central1-docker.pkg.dev/gvisor-presubmit/gvisor-presubmit-images/default_x86_64:142db8837b915139 `
-    -lc "bazel test //pkg/shim/v1/runsc:runsc_test && bazel build //shim:containerd-shim-runsc-v1 && cp -L bazel-bin/shim/containerd-shim-runsc-v1_/containerd-shim-runsc-v1 /output/"
+    -lc "bazel test //pkg/shim/v1/runsc:runsc_test && bazel test //runsc/container:container_test --test_filter=TestSpecValidation && bazel build //shim:containerd-shim-runsc-v1 //runsc:runsc && cp -L bazel-bin/shim/containerd-shim-runsc-v1_/containerd-shim-runsc-v1 bazel-bin/runsc/runsc_/runsc /output/"
 if ($LASTEXITCODE -ne 0) {
     throw "gVisor test/build container failed with exit code $LASTEXITCODE"
 }
@@ -50,9 +54,16 @@ if ($LASTEXITCODE -ne 0) {
 if (-not (Test-Path -LiteralPath $binary)) {
     throw "gVisor build did not produce $binary"
 }
+if (-not (Test-Path -LiteralPath $runscBinary)) {
+    throw "gVisor build did not produce $runscBinary"
+}
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $binary).Hash.ToLowerInvariant()
+$runscHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $runscBinary).Hash.ToLowerInvariant()
 Set-Content -LiteralPath (Join-Path $outputPath "containerd-shim-runsc-v1.sha256") -Value "$hash  containerd-shim-runsc-v1"
+Set-Content -LiteralPath (Join-Path $outputPath "runsc.sha256") -Value "$runscHash  runsc"
 Write-Output "Binary: $binary"
 Write-Output "SHA256: $hash"
+Write-Output "Runsc binary: $runscBinary"
+Write-Output "Runsc SHA256: $runscHash"
 Write-Output "Source release: $Release"
 Write-Output "Upstream restore commit: $UpstreamCommit"

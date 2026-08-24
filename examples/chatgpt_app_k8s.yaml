@@ -106,7 +106,7 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:7f8dd2a3b7fc8e6dafef139085a5fb5891946a0b99bfa6d1272c007bf006a91f
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:48ad2475264abeb437c1c543e4e30d770e4400c2e71af7ab0ef2beb3e73798d8
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
@@ -187,7 +187,7 @@ spec:
         - name: GVISOR_APP_GPU_ENABLED
           value: "true"
         - name: GVISOR_APP_GPU_TYPES
-          value: t4-16gb,a10g-24gb,l4-24gb,blackwell-32gb,blackwell-96gb,l4-3gb,l4-6gb,l4-12gb
+          value: t4-16gb,a10g-24gb,l4-24gb,blackwell-32gb,blackwell-96gb
         - name: GVISOR_APP_DEFAULT_GPU_TYPE
           value: t4-16gb
         - name: GVISOR_APP_ALLOWED_GPU_IMAGES
@@ -197,7 +197,7 @@ spec:
         - name: GVISOR_APP_CHECKPOINT_RESTORE
           value: "true"
         - name: GVISOR_APP_CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:7f8dd2a3b7fc8e6dafef139085a5fb5891946a0b99bfa6d1272c007bf006a91f
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:19427375da757023af7527021213bfa2ff150cb6cf1ab527f0e7760b59bc0aa7
         - name: GVISOR_APP_READ_SCOPE
           value: https://sandbox.vizpageai.com/mcp/read
         - name: GVISOR_APP_WRITE_SCOPE

@@ -136,7 +136,7 @@ Useful settings:
 | `gvisor_node_instance_types` | six diversified `m` types | CPU offerings available for Spot and On-Demand |
 | `gvisor_max_size` | `4` | Maximum CPU Karpenter nodes |
 | `gpu_max_size` | `1` | Maximum GPU Karpenter nodes |
-| `gpu_node_instance_types` | G4dn, G5, G6, G7, G7e, and G6f allowlist | Server-private EC2 types backing public GPU classes; G7/G7e are limited to single-GPU sizes and G6f remains unavailable to sandboxes until nvproxy supports its vGPU ABI |
+| `gpu_node_instance_types` | G4dn, G5, G6, G7, and G7e allowlist | Server-private EC2 types backing public full-GPU classes; G7/G7e are limited to single-GPU sizes |
 | `gpu_spot_node_instance_types` | Diversified GPU size allowlist | Compatible sizes used across Availability Zones for Spot-first scheduling with On-Demand fallback |
 | `gpu_driver_version` | `590.48.01` | Driver ABI pinned to the gVisor release |
 | `enable_karpenter` | `true` | Karpenter, Fargate controller, IAM, and interruption handling |
@@ -169,7 +169,10 @@ kubectl get nodepool,ec2nodeclass
 kubectl get pods -n gpu-operator
 ```
 
-The CPU and GPU NodePools both allow `spot` and `on-demand`. With no strict
+The CPU and GPU NodePools both allow `spot` and `on-demand`. The GPU NodeClass
+can place workers in all six standard `us-east-1` Availability Zones; its three
+overflow subnets share the existing NAT route and are not added to EKS Fargate
+or database subnet sets. With no strict
 capacity selector on a sandbox pod, Karpenter prioritizes Spot using EC2's
 price-capacity-optimized allocation strategy. When compatible Spot offerings
 are unavailable, it launches On-Demand. Its SQS/EventBridge interruption queue

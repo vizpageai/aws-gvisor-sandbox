@@ -8,9 +8,15 @@
   sidecars and redundant PgBouncer gateways on trusted Fargate. Tenant database
   passwords remain outside untrusted containers, and direct Aurora access from
   worker nodes is denied by NetworkPolicy and security groups.
-- Added GPU capability discovery and user selection by public model and memory,
-  including G6f fractional L4 profiles reported unavailable until nvproxy
-  supports the AWS vGPU ABI, without exposing EC2 instance types.
+- Added GPU capability discovery and user selection by public model and memory
+  for full T4, A10G, L4, and Blackwell GPUs without exposing EC2 instance types.
+- Removed G6f fractional-vGPU capacity and profiles because its vGPU ABI is not
+  supported by gVisor nvproxy.
+- Made cross-node checkpoint restore tolerate Kubernetes-managed OOM score
+  adjustments, and made interruption recovery continue when the source Spot
+  node has already disappeared.
+- Made checkpoint restore staging request On-Demand capacity explicitly so GPU
+  recovery cannot loop on exhausted or unavailable Spot offerings.
 - Added a durable OAuth identity registry, collision-resistant tenant IDs, and
   one Kubernetes namespace per registered user.
 - Added per-tenant quotas, limits, Pod Security labels, default-deny ingress,
