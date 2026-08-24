@@ -2,6 +2,12 @@
 
 ## 0.8.0 - Unreleased
 
+- Added an encrypted Aurora PostgreSQL Serverless v2 cell with a cross-AZ
+  failover reader and idempotent per-tenant logical database provisioning.
+- Added a passwordless sandbox database path through tenant-specific mTLS
+  sidecars and redundant PgBouncer gateways on trusted Fargate. Tenant database
+  passwords remain outside untrusted containers, and direct Aurora access from
+  worker nodes is denied by NetworkPolicy and security groups.
 - Added GPU capability discovery and user selection by public model and memory,
   including G6f fractional L4 profiles reported unavailable until nvproxy
   supports the AWS vGPU ABI, without exposing EC2 instance types.

@@ -28,6 +28,19 @@ from starlette.responses import JSONResponse, Response
 
 from gvisor_sandbox import GPU, ComputeResources, EBSBlockStorage, SandboxPlatform, SandboxSpec
 
+from .database import (
+    TenantDatabase,
+    database_enabled,
+    load_tenant_database,
+    provision_tenant_database,
+)
+from .database_gateway import (
+    GatewayAccess,
+    database_gateway_enabled,
+    gateway_access,
+    reconcile_database_gateway,
+)
+
 CUDA_CHECKPOINT_SHA256 = "707fa7f54136824d6c1d6dd724b9b1717610f831033c00d06da474de363a06db"
 CUDA_CHECKPOINT_CONFIG_MAP = f"gvisor-cuda-checkpoint-{CUDA_CHECKPOINT_SHA256[:12]}"
 
@@ -296,6 +309,123 @@ def _tenant_namespace() -> str:
     return _tenant_record()["namespace"]
 
 
+def _tenant_table():
+    import boto3
+
+    table_name = os.environ["GVISOR_APP_USER_TABLE"]
+    return boto3.resource("dynamodb", region_name=os.getenv("AWS_REGION", "us-east-1")).Table(table_name)
+
+
+def _ensure_tenant_database(record: dict[str, str]) -> TenantDatabase | None:
+    """Provision one tenant database using a conditional lease so retries and replicas are safe."""
+
+    if not database_enabled():
+        return None
+    if not os.getenv("GVISOR_APP_USER_TABLE") or record.get("namespace") == os.getenv(
+        "GVISOR_APP_NAMESPACE", "default"
+    ):
+        raise RuntimeError("tenant PostgreSQL requires the durable multi-tenant registry and dedicated namespaces")
+    if record.get("database_status") == "active" and record.get("database_secret_arn"):
+        return load_tenant_database(record["tenant_id"], record["database_secret_arn"])
+
+    from botocore.exceptions import ClientError
+
+    table = _tenant_table()
+    operation = secrets.token_hex(16)
+    now_epoch = int(time.time())
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        table.update_item(
+            Key={"identity_hash": record["identity_hash"]},
+            UpdateExpression=(
+                "SET database_status = :provisioning, database_operation = :operation, "
+                "database_lease_expires_at = :lease, database_updated_at = :now REMOVE database_error"
+            ),
+            ConditionExpression=(
+                "attribute_not_exists(database_status) OR database_status = :failed "
+                "OR database_lease_expires_at < :epoch"
+            ),
+            ExpressionAttributeValues={
+                ":provisioning": "provisioning",
+                ":failed": "failed",
+                ":operation": operation,
+                ":lease": now_epoch + int(os.getenv("GVISOR_APP_DATABASE_PROVISION_LEASE_SECONDS", "120")),
+                ":epoch": now_epoch,
+                ":now": now,
+            },
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+        for _ in range(int(os.getenv("GVISOR_APP_DATABASE_PROVISION_WAIT_SECONDS", "60")) * 2):
+            current = table.get_item(
+                Key={"identity_hash": record["identity_hash"]}, ConsistentRead=True
+            ).get("Item", {})
+            if current.get("database_status") == "active" and current.get("database_secret_arn"):
+                return load_tenant_database(record["tenant_id"], str(current["database_secret_arn"]))
+            if current.get("database_status") == "failed":
+                raise RuntimeError("tenant database provisioning failed; retry registration") from None
+            time.sleep(0.5)
+        raise TimeoutError("tenant database provisioning is still in progress; retry shortly") from None
+
+    try:
+        database = provision_tenant_database(record["tenant_id"])
+        table.update_item(
+            Key={"identity_hash": record["identity_hash"]},
+            UpdateExpression=(
+                "SET database_status = :active, database_name = :database, "
+                "database_secret_arn = :secret, database_cell = :cell, database_updated_at = :now "
+                "REMOVE database_operation, database_lease_expires_at, database_error"
+            ),
+            ConditionExpression="database_operation = :operation",
+            ExpressionAttributeValues={
+                ":active": "active",
+                ":database": database.database_name,
+                ":secret": database.secret_arn,
+                ":cell": os.getenv("GVISOR_APP_DATABASE_CELL_ID", "primary"),
+                ":now": datetime.now(timezone.utc).isoformat(),
+                ":operation": operation,
+            },
+        )
+        return database
+    except Exception as exc:
+        table.update_item(
+            Key={"identity_hash": record["identity_hash"]},
+            UpdateExpression=(
+                "SET database_status = :failed, database_error = :error, database_updated_at = :now "
+                "REMOVE database_operation, database_lease_expires_at"
+            ),
+            ConditionExpression="database_operation = :operation",
+            ExpressionAttributeValues={
+                ":failed": "failed",
+                ":error": type(exc).__name__,
+                ":now": datetime.now(timezone.utc).isoformat(),
+                ":operation": operation,
+            },
+        )
+        raise
+
+
+def _database_access(record: dict[str, str]) -> GatewayAccess | None:
+    if not database_enabled():
+        return None
+    if not database_gateway_enabled():
+        raise RuntimeError("direct sandbox-to-Aurora access is forbidden; enable the database gateway")
+    if record.get("database_status") != "active":
+        raise RuntimeError("tenant database is not active")
+    return gateway_access(record["tenant_id"])
+
+
+def _database_environment(record: dict[str, str]) -> dict[str, str]:
+    access = _database_access(record)
+    return access.environment() if access is not None else {}
+
+
+def _database_proxy(record: dict[str, str]):
+    access = _database_access(record)
+    return access.proxy() if access is not None else None
+
+
 def _require_scope(scope: str) -> None:
     token = get_access_token()
     if token is None or scope not in token.scopes:
@@ -551,6 +681,9 @@ def _ensure_tenant_resources(default_size_gib: int | None = None) -> dict[str, s
     else:
         config.load_kube_config()
     core = client.CoreV1Api()
+    apps = client.AppsV1Api()
+    networking = client.NetworkingV1Api()
+    policy_api = client.PolicyV1Api()
     if namespace != os.getenv("GVISOR_APP_NAMESPACE", "default"):
         labels = {
             "gvisor-sandbox/tenant": record["tenant_id"],
@@ -598,61 +731,85 @@ def _ensure_tenant_resources(default_size_gib: int | None = None) -> dict[str, s
             lambda: core.create_namespaced_limit_range(namespace, limits),
             lambda: core.patch_namespaced_limit_range("tenant-limits", namespace, limits),
         )
-        networking = client.NetworkingV1Api()
+        egress_rules = [
+            client.V1NetworkPolicyEgressRule(
+                to=[
+                    client.V1NetworkPolicyPeer(
+                        namespace_selector=client.V1LabelSelector(
+                            match_labels={"kubernetes.io/metadata.name": "kube-system"}
+                        ),
+                        pod_selector=client.V1LabelSelector(match_labels={"k8s-app": "kube-dns"}),
+                    ),
+                    # EKS VPC CNI can evaluate the pre-DNAT ClusterIP;
+                    # explicitly allow the kube-dns service address too.
+                    client.V1NetworkPolicyPeer(
+                        ip_block=client.V1IPBlock(
+                            cidr=os.getenv("GVISOR_APP_DNS_SERVICE_CIDR", "172.20.0.10/32")
+                        )
+                    ),
+                ],
+                ports=[
+                    client.V1NetworkPolicyPort(port=53, protocol="UDP"),
+                    client.V1NetworkPolicyPort(port=53, protocol="TCP"),
+                ],
+            ),
+            client.V1NetworkPolicyEgressRule(
+                to=[
+                    client.V1NetworkPolicyPeer(
+                        namespace_selector=client.V1LabelSelector(
+                            match_labels={"kubernetes.io/metadata.name": "default"}
+                        ),
+                        pod_selector=client.V1LabelSelector(match_labels={"app": "gvisor-chatgpt-app"}),
+                    )
+                ],
+                ports=[client.V1NetworkPolicyPort(port=8000, protocol="TCP")],
+            ),
+            client.V1NetworkPolicyEgressRule(
+                to=[
+                    client.V1NetworkPolicyPeer(
+                        ip_block=client.V1IPBlock(
+                            cidr="0.0.0.0/0",
+                            _except=["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"],
+                        )
+                    )
+                ],
+                ports=[
+                    client.V1NetworkPolicyPort(port=80, protocol="TCP"),
+                    client.V1NetworkPolicyPort(port=443, protocol="TCP"),
+                ],
+            ),
+        ]
+        if database_enabled():
+            if not database_gateway_enabled():
+                raise RuntimeError("secure database gateway must be enabled before tenant databases")
+            gateway_namespace = os.getenv(
+                "GVISOR_APP_DATABASE_GATEWAY_NAMESPACE", "gvisor-database-gateway"
+            )
+            egress_rules.append(
+                client.V1NetworkPolicyEgressRule(
+                    to=[
+                        client.V1NetworkPolicyPeer(
+                            namespace_selector=client.V1LabelSelector(
+                                match_labels={"kubernetes.io/metadata.name": gateway_namespace}
+                            ),
+                            pod_selector=client.V1LabelSelector(
+                                match_labels={
+                                    "sandbox.gvisor.dev/database-gateway": "true",
+                                    "gvisor-sandbox/tenant": record["tenant_id"],
+                                }
+                            ),
+                        )
+                    ],
+                    ports=[client.V1NetworkPolicyPort(port=5432, protocol="TCP")],
+                )
+            )
         policy = client.V1NetworkPolicy(
             metadata=client.V1ObjectMeta(name="tenant-default-isolation", namespace=namespace),
             spec=client.V1NetworkPolicySpec(
                 pod_selector=client.V1LabelSelector(match_labels={"sandbox.platform/managed": "true"}),
                 policy_types=["Ingress", "Egress"],
                 ingress=[],
-                egress=[
-                    client.V1NetworkPolicyEgressRule(
-                        to=[
-                            client.V1NetworkPolicyPeer(
-                                namespace_selector=client.V1LabelSelector(
-                                    match_labels={"kubernetes.io/metadata.name": "kube-system"}
-                                ),
-                                pod_selector=client.V1LabelSelector(match_labels={"k8s-app": "kube-dns"}),
-                            ),
-                            # EKS VPC CNI can evaluate the pre-DNAT ClusterIP;
-                            # explicitly allow the kube-dns service address too.
-                            client.V1NetworkPolicyPeer(
-                                ip_block=client.V1IPBlock(
-                                    cidr=os.getenv("GVISOR_APP_DNS_SERVICE_CIDR", "172.20.0.10/32")
-                                )
-                            ),
-                        ],
-                        ports=[
-                            client.V1NetworkPolicyPort(port=53, protocol="UDP"),
-                            client.V1NetworkPolicyPort(port=53, protocol="TCP"),
-                        ],
-                    ),
-                    client.V1NetworkPolicyEgressRule(
-                        to=[
-                            client.V1NetworkPolicyPeer(
-                                namespace_selector=client.V1LabelSelector(
-                                    match_labels={"kubernetes.io/metadata.name": "default"}
-                                ),
-                                pod_selector=client.V1LabelSelector(match_labels={"app": "gvisor-chatgpt-app"}),
-                            )
-                        ],
-                        ports=[client.V1NetworkPolicyPort(port=8000, protocol="TCP")],
-                    ),
-                    client.V1NetworkPolicyEgressRule(
-                        to=[
-                            client.V1NetworkPolicyPeer(
-                                ip_block=client.V1IPBlock(
-                                    cidr="0.0.0.0/0",
-                                    _except=["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"],
-                                )
-                            )
-                        ],
-                        ports=[
-                            client.V1NetworkPolicyPort(port=80, protocol="TCP"),
-                            client.V1NetworkPolicyPort(port=443, protocol="TCP"),
-                        ],
-                    ),
-                ],
+                egress=egress_rules,
             ),
         )
         _api_reconcile(
@@ -695,6 +852,41 @@ def _ensure_tenant_resources(default_size_gib: int | None = None) -> dict[str, s
         default_size_gib or int(os.getenv("GVISOR_APP_DEFAULT_EBS_GIB", "8")),
         provision_tenant=False,
     )
+    database = _ensure_tenant_database(record)
+    if database is not None:
+        access = reconcile_database_gateway(
+            core,
+            apps,
+            networking,
+            policy_api,
+            namespace,
+            database,
+        )
+        record = {
+            **record,
+            "database_status": "active",
+            "database_name": database.database_name,
+            "database_secret_arn": database.secret_arn,
+        }
+        platform = _platform()
+        deployments = apps.list_namespaced_deployment(
+            namespace,
+            label_selector=(
+                f"sandbox.platform/managed=true,gvisor-sandbox/owner={record['tenant_id']}"
+            ),
+        )
+        for deployment in deployments.items:
+            platform.configure_database_proxy(
+                deployment.metadata.name,
+                access.proxy(),
+                access.environment(),
+            )
+        legacy_secret = os.getenv("GVISOR_APP_DATABASE_K8S_SECRET", "tenant-postgres")
+        try:
+            core.delete_namespaced_secret(legacy_secret, namespace)
+        except Exception as exc:
+            if getattr(exc, "status", None) != 404:
+                raise
     return record
 
 
@@ -1003,7 +1195,32 @@ def create_app() -> FastMCP:
             "default_ebs_storage": "default",
             "default_ebs_size_gib": volume.size_gib,
             "s3_uri": f"s3://{os.environ['GVISOR_APP_S3_BUCKET']}/{_user_s3_prefix()}",
+            "database": {
+                "enabled": database_enabled(),
+                "status": record.get("database_status", "disabled"),
+                "name": record.get("database_name"),
+                "connection": "passwordless loopback DATABASE_URL via tenant mTLS gateway"
+                if database_enabled()
+                else None,
+            },
             "isolation": "namespace, quota, network policy, gVisor, RWOP EBS, scoped S3 gateway",
+        }
+
+    @app.tool(title="Get user database", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
+    def get_user_database() -> dict[str, Any]:
+        """Return the authenticated tenant's PostgreSQL status without exposing database credentials."""
+        _require_scope(_read_scope())
+        record = _tenant_record()
+        return {
+            "enabled": database_enabled(),
+            "status": record.get("database_status", "not-provisioned" if database_enabled() else "disabled"),
+            "database": record.get("database_name"),
+            "cell": record.get("database_cell", os.getenv("GVISOR_APP_DATABASE_CELL_ID", "primary")),
+            "engine": "Aurora PostgreSQL Serverless v2" if database_enabled() else None,
+            "available_in_sandboxes_as": "passwordless loopback DATABASE_URL"
+            if record.get("database_status") == "active"
+            else None,
         }
 
     @app.tool(title="Create EBS storage", annotations=WRITE, meta=write_auth, structured_output=True)
@@ -1185,7 +1402,7 @@ def create_app() -> FastMCP:
         """
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
-        _ensure_tenant_resources()
+        record = _ensure_tenant_resources()
         volume = (
             _ensure_user_storage("default", ebs_size_gib)
             if _storage_alias(storage) == "default"
@@ -1196,7 +1413,8 @@ def create_app() -> FastMCP:
         spec = SandboxSpec(
             image=_allowed_image(image),
             security_profile=security_profile,
-            env=_sandbox_s3_env(alias),
+            env={**_sandbox_s3_env(alias), **_database_environment(record)},
+            database_proxy=_database_proxy(record),
             ebs=volume,
             labels={**_sandbox_labels(), "gvisor-sandbox/storage": _storage_alias(storage)},
             ttl_seconds=int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400")),
@@ -1224,7 +1442,7 @@ def create_app() -> FastMCP:
         alias = _safe_alias(sandbox)
         internal_name = _sandbox_name(alias)
         image = _allowed_codex_image(os.getenv("GVISOR_APP_CODEX_IMAGE", DEFAULT_CODEX_IMAGE))
-        _ensure_tenant_resources()
+        record = _ensure_tenant_resources()
         volume = (
             _ensure_user_storage("default", ebs_size_gib)
             if _storage_alias(storage) == "default"
@@ -1238,11 +1456,13 @@ def create_app() -> FastMCP:
             resources=ComputeResources(cpu="1", memory="2Gi", cpu_limit="2", memory_limit="4Gi"),
             env={
                 **_sandbox_s3_env(alias),
+                **_database_environment(record),
                 "CODEX_HOME": "/workspace/.codex",
                 "HOME": "/workspace",
                 "TERM": "xterm-256color",
                 "COLORTERM": "truecolor",
             },
+            database_proxy=_database_proxy(record),
             ebs=volume,
             labels={
                 **_sandbox_labels(),
@@ -1276,7 +1496,7 @@ def create_app() -> FastMCP:
             raise PermissionError("GPU sandbox creation is disabled by the service administrator")
         profile = _gpu_profile(gpu_type)
         alias = _safe_alias(sandbox)
-        _ensure_tenant_resources()
+        record = _ensure_tenant_resources()
         volume = (
             _ensure_user_storage("default", ebs_size_gib)
             if _storage_alias(storage) == "default"
@@ -1293,10 +1513,12 @@ def create_app() -> FastMCP:
             ),
             env={
                 **_sandbox_s3_env(alias),
+                **_database_environment(record),
                 "SANDBOX_GPU_MODEL": profile.model,
                 "SANDBOX_GPU_MEMORY_GB": str(profile.memory_gb),
                 "SANDBOX_GPU_FRACTION": profile.gpu_fraction,
             },
+            database_proxy=_database_proxy(record),
             resources=ComputeResources(
                 cpu=os.getenv("GVISOR_APP_GPU_CPU_REQUEST", "2"),
                 memory=os.getenv("GVISOR_APP_GPU_MEMORY_REQUEST", "8Gi"),
@@ -1327,11 +1549,21 @@ def create_app() -> FastMCP:
         """Begin starting a sandbox and return promptly. Poll get_sandbox until ready is true."""
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
+        record = _ensure_tenant_resources()
         platform = _platform()
         spec = platform.sandbox_spec(_sandbox_name(alias))
         if spec.ebs is not None:
             _assert_storage_available(spec.ebs, exclude=_sandbox_name(alias))
         platform.update_env(_sandbox_name(alias), _sandbox_s3_env(alias))
+        if database_enabled():
+            access = _database_access(record)
+            if access is None:
+                raise RuntimeError("database gateway access is unavailable")
+            platform.configure_database_proxy(
+                _sandbox_name(alias),
+                access.proxy(),
+                access.environment(),
+            )
         if os.getenv("GVISOR_APP_CHECKPOINT_RESTORE", "false").lower() == "true" and platform.latest_checkpoint(
             _sandbox_name(alias)
         ):

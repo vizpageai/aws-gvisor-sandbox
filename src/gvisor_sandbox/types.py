@@ -132,6 +132,35 @@ class ComputeResources:
 
 
 @dataclass(frozen=True)
+class SecretEnvVar:
+    """Reference one Kubernetes Secret key without persisting its value in a sandbox spec."""
+
+    secret_name: str
+    key: str
+    optional: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.secret_name or not self.key:
+            raise ValueError("secret_name and key are required")
+
+
+@dataclass(frozen=True)
+class DatabaseProxy:
+    """Passwordless loopback proxy backed by a sidecar-only mTLS identity."""
+
+    image: str
+    upstream_host: str
+    tls_secret_name: str
+    upstream_port: int = 5432
+
+    def __post_init__(self) -> None:
+        if not self.image or not self.upstream_host or not self.tls_secret_name:
+            raise ValueError("database proxy image, upstream host, and TLS secret are required")
+        if not 1 <= self.upstream_port <= 65535:
+            raise ValueError("database proxy upstream port must be valid")
+
+
+@dataclass(frozen=True)
 class SandboxSpec:
     """Portable definition for a reusable sandbox or Kubernetes job."""
 
@@ -143,6 +172,8 @@ class SandboxSpec:
     node_selector: dict[str, str] = field(default_factory=dict)
     service_account_name: str | None = None
     env: dict[str, str] = field(default_factory=dict)
+    secret_env: dict[str, SecretEnvVar] = field(default_factory=dict)
+    database_proxy: DatabaseProxy | None = None
     labels: dict[str, str] = field(default_factory=dict)
     s3: S3ObjectStorage | None = None
     ebs: EBSBlockStorage | None = None

@@ -328,6 +328,85 @@ variable "chatgpt_user_table_name" {
   default     = "gvisor-chatgpt-users"
 }
 
+variable "enable_aurora_tenant_databases" {
+  description = "Create an encrypted Aurora PostgreSQL Serverless v2 cell and provision one logical database per ChatGPT tenant."
+  type        = bool
+  default     = false
+
+  validation {
+    condition     = !var.enable_aurora_tenant_databases || var.enable_chatgpt_multi_tenancy
+    error_message = "enable_aurora_tenant_databases requires enable_chatgpt_multi_tenancy."
+  }
+}
+
+variable "aurora_postgresql_engine_version" {
+  description = "Pinned Aurora PostgreSQL 16 engine version. Update this deliberately with the parameter-group family; never rely on the changing AWS default."
+  type        = string
+  default     = "16.14"
+  nullable    = false
+
+  validation {
+    condition     = startswith(var.aurora_postgresql_engine_version, "16.")
+    error_message = "aurora_postgresql_engine_version must be a PostgreSQL 16 release."
+  }
+}
+
+variable "aurora_serverless_min_acu" {
+  description = "Minimum ACUs for each Aurora Serverless v2 writer or reader. Keep nonzero when using persistent pooled connections."
+  type        = number
+  default     = 0.5
+
+  validation {
+    condition     = var.aurora_serverless_min_acu >= 0 && var.aurora_serverless_min_acu <= 256
+    error_message = "aurora_serverless_min_acu must be between 0 and 256."
+  }
+}
+
+variable "aurora_serverless_max_acu" {
+  description = "Maximum ACUs for each Aurora Serverless v2 writer or reader."
+  type        = number
+  default     = 8
+
+  validation {
+    condition     = var.aurora_serverless_max_acu >= 1 && var.aurora_serverless_max_acu <= 256 && var.aurora_serverless_max_acu >= var.aurora_serverless_min_acu
+    error_message = "aurora_serverless_max_acu must be 1-256 and not less than the minimum."
+  }
+}
+
+variable "aurora_serverless_reader_count" {
+  description = "Cross-AZ Aurora Serverless v2 readers used as failover targets. Use one or more for production."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.aurora_serverless_reader_count >= 0 && var.aurora_serverless_reader_count <= 2
+    error_message = "aurora_serverless_reader_count must be between 0 and 2."
+  }
+}
+
+variable "aurora_backup_retention_days" {
+  description = "Aurora point-in-time recovery retention period."
+  type        = number
+  default     = 14
+
+  validation {
+    condition     = var.aurora_backup_retention_days >= 7 && var.aurora_backup_retention_days <= 35
+    error_message = "aurora_backup_retention_days must be between 7 and 35."
+  }
+}
+
+variable "aurora_deletion_protection" {
+  description = "Protect the tenant Aurora cluster from accidental deletion."
+  type        = bool
+  default     = true
+}
+
+variable "aurora_performance_insights_enabled" {
+  description = "Enable Performance Insights. AWS recommends a higher minimum ACU when this is enabled."
+  type        = bool
+  default     = false
+}
+
 variable "enable_ebs_csi" {
   description = "Install the AWS EBS CSI driver add-on and create a gp3 StorageClass for sandbox block storage."
   type        = bool

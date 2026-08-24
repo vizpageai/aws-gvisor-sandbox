@@ -19,6 +19,7 @@ from .types import (
     GPU,
     CommandResult,
     ComputeResources,
+    DatabaseProxy,
     EBSBlockStorage,
     RunResult,
     RuntimeMode,
@@ -26,6 +27,7 @@ from .types import (
     SandboxSpec,
     SandboxStatus,
     SchedulingError,
+    SecretEnvVar,
     SecurityProfile,
     TerminalStatus,
 )
@@ -150,6 +152,8 @@ class SandboxPlatform:
             if item.value is not None
         }
         current_env.update(values)
+        env_items = [{"name": key, "value": value} for key, value in sorted(current_env.items())]
+        env_items.extend(self._secret_env_payload(spec.secret_env))
         body = {
             "metadata": {"annotations": annotations},
             "spec": {
@@ -158,7 +162,7 @@ class SandboxPlatform:
                         "containers": [
                             {
                                 "name": "sandbox",
-                                "env": [{"name": key, "value": value} for key, value in sorted(current_env.items())],
+                                "env": env_items,
                             }
                         ]
                     }
@@ -166,6 +170,79 @@ class SandboxPlatform:
             },
         }
         apps.patch_namespaced_deployment(name, self.namespace, body)
+        return SandboxHandle(self, name)
+
+    def update_secret_env(self, name: str, values: Mapping[str, SecretEnvVar]) -> SandboxHandle:
+        """Attach durable Kubernetes Secret references without reading or copying their values."""
+
+        name = self._validate_name(name)
+        apps = self._apps_api()
+        deployment = apps.read_namespaced_deployment(name, self.namespace)
+        annotations = dict(deployment.metadata.annotations or {})
+        spec = self._stored_spec(annotations)
+        spec.secret_env.update(values)
+        annotations[SPEC_ANNOTATION] = json.dumps(self._spec_payload(spec), separators=(",", ":"))
+        literal_env = {
+            item.name: item.value
+            for item in (deployment.spec.template.spec.containers[0].env or [])
+            if item.value is not None
+        }
+        env_items = [{"name": key, "value": value} for key, value in sorted(literal_env.items())]
+        env_items.extend(self._secret_env_payload(spec.secret_env))
+        apps.patch_namespaced_deployment(
+            name,
+            self.namespace,
+            {
+                "metadata": {"annotations": annotations},
+                "spec": {
+                    "template": {
+                        "spec": {"containers": [{"name": "sandbox", "env": env_items}]}
+                    }
+                },
+            },
+        )
+        return SandboxHandle(self, name)
+
+    def configure_database_proxy(
+        self,
+        name: str,
+        proxy: DatabaseProxy,
+        env: Mapping[str, str],
+        *,
+        legacy_secret_names: builtins.set[str] | None = None,
+    ) -> SandboxHandle:
+        """Atomically remove database passwords and install the mTLS sidecar path."""
+
+        name = self._validate_name(name)
+        apps = self._apps_api()
+        deployment = apps.read_namespaced_deployment(name, self.namespace)
+        stored = self._stored_spec(dict(deployment.metadata.annotations or {}))
+        updated_env = dict(stored.env)
+        updated_env.update(env)
+        blocked = legacy_secret_names or {
+            "DATABASE_URL",
+            "PGHOST",
+            "PGPORT",
+            "PGDATABASE",
+            "PGUSER",
+            "PGPASSWORD",
+            "PGSSLMODE",
+        }
+        updated_secrets = {key: value for key, value in stored.secret_env.items() if key not in blocked}
+        spec = replace(
+            stored,
+            env=updated_env,
+            secret_env=updated_secrets,
+            database_proxy=proxy,
+        )
+        rendered = self._deployment(name, spec, replicas=deployment.spec.replicas or 0)
+        # A strategic-merge patch merges container environment entries by name.
+        # That can retain a legacy valueFrom next to the new passwordless value,
+        # producing either an invalid pod template or an accidental secret mount.
+        # Replace the complete managed Deployment with optimistic concurrency so
+        # removed credential references are guaranteed to be absent atomically.
+        rendered.metadata.resource_version = deployment.metadata.resource_version
+        apps.replace_namespaced_deployment(name, self.namespace, rendered)
         return SandboxHandle(self, name)
 
     def storage_consumers(
@@ -553,7 +630,22 @@ class SandboxPlatform:
             name="sandbox",
             image=spec.image,
             command=command or ["sh", "-lc", "trap 'exit 0' TERM INT; while true; do sleep 3600; done"],
-            env=[client.V1EnvVar(name=key, value=value) for key, value in sorted(env.items())],
+            env=[
+                *[client.V1EnvVar(name=key, value=value) for key, value in sorted(env.items())],
+                *[
+                    client.V1EnvVar(
+                        name=name,
+                        value_from=client.V1EnvVarSource(
+                            secret_key_ref=client.V1SecretKeySelector(
+                                name=reference.secret_name,
+                                key=reference.key,
+                                optional=reference.optional,
+                            )
+                        ),
+                    )
+                    for name, reference in sorted(spec.secret_env.items())
+                ],
+            ],
             resources=client.V1ResourceRequirements(requests=requests, limits=limits or None),
             volume_mounts=mounts or None,
             working_dir=spec.working_dir or (spec.ebs.mount_path if spec.ebs else None),
@@ -565,6 +657,57 @@ class SandboxPlatform:
                 ),
             ),
         )
+        containers = [container]
+        if spec.database_proxy is not None:
+            proxy = spec.database_proxy
+            proxy_mount = "/var/run/gvisor-database-tls"
+            volumes.append(
+                client.V1Volume(
+                    name="database-proxy-tls",
+                    secret=client.V1SecretVolumeSource(
+                        secret_name=proxy.tls_secret_name,
+                        # This volume is mounted only in the sidecar's mount namespace.
+                        # World-readable mode lets the fixed non-root UID read it without
+                        # changing the sandbox container's filesystem group.
+                        default_mode=0o444,
+                    ),
+                )
+            )
+            containers.append(
+                client.V1Container(
+                    name="database-sidecar",
+                    image=proxy.image,
+                    command=["/usr/bin/socat"],
+                    args=[
+                        "TCP4-LISTEN:5432,bind=127.0.0.1,fork,reuseaddr",
+                        (
+                            f"OPENSSL:{proxy.upstream_host}:{proxy.upstream_port},verify=1,"
+                            f"cafile={proxy_mount}/ca.crt,cert={proxy_mount}/client.crt,"
+                            f"key={proxy_mount}/client.key,snihost={proxy.upstream_host},"
+                            f"cn={proxy.upstream_host},min-version=TLS1.3"
+                        ),
+                    ],
+                    resources=client.V1ResourceRequirements(
+                        requests={"cpu": "25m", "memory": "32Mi"},
+                        limits={"cpu": "200m", "memory": "128Mi"},
+                    ),
+                    volume_mounts=[
+                        client.V1VolumeMount(
+                            name="database-proxy-tls",
+                            mount_path=proxy_mount,
+                            read_only=True,
+                        )
+                    ],
+                    security_context=client.V1SecurityContext(
+                        allow_privilege_escalation=False,
+                        capabilities=client.V1Capabilities(drop=["ALL"]),
+                        read_only_root_filesystem=True,
+                        run_as_non_root=True,
+                        run_as_user=65532,
+                        run_as_group=65532,
+                    ),
+                )
+            )
         return client.V1PodSpec(
             automount_service_account_token=False,
             enable_service_links=False,
@@ -572,7 +715,7 @@ class SandboxPlatform:
             runtime_class_name=self._runtime_class(spec),
             node_selector=self._node_selector(spec) or None,
             service_account_name=self._service_account(spec),
-            containers=[container],
+            containers=containers,
             init_containers=init_containers,
             tolerations=tolerations,
             volumes=volumes or None,
@@ -731,6 +874,22 @@ class SandboxPlatform:
         return payload
 
     @staticmethod
+    def _secret_env_payload(secret_env: Mapping[str, SecretEnvVar]) -> builtins.list[dict]:
+        return [
+            {
+                "name": name,
+                "valueFrom": {
+                    "secretKeyRef": {
+                        "name": reference.secret_name,
+                        "key": reference.key,
+                        "optional": reference.optional,
+                    }
+                },
+            }
+            for name, reference in sorted(secret_env.items())
+        ]
+
+    @staticmethod
     def _stored_spec(annotations: Mapping[str, str]) -> SandboxSpec:
         raw = json.loads(annotations[SPEC_ANNOTATION])
         raw["resources"] = ComputeResources(**raw.pop("resources"))
@@ -740,6 +899,11 @@ class SandboxPlatform:
             raw["s3"] = S3ObjectStorage(**raw["s3"])
         if raw.get("ebs"):
             raw["ebs"] = EBSBlockStorage(**raw["ebs"])
+        if raw.get("database_proxy"):
+            raw["database_proxy"] = DatabaseProxy(**raw["database_proxy"])
+        raw["secret_env"] = {
+            name: SecretEnvVar(**reference) for name, reference in raw.get("secret_env", {}).items()
+        }
         return SandboxSpec(**raw)
 
     @staticmethod

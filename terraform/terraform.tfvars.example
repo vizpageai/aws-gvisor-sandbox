@@ -44,3 +44,13 @@ sandbox_service_account_name  = "gvisor-sandbox"
 tags = {
   Environment = "dev"
 }
+
+# Multi-tenant PostgreSQL (production defaults keep one cross-AZ failover reader).
+enable_chatgpt_multi_tenancy      = false
+enable_aurora_tenant_databases    = false
+aurora_postgresql_engine_version  = "16.14"
+aurora_serverless_min_acu         = 0.5
+aurora_serverless_max_acu         = 8
+aurora_serverless_reader_count    = 1
+aurora_backup_retention_days      = 14
+aurora_deletion_protection        = true

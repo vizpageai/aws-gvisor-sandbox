@@ -15,7 +15,7 @@ metadata:
 rules:
 - apiGroups: ["apps"]
   resources: ["deployments"]
-  verbs: ["create", "get", "list", "patch", "delete"]
+  verbs: ["create", "get", "list", "patch", "update", "delete"]
 - apiGroups: ["apps"]
   resources: ["deployments/scale"]
   verbs: ["get", "patch"]
@@ -49,19 +49,25 @@ rules:
   resources: ["namespaces"]
   verbs: ["create", "get", "patch"]
 - apiGroups: [""]
-  resources: ["pods", "pods/log", "persistentvolumeclaims", "events", "serviceaccounts", "resourcequotas", "limitranges", "configmaps"]
+  resources: ["pods", "pods/log", "persistentvolumeclaims", "events", "serviceaccounts", "resourcequotas", "limitranges", "configmaps", "services"]
   verbs: ["create", "get", "list", "watch", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["create", "get", "patch", "delete"]
 - apiGroups: [""]
   resources: ["pods/exec"]
   verbs: ["create", "get"]
 - apiGroups: ["apps"]
   resources: ["deployments"]
-  verbs: ["create", "get", "list", "patch", "delete"]
+  verbs: ["create", "get", "list", "patch", "update", "delete"]
 - apiGroups: ["apps"]
   resources: ["deployments/scale"]
   verbs: ["get", "patch"]
 - apiGroups: ["networking.k8s.io"]
   resources: ["networkpolicies"]
+  verbs: ["create", "get", "list", "patch", "delete"]
+- apiGroups: ["policy"]
+  resources: ["poddisruptionbudgets"]
   verbs: ["create", "get", "list", "patch", "delete"]
 - apiGroups: ["sandbox.gvisor.dev"]
   resources: ["sandboxcheckpoints"]
@@ -100,7 +106,7 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:8656d44081d128a55026456c84ba13356e7f283df14d9071ec4b9dd927e1c030
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:7f8dd2a3b7fc8e6dafef139085a5fb5891946a0b99bfa6d1272c007bf006a91f
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
@@ -116,6 +122,37 @@ spec:
           value: gvisor-chatgpt-artifacts-045064753427-us-east-1
         - name: GVISOR_APP_USER_TABLE
           value: gvisor-chatgpt-users
+        # Aurora tenant databases are provisioned by the trusted MCP controller.
+        - name: GVISOR_APP_DATABASE_ENABLED
+          value: "true"
+        - name: GVISOR_APP_DATABASE_HOST
+          value: gvisor-eks-tenant-postgres.cluster-c0twaqq28so5.us-east-1.rds.amazonaws.com
+        - name: GVISOR_APP_DATABASE_PORT
+          value: "5432"
+        - name: GVISOR_APP_DATABASE_CELL_ID
+          value: primary
+        - name: GVISOR_APP_DATABASE_ADMIN_SECRET_ARN
+          value: arn:aws:secretsmanager:us-east-1:045064753427:secret:rds!cluster-6a71523e-46dc-4238-b510-5ca86195bf69-Fk7Vmg
+        - name: GVISOR_APP_DATABASE_SECRET_KMS_KEY_ID
+          value: arn:aws:kms:us-east-1:045064753427:key/ca262680-9ab4-421f-8dc3-8ebc3c9093d0
+        - name: GVISOR_APP_DATABASE_SECRET_PREFIX
+          value: gvisor-eks/tenants
+        - name: GVISOR_APP_DATABASE_VPC_CIDR
+          value: 10.42.0.0/16
+        - name: GVISOR_APP_DATABASE_GATEWAY_ENABLED
+          value: "true"
+        - name: GVISOR_APP_DATABASE_GATEWAY_NAMESPACE
+          value: gvisor-database-gateway
+        - name: GVISOR_APP_DATABASE_GATEWAY_IMAGE
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-database-gateway@sha256:9da8b190b0e587f13ba28fd5322a14b7e3d646f5a890329e9fe8db619fa3edd7
+        - name: GVISOR_APP_DATABASE_GATEWAY_REPLICAS
+          value: "2"
+        - name: GVISOR_APP_DATABASE_GATEWAY_MAX_CLIENTS
+          value: "50"
+        - name: GVISOR_APP_DATABASE_GATEWAY_POOL_SIZE
+          value: "10"
+        - name: GVISOR_APP_DATABASE_ROLE_CONNECTION_LIMIT
+          value: "25"
         - name: GVISOR_APP_DEFAULT_EBS_GIB
           value: "8"
         - name: GVISOR_APP_TENANT_MAX_VOLUMES
@@ -160,7 +197,7 @@ spec:
         - name: GVISOR_APP_CHECKPOINT_RESTORE
           value: "true"
         - name: GVISOR_APP_CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:8656d44081d128a55026456c84ba13356e7f283df14d9071ec4b9dd927e1c030
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:7f8dd2a3b7fc8e6dafef139085a5fb5891946a0b99bfa6d1272c007bf006a91f
         - name: GVISOR_APP_READ_SCOPE
           value: https://sandbox.vizpageai.com/mcp/read
         - name: GVISOR_APP_WRITE_SCOPE

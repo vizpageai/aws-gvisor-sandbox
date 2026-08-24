@@ -32,6 +32,7 @@ data "aws_iam_policy_document" "chatgpt_user_registry" {
       "dynamodb:DescribeTable",
       "dynamodb:GetItem",
       "dynamodb:PutItem",
+      "dynamodb:UpdateItem",
     ]
     resources = [aws_dynamodb_table.chatgpt_users[0].arn]
   }

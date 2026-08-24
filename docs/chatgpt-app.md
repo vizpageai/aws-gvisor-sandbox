@@ -113,6 +113,10 @@ do not reuse its service account in sandbox pods. Attach an IRSA role limited
 to the registry table and configured artifact/site buckets. Sandbox pods have
 service-account token automount disabled and receive no AWS credentials.
 
+To provision one isolated Aurora PostgreSQL Serverless v2 database per registered tenant, follow
+[`tenant-databases.md`](tenant-databases.md). Database provisioning reuses the same opaque tenant ID as Kubernetes,
+EBS, S3, and checkpoints; no user-supplied tenant identifier is trusted.
+
 Production uses the `gvisor-gp3-encrypted` EBS CSI StorageClass. This is required
 for Codex because its refreshable login cache lives under `/workspace/.codex`.
 Existing unencrypted PVCs are not converted automatically. Registration creates

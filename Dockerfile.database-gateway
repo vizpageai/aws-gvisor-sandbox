@@ -1,0 +1,50 @@
+FROM alpine@sha256:14358309a308569c32bdc37e2e0e9694be33a9d99e68afb0f5ff33cc1f695dce AS builder
+
+ARG PGBOUNCER_VERSION=1.25.2
+ARG PGBOUNCER_SHA256=924ad35113fd0a71c8e2dbe85b5d03445532e2b7b37a9f8a48983beea238b332
+ARG RDS_CA_SHA256=e5bb2084ccf45087bda1c9bffdea0eb15ee67f0b91646106e466714f9de3c7e3
+
+RUN apk add --no-cache \
+      build-base \
+      c-ares-dev \
+      ca-certificates \
+      curl \
+      libevent-dev \
+      openssl-dev \
+      pkgconf \
+    && curl --fail --location --retry 3 \
+      --output /tmp/pgbouncer.tar.gz \
+      "https://www.pgbouncer.org/downloads/files/${PGBOUNCER_VERSION}/pgbouncer-${PGBOUNCER_VERSION}.tar.gz" \
+    && echo "${PGBOUNCER_SHA256}  /tmp/pgbouncer.tar.gz" | sha256sum -c - \
+    && mkdir /tmp/pgbouncer \
+    && tar -xzf /tmp/pgbouncer.tar.gz --strip-components=1 -C /tmp/pgbouncer \
+    && cd /tmp/pgbouncer \
+    && ./configure --prefix=/usr/local --with-cares --with-openssl \
+    && make -j2 pgbouncer \
+    && install -D -m 0755 pgbouncer /usr/local/bin/pgbouncer \
+    && curl --fail --location --retry 3 \
+      --output /tmp/aws-rds-global-bundle.pem \
+      https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
+    && echo "${RDS_CA_SHA256}  /tmp/aws-rds-global-bundle.pem" | sha256sum -c -
+
+FROM alpine@sha256:14358309a308569c32bdc37e2e0e9694be33a9d99e68afb0f5ff33cc1f695dce
+
+RUN apk add --no-cache \
+      c-ares \
+      ca-certificates \
+      libevent \
+      openssl \
+      socat \
+      tini \
+    && addgroup -g 65532 -S gateway \
+    && adduser -u 65532 -S -D -H -G gateway gateway \
+    && mkdir -p /etc/pgbouncer /var/run/gateway-tls \
+    && chown -R 65532:65532 /etc/pgbouncer /var/run/gateway-tls
+
+COPY --from=builder /usr/local/bin/pgbouncer /usr/local/bin/pgbouncer
+COPY --from=builder /tmp/aws-rds-global-bundle.pem /etc/ssl/certs/aws-rds-global-bundle.pem
+
+USER 65532:65532
+WORKDIR /tmp
+EXPOSE 5432
+ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/pgbouncer"]

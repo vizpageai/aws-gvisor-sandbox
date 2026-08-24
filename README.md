@@ -114,6 +114,8 @@ gvisor-sandbox exec gpu-agent -- `
   gVisor execution with persistent EBS and S3 artifacts.
 - [Checkpoint/restore](docs/checkpoint-restore.md): feature-gated process
   checkpoints, EBS snapshots, Spot recovery, and the upstream shim status.
+- [Tenant PostgreSQL databases](docs/tenant-databases.md): Aurora Serverless v2,
+  passwordless per-tenant provisioning, mTLS gateways, and sandbox integration.
 
 ## Install only the client
 
@@ -143,8 +145,9 @@ Version 0.8.0 is a release candidate. Local lint, typing, tests, Terraform
 validation, and package checks are automated. Maintainers must run the AWS
 acceptance test in a clean or explicitly approved test account before each
 release. The ChatGPT app provisions per-user namespaces, quotas, network
-policies, encrypted EBS, and S3 prefixes. AWS account or cluster isolation is
-still required when a shared cluster is not an acceptable trust boundary.
+policies, encrypted EBS, S3 prefixes, and optional isolated Aurora PostgreSQL
+databases. AWS account or cluster isolation is still required when a shared
+cluster is not an acceptable trust boundary.
 
 ## License
 

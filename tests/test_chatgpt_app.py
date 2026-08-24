@@ -152,6 +152,64 @@ class ChatGptAppTests(unittest.TestCase):
         self.assertEqual(dns_peers[1].ip_block.cidr, "172.20.0.10/32")
         self.assertEqual(policy.spec.ingress, [])
 
+    def test_tenant_policy_allows_only_own_trusted_database_gateway(self) -> None:
+        core = MagicMock()
+        apps = MagicMock()
+        apps.list_namespaced_deployment.return_value.items = []
+        networking = MagicMock()
+        policy_api = MagicMock()
+        database_result = MagicMock(
+            tenant_id="a" * 24,
+            database_name=f"tenant_{'a' * 24}",
+            role_name=f"tenant_{'a' * 24}",
+            secret_arn="arn:secret",
+            url=f"postgresql://user:password@database.internal:5432/tenant_{'a' * 24}",
+        )
+        with (
+            patch.object(
+                server,
+                "_tenant_record",
+                return_value={"identity_hash": "i", "tenant_id": "a" * 24, "namespace": f"tenant-{'a' * 24}"},
+            ),
+            patch.object(server, "_ensure_user_storage"),
+            patch.object(server, "_ensure_tenant_database", return_value=database_result),
+            patch.object(
+                server,
+                "reconcile_database_gateway",
+                return_value=MagicMock(environment=MagicMock(return_value={}), proxy=MagicMock(return_value=MagicMock())),
+            ),
+            patch.object(server, "_platform"),
+            patch("kubernetes.config.load_kube_config"),
+            patch("kubernetes.client.CoreV1Api", return_value=core),
+            patch("kubernetes.client.AppsV1Api", return_value=apps),
+            patch("kubernetes.client.NetworkingV1Api", return_value=networking),
+            patch("kubernetes.client.PolicyV1Api", return_value=policy_api),
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_DATABASE_ENABLED": "true",
+                    "GVISOR_APP_DATABASE_GATEWAY_ENABLED": "true",
+                    "GVISOR_APP_DATABASE_GATEWAY_IMAGE": "gateway@sha256:test",
+                    "GVISOR_APP_DATABASE_VPC_CIDR": "10.42.0.0/16",
+                },
+                clear=True,
+            ),
+        ):
+            server._ensure_tenant_resources()
+
+        policy = networking.create_namespaced_network_policy.call_args.args[1]
+        database_rule = policy.spec.egress[-1]
+        peer = database_rule.to[0]
+        self.assertEqual(
+            peer.namespace_selector.match_labels["kubernetes.io/metadata.name"],
+            "gvisor-database-gateway",
+        )
+        self.assertEqual(peer.pod_selector.match_labels["gvisor-sandbox/tenant"], "a" * 24)
+        self.assertEqual(database_rule.ports[0].port, 5432)
+        core.delete_namespaced_secret.assert_called_once_with(
+            "tenant-postgres", f"tenant-{'a' * 24}"
+        )
+
     @patch("gvisor_chatgpt_app.server.get_access_token")
     def test_sandbox_storage_environment_contains_no_aws_credentials(self, get_token) -> None:
         get_token.return_value = self.token

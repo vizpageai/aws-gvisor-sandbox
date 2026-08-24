@@ -573,7 +573,7 @@ class CheckpointController:
         reservation = self._reserve_restore_node(staged["nodeName"]) if cross_az else None
         migration = None
         try:
-            if cross_az:
+            if cross_az and destination_zone is not None:
                 snapshot_id = annotations.get(f"{LATEST_PREFIX}ebsSnapshotId", "")
                 migration = self._migrate_workspace(
                     deployment,

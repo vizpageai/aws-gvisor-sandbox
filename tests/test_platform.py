@@ -8,11 +8,13 @@ from unittest.mock import MagicMock, patch
 from gvisor_sandbox import (
     GPU,
     CommandResult,
+    DatabaseProxy,
     EBSBlockStorage,
     RuntimeMode,
     S3ObjectStorage,
     SandboxPlatform,
     SandboxSpec,
+    SecretEnvVar,
     SecurityProfile,
     UnsupportedConfiguration,
 )
@@ -144,10 +146,56 @@ class PlatformResourceTests(unittest.TestCase):
             s3=S3ObjectStorage.from_uri("s3://bucket/prefix"),
             ebs=EBSBlockStorage(size_gib=12),
             env={"AGENT": "1"},
+            secret_env={"DATABASE_URL": SecretEnvVar("tenant-postgres", "database-url")},
+            database_proxy=DatabaseProxy(
+                image="gateway@sha256:test",
+                upstream_host="tenant.gateway.svc.cluster.local",
+                tls_secret_name="gateway-client-tls",
+            ),
         )
         restored = self.platform._stored_spec(self.platform._annotations(original))
         self.assertEqual(restored, original)
         self.assertEqual(restored.security_profile, SecurityProfile.DEVELOPER)
+
+    def test_secret_environment_uses_value_from_and_never_stores_secret_value(self) -> None:
+        spec = SandboxSpec(
+            secret_env={"DATABASE_URL": SecretEnvVar("tenant-postgres", "database-url")}
+        )
+        deployment = self.platform._deployment("database-agent", spec, replicas=1)
+        item = next(item for item in deployment.spec.template.spec.containers[0].env if item.name == "DATABASE_URL")
+        self.assertIsNone(item.value)
+        self.assertEqual(item.value_from.secret_key_ref.name, "tenant-postgres")
+        annotation = deployment.metadata.annotations["sandbox.platform/spec"]
+        self.assertIn("tenant-postgres", annotation)
+        self.assertNotIn("postgresql://", annotation)
+
+    def test_database_proxy_is_sidecar_only_and_passwordless(self) -> None:
+        spec = SandboxSpec(
+            env={
+                "PGHOST": "127.0.0.1",
+                "PGDATABASE": "sandbox",
+                "PGUSER": "sandbox",
+            },
+            database_proxy=DatabaseProxy(
+                image="gateway@sha256:test",
+                upstream_host="tenant.gateway.svc.cluster.local",
+                tls_secret_name="gateway-client-tls",
+            ),
+        )
+        deployment = self.platform._deployment("database-agent", spec, replicas=1)
+        pod = deployment.spec.template.spec
+        self.assertFalse(pod.automount_service_account_token)
+        self.assertEqual([container.name for container in pod.containers], ["sandbox", "database-sidecar"])
+        sandbox, sidecar = pod.containers
+        self.assertFalse(sandbox.volume_mounts)
+        self.assertEqual(sidecar.volume_mounts[0].name, "database-proxy-tls")
+        self.assertIn("OPENSSL:tenant.gateway.svc.cluster.local:5432", sidecar.args[1])
+        self.assertIn("snihost=tenant.gateway.svc.cluster.local", sidecar.args[1])
+        self.assertIn("cn=tenant.gateway.svc.cluster.local", sidecar.args[1])
+        self.assertNotIn("servername=", sidecar.args[1])
+        env = {item.name: item.value for item in sandbox.env}
+        self.assertNotIn("PGPASSWORD", env)
+        self.assertNotIn("DATABASE_URL", env)
 
     def test_update_env_persists_spec_and_rolls_pod_template(self) -> None:
         deployment = self.platform._deployment("stored-agent", SandboxSpec(env={"OLD": "1"}), replicas=0)

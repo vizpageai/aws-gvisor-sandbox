@@ -82,3 +82,39 @@ output "chatgpt_user_table_name" {
   description = "DynamoDB table storing opaque OAuth-to-tenant registrations."
   value       = var.enable_chatgpt_multi_tenancy ? aws_dynamodb_table.chatgpt_users[0].name : null
 }
+
+output "aurora_tenant_database_endpoint" {
+  description = "Private writer endpoint for tenant PostgreSQL databases."
+  value       = var.enable_aurora_tenant_databases ? aws_rds_cluster.tenant_database[0].endpoint : null
+}
+
+output "aurora_tenant_database_admin_secret_arn" {
+  description = "Secrets Manager ARN for the Aurora administrator used only by the trusted tenant provisioner."
+  value       = var.enable_aurora_tenant_databases ? aws_rds_cluster.tenant_database[0].master_user_secret[0].secret_arn : null
+  sensitive   = true
+}
+
+output "aurora_tenant_database_kms_key_arn" {
+  description = "KMS key used for tenant PostgreSQL data and credentials."
+  value       = var.enable_aurora_tenant_databases ? aws_kms_key.tenant_database[0].arn : null
+}
+
+output "aurora_tenant_database_secret_prefix" {
+  description = "Secrets Manager name prefix for restricted tenant database credentials."
+  value       = var.enable_aurora_tenant_databases ? local.tenant_database_secret_prefix : null
+}
+
+output "database_gateway_ecr_repository_url" {
+  description = "Immutable ECR repository for the trusted PgBouncer gateway and mTLS sidecar image."
+  value       = var.enable_aurora_tenant_databases ? aws_ecr_repository.database_gateway[0].repository_url : null
+}
+
+output "database_gateway_namespace" {
+  description = "Trusted Fargate namespace used by tenant-pinned PostgreSQL gateways."
+  value       = var.enable_aurora_tenant_databases ? local.database_gateway_namespace : null
+}
+
+output "vpc_cidr" {
+  description = "VPC CIDR used by tenant NetworkPolicies for database-only private egress."
+  value       = module.vpc.vpc_cidr_block
+}
