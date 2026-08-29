@@ -83,6 +83,11 @@ output "chatgpt_user_table_name" {
   value       = var.enable_chatgpt_multi_tenancy ? aws_dynamodb_table.chatgpt_users[0].name : null
 }
 
+output "sandbox_automation_table_name" {
+  description = "DynamoDB source of truth for tenant virtual schedules and controllers."
+  value       = var.enable_sandbox_automation ? aws_dynamodb_table.sandbox_automations[0].name : null
+}
+
 output "aurora_tenant_database_endpoint" {
   description = "Private writer endpoint for tenant PostgreSQL databases."
   value       = var.enable_aurora_tenant_databases ? aws_rds_cluster.tenant_database[0].endpoint : null

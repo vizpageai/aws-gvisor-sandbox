@@ -122,13 +122,19 @@ class EBSBlockStorage:
 
 @dataclass(frozen=True)
 class ComputeResources:
-    """CPU, memory, and ephemeral disk requests and limits."""
+    """Fixed CPU, memory, and ephemeral disk reservations for a sandbox.
+
+    Requests and limits are deliberately identical so every sandbox pod is in
+    the Guaranteed QoS class. Kubernetes derives a Burstable container's
+    ``oom_score_adj`` from the node's memory capacity, which differs between
+    instance types; gVisor compares the OCI ``Process`` spec exactly when
+    restoring a checkpoint, so a Burstable sandbox could not be restored onto a
+    different instance type. Guaranteed pods get a constant ``-997`` instead.
+    """
 
     cpu: str = "500m"
-    memory: str = "1Gi"
+    memory: str = "2Gi"
     ephemeral_storage: str | None = "4Gi"
-    cpu_limit: str | None = "2"
-    memory_limit: str | None = "2Gi"
 
 
 @dataclass(frozen=True)

@@ -64,6 +64,12 @@ checkpoint_criu_bundle_sha256        = "BUNDLE_SHA256_FROM_BUILD"
 chatgpt_artifact_bucket_name         = "YOUR-CHECKPOINT-BUCKET"
 ```
 
+The Karpenter node label used for restore compatibility includes a digest of
+both reviewed shim and `runsc` SHA-256 values. A checkpoint therefore only
+schedules onto nodes bootstrapped with the exact patched runtime that created
+it, even when several platform revisions share the same upstream gVisor
+release.
+
 Checkpoint-enabled node bootstrap installs the complete checksum-pinned CRIU
 3.16.1 dependency bundle from private S3, without waiting for APT mirrors. It
 forwards only the portable CPU feature annotation plus
@@ -158,11 +164,27 @@ memory image. The reservation is removed after success or failure. The source
 taint prevents a helper or restored pod from returning to the interrupted node
 without using hostname affinity that would block Karpenter provisioning. CPU
 NodePools and each GPU NodePool allow both `spot` and `on-demand`. New sandboxes
-prefer Spot. Restore staging explicitly requests On-Demand capacity so Spot
-quota exhaustion and Karpenter's negative-offering cache cannot repeatedly
-delay recovery after an interruption. Disruption budgets permit one worker
-replacement at a time, and GPU pools allow a temporary second node during
-recovery.
+and restore staging prefer diversified Spot offerings and allow Karpenter to
+fall back to On-Demand when compatible Spot capacity is unavailable.
+Disruption budgets permit one worker replacement at a time, and GPU pools allow
+a temporary second node during recovery.
+
+The interruption taint is not a permanent terminal state. Rebalance
+recommendations can leave an EC2 Spot instance running indefinitely, so after
+the sandbox and trusted checkpoint helpers leave, the controller deletes the
+Karpenter-owned Node. Karpenter's finalizer drains remaining platform pods and
+terminates the backing instance. This prevents stale taints from consuming all
+otherwise-warm capacity and forcing every later sandbox through a cold node
+launch. `CHECKPOINT_SPOT_RETIRE_GRACE_SECONDS` provides a short handoff window.
+
+For latency-sensitive CPU creation, `gvisor_warm_pool_replicas` maintains a
+low-priority cache workload with immutable sandbox images already present. The
+warm pod can be preempted by normal sandboxes, and CPU sandbox scheduling only
+prefers its node, so placement still falls back to ordinary Karpenter capacity.
+Set `gvisor_warm_pool_zone` to the default workspace AZ to avoid a zonal EBS
+mismatch on the common path. `gvisor_warm_pool_instance_types` keeps the
+latency-sensitive worker on current-generation CPU shapes while the general
+NodePool retains broader Spot diversity for cold or overflow capacity.
 
 Both CPU and GPU NodePools must publish `runtime.gvisor.dev/enabled=true`;
 the `gvisor` and `gvisor-nvproxy` RuntimeClasses inject that selector. Omitting

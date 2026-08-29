@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 from gvisor_sandbox import (
     GPU,
     CommandResult,
+    ComputeResources,
     DatabaseProxy,
     EBSBlockStorage,
     RuntimeMode,
@@ -20,12 +21,42 @@ from gvisor_sandbox import (
 )
 from gvisor_sandbox.cli import _key_values
 from gvisor_sandbox.client import GvisorSandbox
-from gvisor_sandbox.platform import SandboxHandle
+from gvisor_sandbox.platform import (
+    PROCESS_SUPERVISOR_ANNOTATION,
+    PROCESS_SUPERVISOR_ROOT,
+    PROCESS_SUPERVISOR_VERSION,
+    SandboxHandle,
+)
 
 
 class PlatformResourceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.platform = SandboxPlatform(namespace="sandboxes")
+
+    def test_every_container_is_guaranteed_qos(self) -> None:
+        # Burstable containers get an oom_score_adj derived from the node's
+        # memory capacity, which differs across instance types and makes a
+        # gVisor checkpoint unrestorable elsewhere. Requests must equal limits
+        # for cpu and memory on every container, sidecars included.
+        spec = SandboxSpec(
+            resources=ComputeResources(cpu="1", memory="8Gi"),
+            database_proxy=DatabaseProxy(
+                image="registry.example/socat@sha256:abc",
+                upstream_host="db.example.svc.cluster.local",
+                tls_secret_name="tenant-db-tls",
+            ),
+        )
+        deployment = self.platform._deployment("guaranteed-agent", spec, replicas=1)
+        containers = deployment.spec.template.spec.containers
+        self.assertGreater(len(containers), 1, "expected the database sidecar to be injected")
+        for container in containers:
+            resources = container.resources
+            for key in ("cpu", "memory"):
+                self.assertEqual(
+                    resources.requests[key],
+                    resources.limits[key],
+                    f"{container.name}.{key} must be a fixed reservation",
+                )
 
     def test_cpu_auto_runtime_uses_gvisor(self) -> None:
         deployment = self.platform._deployment("cpu-agent", SandboxSpec(), replicas=1)
@@ -33,7 +64,7 @@ class PlatformResourceTests(unittest.TestCase):
         self.assertEqual(pod_spec.runtime_class_name, "gvisor")
         self.assertEqual(pod_spec.restart_policy, "Always")
         self.assertEqual(pod_spec.node_selector, {"runtime.gvisor.dev/enabled": "true"})
-        self.assertEqual(pod_spec.containers[0].resources.limits["cpu"], "2")
+        self.assertEqual(pod_spec.containers[0].resources.limits["cpu"], "500m")
         self.assertEqual(pod_spec.containers[0].resources.limits["memory"], "2Gi")
         self.assertEqual(pod_spec.containers[0].resources.limits["ephemeral-storage"], "4Gi")
         self.assertFalse(pod_spec.automount_service_account_token)
@@ -41,6 +72,14 @@ class PlatformResourceTests(unittest.TestCase):
         self.assertEqual(pod_spec.termination_grace_period_seconds, 10)
         self.assertEqual(pod_spec.containers[0].security_context.capabilities.drop, ["ALL"])
         self.assertIsNone(pod_spec.containers[0].security_context.capabilities.add)
+        warm = pod_spec.affinity.pod_affinity.preferred_during_scheduling_ignored_during_execution[0]
+        self.assertEqual(warm.weight, 100)
+        self.assertEqual(warm.pod_affinity_term.namespaces, ["gvisor-warm-system"])
+        self.assertEqual(
+            warm.pod_affinity_term.label_selector.match_labels,
+            {"app": "gvisor-warm-cache"},
+        )
+        self.assertEqual(warm.pod_affinity_term.topology_key, "kubernetes.io/hostname")
 
     def test_developer_profile_adds_only_package_manager_capabilities(self) -> None:
         deployment = self.platform._deployment(
@@ -77,6 +116,7 @@ class PlatformResourceTests(unittest.TestCase):
         self.assertEqual(pod_spec.tolerations[0].operator, "Exists")
         self.assertIsNone(pod_spec.tolerations[0].value)
         self.assertEqual(pod_spec.tolerations[0].effect, "NoSchedule")
+        self.assertIsNone(pod_spec.affinity)
 
     def test_gpu_with_gvisor_is_rejected(self) -> None:
         with self.assertRaises(UnsupportedConfiguration):
@@ -157,6 +197,34 @@ class PlatformResourceTests(unittest.TestCase):
         self.assertEqual(restored, original)
         self.assertEqual(restored.security_profile, SecurityProfile.DEVELOPER)
 
+    def test_stored_spec_reads_pre_guaranteed_qos_sandboxes(self) -> None:
+        # Sandboxes created before the Guaranteed-QoS change persisted
+        # cpu_limit/memory_limit. Listing must still read them instead of
+        # failing with an unexpected-keyword TypeError.
+        import json
+
+        from gvisor_sandbox.platform import SPEC_ANNOTATION
+
+        legacy = {
+            "image": "python:3.12-slim",
+            "runtime": "auto",
+            "security_profile": "restricted",
+            "resources": {
+                "cpu": "500m",
+                "memory": "1Gi",
+                "ephemeral_storage": "4Gi",
+                "cpu_limit": "2",
+                "memory_limit": "2Gi",
+            },
+            "node_selector": {},
+            "env": {},
+            "labels": {},
+        }
+        restored = self.platform._stored_spec({SPEC_ANNOTATION: json.dumps(legacy)})
+        self.assertEqual(restored.resources.cpu, "500m")
+        self.assertEqual(restored.resources.memory, "1Gi")
+        self.assertEqual(restored.resources.ephemeral_storage, "4Gi")
+
     def test_secret_environment_uses_value_from_and_never_stores_secret_value(self) -> None:
         spec = SandboxSpec(
             secret_env={"DATABASE_URL": SecretEnvVar("tenant-postgres", "database-url")}
@@ -197,6 +265,93 @@ class PlatformResourceTests(unittest.TestCase):
         self.assertNotIn("PGPASSWORD", env)
         self.assertNotIn("DATABASE_URL", env)
 
+    def test_database_proxy_replacement_preserves_checkpoint_restore_state(self) -> None:
+        deployment = self.platform._deployment(
+            "database-agent",
+            SandboxSpec(
+                env={"PGHOST": "127.0.0.1"},
+                ebs=EBSBlockStorage(pvc_name="storage-original"),
+            ),
+            replicas=0,
+        )
+        deployment.metadata.annotations.update(
+            {
+                "sandbox.gvisor.dev/checkpoint-s3Key": "checkpoints/tenant/sandbox/id.tar",
+                "sandbox.gvisor.dev/checkpoint-sha256": "a" * 64,
+                "sandbox.gvisor.dev/active-node": "worker-a",
+            }
+        )
+        deployment.spec.template.metadata.annotations[
+            "dev.gvisor.internal.restore.host-image-path"
+        ] = "/var/lib/criu-dumps/runsc-restore-test"
+        deployment.spec.template.spec.node_name = "worker-a"
+        workspace = next(
+            volume
+            for volume in deployment.spec.template.spec.volumes
+            if volume.name == "workspace"
+        )
+        workspace.persistent_volume_claim.claim_name = "storage-migrated"
+        deployment.metadata.resource_version = "42"
+        apps = MagicMock()
+        apps.read_namespaced_deployment.return_value = deployment
+        proxy = DatabaseProxy(
+            image="gateway@sha256:test",
+            upstream_host="tenant.gateway.svc.cluster.local",
+            tls_secret_name="gateway-client-tls",
+        )
+
+        with patch.object(self.platform, "_apps_api", return_value=apps):
+            self.platform.configure_database_proxy(
+                "database-agent",
+                proxy,
+                {"PGHOST": "127.0.0.1", "PGUSER": "sandbox"},
+            )
+
+        rendered = apps.replace_namespaced_deployment.call_args.args[2]
+        self.assertEqual(
+            rendered.metadata.annotations["sandbox.gvisor.dev/checkpoint-s3Key"],
+            "checkpoints/tenant/sandbox/id.tar",
+        )
+        self.assertEqual(
+            rendered.metadata.annotations["sandbox.gvisor.dev/checkpoint-sha256"],
+            "a" * 64,
+        )
+        self.assertEqual(
+            rendered.metadata.annotations["sandbox.gvisor.dev/active-node"],
+            "worker-a",
+        )
+        self.assertEqual(
+            rendered.spec.template.metadata.annotations[
+                "dev.gvisor.internal.restore.host-image-path"
+            ],
+            "/var/lib/criu-dumps/runsc-restore-test",
+        )
+        self.assertEqual(rendered.spec.template.spec.node_name, "worker-a")
+        workspace = next(
+            volume for volume in rendered.spec.template.spec.volumes if volume.name == "workspace"
+        )
+        self.assertEqual(workspace.persistent_volume_claim.claim_name, "storage-migrated")
+        self.assertEqual(rendered.metadata.resource_version, "42")
+        stored = self.platform._stored_spec(rendered.metadata.annotations)
+        self.assertEqual(stored.database_proxy, proxy)
+
+    def test_checkpointed_sandbox_opts_in_to_preserving_detached_exec_processes(self) -> None:
+        self.platform.checkpoint_restore_enabled = True
+
+        deployment = self.platform._deployment("agent", SandboxSpec(), replicas=1)
+
+        self.assertEqual(
+            deployment.spec.template.metadata.annotations[
+                "dev.gvisor.internal.restore.preserve-exec-processes"
+            ],
+            "true",
+        )
+        self.assertEqual(
+            deployment.spec.template.metadata.annotations[PROCESS_SUPERVISOR_ANNOTATION],
+            PROCESS_SUPERVISOR_VERSION,
+        )
+        self.assertIn(PROCESS_SUPERVISOR_ROOT, deployment.spec.template.spec.containers[0].command[2])
+
     def test_update_env_persists_spec_and_rolls_pod_template(self) -> None:
         deployment = self.platform._deployment("stored-agent", SandboxSpec(env={"OLD": "1"}), replicas=0)
         apps = MagicMock()
@@ -220,6 +375,35 @@ class PlatformResourceTests(unittest.TestCase):
         s3_spec = SandboxSpec(s3=S3ObjectStorage.from_uri("s3://agent-data"))
         self.assertEqual(self.platform._service_account(s3_spec), "gvisor-sandbox")
 
+    def test_create_wait_uses_pod_watch_without_polling_delay(self) -> None:
+        ready_pod = SimpleNamespace(
+            metadata=SimpleNamespace(deletion_timestamp=None),
+            status=SimpleNamespace(
+                phase="Running",
+                conditions=[SimpleNamespace(type="Ready", status="True")],
+            ),
+        )
+        core = MagicMock()
+        watcher = MagicMock()
+        watcher.stream.return_value = [{"object": ready_pod}]
+        with (
+            patch.object(self.platform, "_sandbox_pod", return_value=None),
+            patch.object(self.platform, "_core_api", return_value=core),
+            patch("kubernetes.watch.Watch", return_value=watcher),
+        ):
+            self.platform._wait_for_sandbox("fast-agent", 30)
+
+        watcher.stream.assert_called_once()
+        args, kwargs = watcher.stream.call_args
+        self.assertEqual(args, (core.list_namespaced_pod,))
+        self.assertEqual(kwargs["namespace"], "sandboxes")
+        self.assertEqual(
+            kwargs["label_selector"],
+            "sandbox.platform/name=fast-agent,sandbox.platform/kind=sandbox",
+        )
+        self.assertIn(kwargs["timeout_seconds"], {29, 30})
+        watcher.stop.assert_called_once_with()
+
     def test_bytes_logs_are_decoded(self) -> None:
         self.assertEqual(self.platform._normalize_text(b"job output\n"), "job output\n")
         self.assertEqual(self.platform._normalize_text("b'job output\\n'"), "job output\n")
@@ -227,16 +411,48 @@ class PlatformResourceTests(unittest.TestCase):
 
 class AgentHandleTests(unittest.TestCase):
     def test_run_returns_output_and_exit_code(self) -> None:
-        handle = SandboxHandle(SimpleNamespace(), "agent")
+        pod = SimpleNamespace(metadata=SimpleNamespace(annotations={}))
+        platform = SimpleNamespace(_ready_sandbox_pod=MagicMock(return_value=pod))
+        handle = SandboxHandle(platform, "agent")
         with (
             patch("gvisor_sandbox.platform.uuid.uuid4", return_value=SimpleNamespace(hex="abc")),
-            patch.object(handle, "exec", return_value="hello\n__SANDBOX_EXIT_abc__7\n") as exec_mock,
+            patch.object(
+                handle,
+                "_exec_in_pod",
+                return_value="hello\n__SANDBOX_EXIT_abc__7\n",
+            ) as exec_mock,
         ):
             result = handle.run(["sh", "-c", "exit 7"])
-        self.assertEqual(exec_mock.call_args.args[0][:2], ["sh", "-c"])
+        self.assertEqual(exec_mock.call_args.args[1][:2], ["sh", "-c"])
         self.assertEqual(result.output, "hello")
         self.assertEqual(result.exit_code, 7)
         self.assertFalse(result.ok)
+
+    def test_run_dispatches_durable_process_through_pid_one_supervisor(self) -> None:
+        pod = SimpleNamespace(
+            metadata=SimpleNamespace(
+                annotations={PROCESS_SUPERVISOR_ANNOTATION: PROCESS_SUPERVISOR_VERSION}
+            )
+        )
+        platform = SimpleNamespace(_ready_sandbox_pod=MagicMock(return_value=pod))
+        handle = SandboxHandle(platform, "agent")
+        ids = [SimpleNamespace(hex="marker"), SimpleNamespace(hex="request")]
+        with (
+            patch("gvisor_sandbox.platform.uuid.uuid4", side_effect=ids),
+            patch.object(
+                handle,
+                "_exec_in_pod",
+                return_value="done\n__SANDBOX_EXIT_marker__0\n",
+            ) as exec_mock,
+        ):
+            result = handle.run(["python", "worker.py"])
+
+        client = exec_mock.call_args.args[1]
+        self.assertEqual(client[:2], ["sh", "-c"])
+        self.assertIn(f"{PROCESS_SUPERVISOR_ROOT}/requests/request", client[2])
+        self.assertIn(f"{PROCESS_SUPERVISOR_ROOT}/queue", client[2])
+        self.assertIn("python worker.py", client[2])
+        self.assertEqual(result, CommandResult(output="done", exit_code=0))
 
     def test_start_terminal_uses_detached_tmux_pty_and_bounded_history(self) -> None:
         handle = SandboxHandle(SimpleNamespace(), "agent")

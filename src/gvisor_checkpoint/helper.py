@@ -14,6 +14,7 @@ from pathlib import Path
 import boto3
 
 HOST_ROOT = Path("/checkpoint-host")
+RUNTIME_BIN_ROOT = Path("/runtime-bin")
 DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
 
 
@@ -127,6 +128,21 @@ def _extract_kubelet_checkpoint(archive: tarfile.TarFile, destination: Path) -> 
     return root
 
 
+def _runtime_release_digest() -> str:
+    """Derive this node's gVisor runtime identity from the installed binaries.
+
+    Karpenter stamps ``sandbox.gvisor.dev/runtime-release`` from its NodePool
+    template, so the label is present whether or not the node actually
+    installed the patched runtime. Hashing the binaries here reproduces the
+    same digest Terraform computes, which makes restore compatibility depend
+    on what is really on disk instead of on an advertised label.
+    """
+
+    shim = _digest(RUNTIME_BIN_ROOT / "containerd-shim-runsc-v1")
+    runsc = _digest(RUNTIME_BIN_ROOT / "runsc")
+    return hashlib.sha256(f"{shim}:{runsc}".encode()).hexdigest()[:12]
+
+
 def download(bucket: str, key: str, expected_sha256: str) -> None:
     with tempfile.NamedTemporaryFile(suffix=".tar") as archive_file:
         boto3.client("s3").download_file(bucket, key, archive_file.name)
@@ -135,7 +151,16 @@ def download(bucket: str, key: str, expected_sha256: str) -> None:
             raise ValueError(f"checkpoint digest mismatch: got {actual}, expected {expected_sha256}")
         with tarfile.open(archive_file.name, mode="r:*") as archive:
             directory = _extract_kubelet_checkpoint(archive, HOST_ROOT)
-    print(json.dumps({"hostPath": f"/var/lib/criu-dumps/{directory}", "sha256": actual}), flush=True)
+    print(
+        json.dumps(
+            {
+                "hostPath": f"/var/lib/criu-dumps/{directory}",
+                "sha256": actual,
+                "runtimeDigest": _runtime_release_digest(),
+            }
+        ),
+        flush=True,
+    )
 
 
 def delete(filename: str) -> None:

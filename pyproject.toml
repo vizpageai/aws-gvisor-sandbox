@@ -24,6 +24,7 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
+  "croniter>=6,<7",
   "kubernetes>=30.1.0,<37",
 ]
 
@@ -47,6 +48,7 @@ chatgpt-app = [
 [project.scripts]
 gvisor-sandbox = "gvisor_sandbox.cli:main"
 gvisor-chatgpt-app = "gvisor_chatgpt_app.server:main"
+gvisor-automation-worker = "gvisor_chatgpt_app.automation_worker:main"
 gvisor-checkpoint-controller = "gvisor_checkpoint.controller:main"
 
 [project.urls]

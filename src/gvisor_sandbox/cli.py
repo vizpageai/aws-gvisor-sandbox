@@ -63,10 +63,10 @@ def _add_spec_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--gpu-type", help="For example nvidia-gpu, nvidia-l4, nvidia-tesla-t4, or nvidia.com/gpu")
     parser.add_argument("--gpu-count", type=int, default=1)
     parser.add_argument("--node-selector", action="append", metavar="KEY=VALUE")
+    # Sandboxes are Guaranteed QoS: these are fixed reservations, not burst
+    # ceilings, so a checkpoint restores onto any compatible instance type.
     parser.add_argument("--cpu", default="500m")
-    parser.add_argument("--memory", default="1Gi")
-    parser.add_argument("--cpu-limit")
-    parser.add_argument("--memory-limit")
+    parser.add_argument("--memory", default="2Gi")
     parser.add_argument("--ephemeral-storage")
     parser.add_argument("--env", action="append", metavar="KEY=VALUE")
     parser.add_argument("--label", action="append", metavar="KEY=VALUE")
@@ -109,8 +109,6 @@ def _spec(args: argparse.Namespace) -> SandboxSpec:
             cpu=args.cpu,
             memory=args.memory,
             ephemeral_storage=args.ephemeral_storage,
-            cpu_limit=args.cpu_limit,
-            memory_limit=args.memory_limit,
         ),
         node_selector=_key_values(args.node_selector),
         service_account_name=args.service_account,

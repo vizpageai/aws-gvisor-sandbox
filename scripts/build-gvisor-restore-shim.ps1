@@ -46,7 +46,7 @@ docker run --rm `
     -v "${outputPath}:/output" `
     -w /workspace `
     us-central1-docker.pkg.dev/gvisor-presubmit/gvisor-presubmit-images/default_x86_64:142db8837b915139 `
-    -lc "bazel test //pkg/shim/v1/runsc:runsc_test && bazel test //runsc/container:container_test --test_filter=TestSpecValidation && bazel build //shim:containerd-shim-runsc-v1 //runsc:runsc && cp -L bazel-bin/shim/containerd-shim-runsc-v1_/containerd-shim-runsc-v1 bazel-bin/runsc/runsc_/runsc /output/"
+    -lc "bazel test //pkg/shim/v1/runsc:runsc_test && bazel test //runsc/container:container_test --test_filter='Test(SpecValidation|CheckpointRestoreExecKilled|CheckpointRestoreExecPreserved|CheckpointRestoreDetachedExecChildPreserved)' && bazel build //shim:containerd-shim-runsc-v1 //runsc:runsc && cp -L bazel-bin/shim/containerd-shim-runsc-v1_/containerd-shim-runsc-v1 bazel-bin/runsc/runsc_/runsc /output/"
 if ($LASTEXITCODE -ne 0) {
     throw "gVisor test/build container failed with exit code $LASTEXITCODE"
 }

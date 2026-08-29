@@ -70,13 +70,14 @@ index 2653ca2..c4391a5 100644
  
  	taskServer "gvisor.dev/gvisor/pkg/shim/v1/taskserver"
  	pb "gvisor.dev/gvisor/pkg/shim/v1/taskserver/task_server_go_proto"
-@@ -186,12 +187,61 @@ func (s *runscService) Create(ctx context.Context, r *task.CreateTaskRequest) (*
+@@ -186,12 +187,62 @@ func (s *runscService) Create(ctx context.Context, r *task.CreateTaskRequest) (*
  	})
  }
  
 +const (
 +	RestoreHostPathAnnotation = "dev.gvisor.internal.restore.host-image-path"
 +	RestoreDirectAnnotation = "dev.gvisor.internal.restore.direct"
++	RestorePreserveExecProcessesAnnotation = "dev.gvisor.internal.restore.preserve-exec-processes"
 +	CheckpointSaveRestoreExecArgvAnnotation = "dev.gvisor.internal.checkpoint.save-restore-exec-argv"
 +	CheckpointSaveRestoreExecTimeoutAnnotation = "dev.gvisor.internal.checkpoint.save-restore-exec-timeout"
 +	CheckpointCudaPathAnnotation = "dev.gvisor.internal.checkpoint.cuda-checkpoint-path"
@@ -91,7 +92,7 @@ index 2653ca2..c4391a5 100644
 +		return
 +	}
 +	for key := range spec.Annotations {
-+		if strings.HasPrefix(key, restoreAnnotationPrefix) {
++		if strings.HasPrefix(key, restoreAnnotationPrefix) && key != RestorePreserveExecProcessesAnnotation {
 +			delete(spec.Annotations, key)
 +		}
 +	}
@@ -236,4 +237,246 @@ index 65ed8ed..043f80d 100644
 +	oldProcess.OOMScoreAdj, newProcess.OOMScoreAdj = nil, nil
  	oldLinux.CgroupsPath, newLinux.CgroupsPath = "", ""
  	oldSpec.Hooks, newSpec.Hooks = nil, nil
+
+diff --git a/runsc/boot/restore.go b/runsc/boot/restore.go
+index eefe57f..208fd27 100644
+--- a/runsc/boot/restore.go
++++ b/runsc/boot/restore.go
+@@ -563,14 +563,50 @@ func (r *restorer) restore(l *Loader) error {
+ 		}
+ 	}
  
+-	// Kill all processes that have been exec'd since they cannot be properly
+-	// restored -- the caller is no longer connected.
+-	log.Debugf("Killing any exec session that existed previously")
+-	for _, tg := range l.k.RootPIDNamespace().ThreadGroups() {
+-		if tg.Leader().Origin == kernel.OriginExec {
+-			log.Infof("Killing exec'd process, PID: %d", tg.ID())
+-			if err := l.k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
+-				log.Warningf("Failed to kill exec process after restore: %v", err)
++	preserveExecProcesses := false
++	for _, cont := range r.containers {
++		if cont.spec != nil && cont.spec.Annotations["dev.gvisor.internal.restore.preserve-exec-processes"] == "true" {
++			preserveExecProcesses = true
++			break
++		}
++	}
++	// The source policy is part of the checkpoint and is authoritative for
++	// process-state continuity. In CRI restore flows, the destination OCI specs
++	// are not a reliable signal by themselves, so also inspect the specs saved
++	// in the authenticated checkpoint image.
++	if !preserveExecProcesses {
++		for _, spec := range r.checkpointedSpecs {
++			if spec != nil && spec.Annotations["dev.gvisor.internal.restore.preserve-exec-processes"] == "true" {
++				preserveExecProcesses = true
++				break
++			}
++		}
++	}
++	log.Infof("Restore exec-process preservation policy: %t", preserveExecProcesses)
++	if preserveExecProcesses {
++		// Managed sandbox commands are deliberately detached from their original
++		// containerd exec caller. Rebuild their control-plane entries so long-lived
++		// agents, terminals, and user jobs survive a restore and remain signalable.
++		// Host-backed stdio cannot be reattached; durable sessions must use a PTY
++		// multiplexer or files inside the sandbox.
++		for _, tg := range l.k.RootPIDNamespace().ThreadGroups() {
++			if tg.Leader().Origin != kernel.OriginExec {
++				continue
++			}
++			cid := tg.Leader().ContainerID()
++			l.processes[execID{cid: cid, pid: tg.ID()}] = &execProcess{tg: tg}
++			log.Infof("Preserved exec'd process after restore, CID: %q, PID: %d", cid, tg.ID())
++		}
++	} else {
++		// The default behavior remains compatible with ordinary attached exec
++		// sessions whose caller and host-backed stdio no longer exist.
++		log.Debugf("Killing any exec session that existed previously")
++		for _, tg := range l.k.RootPIDNamespace().ThreadGroups() {
++			if tg.Leader().Origin == kernel.OriginExec {
++				log.Infof("Killing exec'd process, PID: %d", tg.ID())
++				if err := l.k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
++					log.Warningf("Failed to kill exec process after restore: %v", err)
++				}
+ 			}
+ 		}
+ 	}
+diff --git a/runsc/container/container_test.go b/runsc/container/container_test.go
+index 6a57f09..a5a0f3a 100644
+--- a/runsc/container/container_test.go
++++ b/runsc/container/container_test.go
+@@ -1991,6 +1991,138 @@ func TestCheckpointRestoreExecKilled(t *testing.T) {
+ 	}
+ }
+ 
++// TestCheckpointRestoreExecPreserved verifies the managed-sandbox opt-in that
++// keeps detached exec processes alive across checkpoint restoration.
++func TestCheckpointRestoreExecPreserved(t *testing.T) {
++	spec, conf := sleepSpecConf(t)
++	spec.Annotations = map[string]string{
++		"dev.gvisor.internal.restore.preserve-exec-processes": "true",
++	}
++	_, bundleDir, cu, err := testutil.SetupContainer(spec, conf)
++	if err != nil {
++		t.Fatalf("error setting up container: %v", err)
++	}
++	defer cu()
++
++	args := Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundleDir}
++	cont, err := New(conf, args)
++	if err != nil {
++		t.Fatalf("error creating container: %v", err)
++	}
++	defer cont.Destroy()
++	if err := cont.Start(conf); err != nil {
++		t.Fatalf("error starting container: %v", err)
++	}
++	p, err := cont.Execute(conf, &control.ExecArgs{
++		Filename: "/bin/sleep",
++		Argv:     []string{"/bin/sleep", "10000"},
++	})
++	if err != nil {
++		t.Fatalf("error executing in container: %v", err)
++	}
++
++	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
++	if err != nil {
++		t.Fatalf("os.MkdirTemp failed: %v", err)
++	}
++	defer os.RemoveAll(dir)
++	if err := os.Chmod(dir, 0777); err != nil {
++		t.Fatalf("error chmoding file: %q, %v", dir, err)
++	}
++	if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelFlateBestSpeed}); err != nil {
++		t.Fatalf("error checkpointing container: %v", err)
++	}
++	cont.Destroy()
++	cont = nil
++
++	cont2, err := New(conf, args)
++	if err != nil {
++		t.Fatalf("error creating restored container: %v", err)
++	}
++	defer cont2.Destroy()
++	if err := cont2.Restore(conf, dir, false, false, false, nil); err != nil {
++		t.Fatalf("error restoring container: %v", err)
++	}
++	expected := []*control.Process{
++		newProcessBuilder().Cmd("sleep").PID(1).Process(),
++		newProcessBuilder().Cmd("sleep").PID(kernel.ThreadID(p)).Process(),
++	}
++	if err := waitForProcessList(cont2, expected); err != nil {
++		t.Fatalf("exec process was not preserved: %v", err)
++	}
++}
++
++// TestCheckpointRestoreDetachedExecChildPreserved mirrors a sandbox API call:
++// a short-lived exec launcher exits after leaving a detached child behind.
++func TestCheckpointRestoreDetachedExecChildPreserved(t *testing.T) {
++	spec, conf := sleepSpecConf(t)
++	spec.Annotations = map[string]string{
++		"dev.gvisor.internal.restore.preserve-exec-processes": "true",
++	}
++	_, bundleDir, cu, err := testutil.SetupContainer(spec, conf)
++	if err != nil {
++		t.Fatalf("error setting up container: %v", err)
++	}
++	defer cu()
++
++	args := Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundleDir}
++	cont, err := New(conf, args)
++	if err != nil {
++		t.Fatalf("error creating container: %v", err)
++	}
++	defer cont.Destroy()
++	if err := cont.Start(conf); err != nil {
++		t.Fatalf("error starting container: %v", err)
++	}
++	if ws, err := execute(conf, cont, "/bin/sh", "-c", "sleep 10000 &"); err != nil || !ws.Exited() || ws.ExitStatus() != 0 {
++		t.Fatalf("detached exec launcher failed: status=%v err=%v", ws, err)
++	}
++	var detachedPID kernel.ThreadID
++	if err := testutil.Poll(func() error {
++		before, err := cont.Processes()
++		if err != nil {
++			return err
++		}
++		if len(before) != 2 || before[1].Cmd != "sleep" {
++			return fmt.Errorf("process list = %s, want init and detached sleep", procListToString(before))
++		}
++		detachedPID = before[1].PID
++		return nil
++	}, pollTimeout); err != nil {
++		t.Fatalf("detached child did not stabilize before checkpoint: %v", err)
++	}
++
++	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
++	if err != nil {
++		t.Fatalf("os.MkdirTemp failed: %v", err)
++	}
++	defer os.RemoveAll(dir)
++	if err := os.Chmod(dir, 0777); err != nil {
++		t.Fatalf("error chmoding file: %q, %v", dir, err)
++	}
++	if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelFlateBestSpeed}); err != nil {
++		t.Fatalf("error checkpointing container: %v", err)
++	}
++	cont.Destroy()
++	cont = nil
++
++	cont2, err := New(conf, args)
++	if err != nil {
++		t.Fatalf("error creating restored container: %v", err)
++	}
++	defer cont2.Destroy()
++	if err := cont2.Restore(conf, dir, false, false, false, nil); err != nil {
++		t.Fatalf("error restoring container: %v", err)
++	}
++	expected := []*control.Process{
++		newProcessBuilder().Cmd("sleep").PID(1).Process(),
++		newProcessBuilder().Cmd("sleep").PID(detachedPID).PPID(1).PGID(2).Process(),
++	}
++	if err := waitForProcessList(cont2, expected); err != nil {
++		t.Fatalf("detached exec child was not preserved: %v", err)
++	}
++}
++
+ // TestCheckpointRestoreCreateMountPoint tests that mountpoints created during
+ // container creation are re-created after checkpoint/restore.
+ func TestCheckpointRestoreCreateMountPoint(t *testing.T) {
+
+diff --git a/pkg/shim/v1/runsc/service_test.go b/pkg/shim/v1/runsc/service_test.go
+index f5eeb70..7f2a9c1 100644
+--- a/pkg/shim/v1/runsc/service_test.go
++++ b/pkg/shim/v1/runsc/service_test.go
+@@ -32,6 +32,30 @@ func TestContainerUpdateNilResources(t *testing.T) {
+ 	}
+ }
+ 
++func TestStripGVisorRestoreAnnotationsPreservesProcessPolicy(t *testing.T) {
++	spec := &specs.Spec{Annotations: map[string]string{
++		RestoreHostPathAnnotation:                 "/trusted/host/path",
++		RestoreDirectAnnotation:                   "true",
++		RestorePreserveExecProcessesAnnotation:    "true",
++		"example.com/unrelated":                  "retained",
++	}}
++
++	stripGVisorRestoreAnnotations(spec)
++
++	if got := spec.Annotations[RestorePreserveExecProcessesAnnotation]; got != "true" {
++		t.Fatalf("process preservation policy = %q, want true", got)
++	}
++	if got := spec.Annotations["example.com/unrelated"]; got != "retained" {
++		t.Fatalf("unrelated annotation = %q, want retained", got)
++	}
++	if _, ok := spec.Annotations[RestoreHostPathAnnotation]; ok {
++		t.Fatal("trusted host restore path leaked into the runtime spec")
++	}
++	if _, ok := spec.Annotations[RestoreDirectAnnotation]; ok {
++		t.Fatal("trusted direct-restore control leaked into the runtime spec")
++	}
++}
++
+ func TestCgroupPath(t *testing.T) {
+ 	for _, tc := range []struct {
+ 		name string

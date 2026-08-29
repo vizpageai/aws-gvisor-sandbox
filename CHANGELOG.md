@@ -2,6 +2,51 @@
 
 ## 0.8.0 - Unreleased
 
+- Fixed interactive sandbox creation regressing from a warm-node start to a
+  multi-minute cold launch after Spot rebalance recommendations. Interrupted
+  nodes are now retired through Karpenter after sandbox/checkpoint helpers have
+  moved instead of retaining an irreversible `NoSchedule` taint. A configurable
+  low-priority warm cache keeps ready CPU capacity and every supported CPU
+  environment image resident, and CPU sandboxes prefer that worker without
+  making it mandatory. Create-to-ready waits now use the Kubernetes watch
+  stream instead of adding up to one second of polling latency per sandbox.
+  Versioned tenant infrastructure state avoids reapplying namespaces, quotas,
+  policies, database gateways, and every existing sandbox Deployment during
+  each create request; authenticated tenant registry reads are briefly cached
+  by identity within the request path, and Kubernetes connection pools are
+  reused with the authenticated tenant namespace as part of the cache key.
+- Sandbox pods are now Guaranteed QoS: CPU and memory requests always equal
+  their limits, and the default sandbox memory is a fixed 2Gi (selectable per
+  sandbox via `memory_gib`, or `--memory` on the CLI). Burstable containers get
+  an `oom_score_adj` derived from the node's memory capacity, which differs
+  between instance types, so gVisor's exact OCI `Process` comparison refused to
+  restore a checkpoint onto anything but an identically sized node. Guaranteed
+  pods get a constant `-997` instead. `cpu_limit`/`memory_limit` are removed
+  from `ComputeResources`, and the injected database sidecar is pinned too,
+  since one Burstable container would put the whole pod back in Burstable.
+  Checkpoints captured from Burstable pods before this change cannot be
+  restored onto it; stop and recreate those sandboxes to re-checkpoint.
+- Restore now holds its staged node for the whole operation instead of only
+  during a cross-AZ volume migration. The download helper exits before the
+  sandbox pod is scheduled, so the node was briefly empty and Karpenter
+  reclaimed it as `Empty`, destroying the checkpoint it had just staged and
+  leaving restores to retry against a fresh node indefinitely.
+- Restore now verifies the gVisor runtime actually installed on the destination
+  node instead of trusting `sandbox.gvisor.dev/runtime-release`. Karpenter
+  stamps that label from its NodePool template, so a node that bootstrapped
+  without the patched runsc still advertised it and restores sent there failed
+  deep inside gVisor with an opaque OCI `Process`/`OOMScoreAdj` spec mismatch.
+- A sandbox left pinned to a node that no longer exists is now unpinned and
+  stopped rather than recreating a pod against the deleted node forever.
+- Fixed a checkpoint-restore livelock where a sandbox pinned to a node by
+  restore would be recreated on that same node forever once Karpenter began
+  voluntarily disrupting it (drift, consolidation, expiration), starving the
+  node instead of migrating off; the controller now proactively checkpoints
+  and resumes sandboxes off `karpenter.sh/disrupted` nodes the same way it
+  already does for genuine Spot interruption notices.
+- Added a DynamoDB-backed virtual scheduler/controller API with tenant- and
+  sandbox-bound capabilities, conditional dispatch leases, bounded run history,
+  running within the existing trusted MCP process; users never receive Kubernetes access.
 - Added an encrypted Aurora PostgreSQL Serverless v2 cell with a cross-AZ
   failover reader and idempotent per-tenant logical database provisioning.
 - Added a passwordless sandbox database path through tenant-specific mTLS

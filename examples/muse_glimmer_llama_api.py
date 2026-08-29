@@ -163,8 +163,8 @@ def resources_yaml(args: argparse.Namespace) -> str:
                     memory: {args.memory}
                     nvidia.com/gpu: "1"
                   limits:
-                    cpu: "{args.cpu_limit}"
-                    memory: {args.memory_limit}
+                    cpu: "{args.cpu}"
+                    memory: {args.memory}
                     nvidia.com/gpu: "1"
                 volumeMounts:
                 - name: model-cache
@@ -243,10 +243,9 @@ def main() -> None:
     parser.add_argument("--cache-size", default="30Gi")
     parser.add_argument("--image", default="ghcr.io/ggml-org/llama.cpp:light-cuda12-b10362")
     parser.add_argument("--context-size", type=int, default=8192)
+    # Fixed reservations (requests == limits) keep the pod in Guaranteed QoS.
     parser.add_argument("--cpu", default="2")
-    parser.add_argument("--cpu-limit", default="4")
-    parser.add_argument("--memory", default="10Gi")
-    parser.add_argument("--memory-limit", default="12Gi")
+    parser.add_argument("--memory", default="12Gi")
     parser.add_argument("--timeout", type=int, default=3600)
     parser.add_argument("--local-port", type=int, default=8080)
     parser.add_argument("--scale-up", action="store_true")

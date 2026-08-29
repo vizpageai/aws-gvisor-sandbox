@@ -152,6 +152,145 @@ class CheckpointHelperTests(unittest.TestCase):
 
 
 class CheckpointControllerTests(unittest.TestCase):
+    def test_restore_wait_requires_stable_ready_pod(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(restore_stabilization_seconds=10)
+        controller._heartbeat = MagicMock()
+        pod = SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="restored-pod",
+                uid="restored-uid",
+                deletion_timestamp=None,
+            ),
+            status=SimpleNamespace(
+                phase="Running",
+                conditions=[SimpleNamespace(type="Ready", status="True")],
+                container_statuses=[
+                    SimpleNamespace(
+                        restart_count=0,
+                        state=SimpleNamespace(terminated=None, waiting=None),
+                    )
+                ],
+            ),
+        )
+        controller.core = MagicMock()
+        controller.core.list_namespaced_pod.return_value.items = [pod]
+
+        with (
+            patch(
+                "gvisor_checkpoint.controller.time.monotonic",
+                side_effect=[0, 0, 0, 5, 5, 11, 11],
+            ),
+            patch("gvisor_checkpoint.controller.time.sleep"),
+        ):
+            restored = controller._wait_pod_ready("tenant-a", "demo", 60)
+
+        self.assertIs(restored, pod)
+        self.assertEqual(controller.core.list_namespaced_pod.call_count, 3)
+
+    def test_helper_gets_fresh_execution_deadline_after_node_assignment(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(
+            helper_namespace="gvisor-checkpoint-system",
+            helper_progress_grace_seconds=100,
+        )
+        controller._heartbeat = MagicMock()
+        unscheduled = SimpleNamespace(
+            status=SimpleNamespace(phase="Pending"),
+            spec=SimpleNamespace(node_name=None),
+        )
+        scheduled = SimpleNamespace(
+            status=SimpleNamespace(phase="Pending"),
+            spec=SimpleNamespace(node_name="node-a"),
+        )
+        succeeded = SimpleNamespace(
+            status=SimpleNamespace(phase="Succeeded"),
+            spec=SimpleNamespace(node_name="node-a"),
+        )
+        controller.core = MagicMock()
+        controller.core.read_namespaced_pod.side_effect = [
+            unscheduled,
+            scheduled,
+            succeeded,
+        ]
+
+        with (
+            patch("gvisor_checkpoint.controller.time.monotonic", side_effect=[0, 9, 10]),
+            patch("gvisor_checkpoint.controller.time.sleep"),
+        ):
+            result = controller._wait_helper("download", timeout=10)
+
+        self.assertIs(result, succeeded)
+
+    def test_stopping_checkpoint_freezes_compute_before_artifact_upload(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(bucket="checkpoint-bucket")
+        events: list[str] = []
+        deployment = SimpleNamespace(
+            metadata=SimpleNamespace(annotations={}),
+            spec=SimpleNamespace(),
+        )
+        pod = SimpleNamespace(
+            metadata=SimpleNamespace(name="demo-pod", deletion_timestamp=None),
+            spec=SimpleNamespace(
+                node_name="node-a",
+                runtime_class_name="gvisor",
+                containers=[SimpleNamespace(image="python@sha256:test")],
+            ),
+        )
+        controller.core = MagicMock()
+        controller.core.list_namespaced_pod.return_value.items = [pod]
+        controller.core.read_node.return_value = SimpleNamespace(
+            metadata=SimpleNamespace(
+                labels={
+                    "sandbox.gvisor.dev/runtime-release": "20260817.0",
+                    "sandbox.gvisor.dev/restore-format": "directory-v1",
+                }
+            )
+        )
+        controller._managed_deployment = MagicMock(return_value=deployment)
+        controller._reserve_restore_node = MagicMock(
+            side_effect=lambda _node: events.append("reserve") or "reservation"
+        )
+        controller._kubelet_checkpoint = MagicMock(
+            side_effect=lambda *_args: events.append("checkpoint")
+        )
+        controller._stop_sandbox = MagicMock(
+            side_effect=lambda *_args: events.append("stop")
+        )
+        controller._run_helper = MagicMock(
+            side_effect=lambda *_args, **_kwargs: events.append("upload")
+            or {
+                "sha256": "a" * 64,
+                "size": 123,
+                "sourceFile": "checkpoint-demo.tar",
+            }
+        )
+        controller._release_restore_node = MagicMock(
+            side_effect=lambda _name: events.append("release")
+        )
+        controller._snapshot_workspace = MagicMock(
+            side_effect=lambda *_args, **_kwargs: events.append("snapshot") or {}
+        )
+        controller._patch_checkpoint_metadata = MagicMock()
+        controller._cleanup_host_checkpoint = MagicMock()
+        controller._delete_previous_checkpoint = MagicMock()
+        request = {
+            "metadata": {"namespace": "tenant-a", "uid": "request-a"},
+            "spec": {
+                "sandbox": "demo",
+                "operation": "checkpoint",
+                "stopAfterCheckpoint": True,
+            },
+        }
+
+        controller._checkpoint(request)
+
+        self.assertEqual(
+            events,
+            ["reserve", "checkpoint", "stop", "upload", "release", "snapshot"],
+        )
+
     def test_periodic_checkpoint_skips_pod_whose_spot_node_disappeared(self) -> None:
         class NotFound(Exception):
             status = 404
@@ -307,7 +446,241 @@ class CheckpointControllerTests(unittest.TestCase):
             node_patch["spec"]["taints"],
             [{"key": "sandbox.gvisor.dev/spot-interruption", "value": "ce36863f51b6", "effect": "NoSchedule"}],
         )
+        self.assertEqual(
+            node_patch["metadata"]["annotations"]["sandbox.gvisor.dev/spot-interruption-type"],
+            "EC2 Spot Instance Interruption Warning",
+        )
         controller.sqs.delete_message.assert_called_once()
+
+    def test_drained_interrupted_karpenter_node_is_retired(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(spot_retire_grace_seconds=30)
+        interrupted = SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="node-a",
+                deletion_timestamp=None,
+                labels={"karpenter.sh/nodepool": "gvisor-cpu"},
+                annotations={
+                    "sandbox.gvisor.dev/spot-interruption-at": "2026-08-28T12:00:00+00:00",
+                    "sandbox.gvisor.dev/spot-interruption-type": "EC2 Instance Rebalance Recommendation",
+                },
+            ),
+            spec=SimpleNamespace(
+                taints=[
+                    SimpleNamespace(
+                        key="sandbox.gvisor.dev/spot-interruption",
+                        value="event",
+                        effect="NoSchedule",
+                    )
+                ]
+            ),
+        )
+        controller.core = MagicMock()
+        controller.core.list_node.return_value.items = [interrupted]
+        controller.core.list_pod_for_all_namespaces.return_value.items = [
+            SimpleNamespace(
+                metadata=SimpleNamespace(
+                    name="aws-node",
+                    namespace="kube-system",
+                    deletion_timestamp=None,
+                    labels={"k8s-app": "aws-node"},
+                )
+            )
+        ]
+
+        with patch("gvisor_checkpoint.controller.datetime") as clock:
+            clock.now.return_value = __import__("datetime").datetime.fromisoformat(
+                "2026-08-28T12:01:00+00:00"
+            )
+            clock.fromisoformat.side_effect = __import__("datetime").datetime.fromisoformat
+            controller._retire_interrupted_nodes()
+
+        controller.core.delete_node.assert_called_once_with("node-a")
+
+    def test_interrupted_node_waits_for_managed_sandbox(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(spot_retire_grace_seconds=0)
+        interrupted = SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="node-a",
+                deletion_timestamp=None,
+                labels={"karpenter.sh/nodepool": "gvisor-cpu"},
+                annotations={
+                    "sandbox.gvisor.dev/spot-interruption-at": "2026-08-28T12:00:00+00:00"
+                },
+            ),
+            spec=SimpleNamespace(
+                taints=[
+                    SimpleNamespace(
+                        key="sandbox.gvisor.dev/spot-interruption",
+                        value="event",
+                        effect="NoSchedule",
+                    )
+                ]
+            ),
+        )
+        controller.core = MagicMock()
+        controller.core.list_node.return_value.items = [interrupted]
+        controller.core.list_pod_for_all_namespaces.return_value.items = [
+            SimpleNamespace(
+                metadata=SimpleNamespace(
+                    name="sandbox-pod",
+                    namespace="tenant-a",
+                    deletion_timestamp=None,
+                    labels={
+                        "sandbox.platform/managed": "true",
+                        "sandbox.platform/kind": "sandbox",
+                    },
+                )
+            )
+        ]
+
+        controller._retire_interrupted_nodes()
+
+        controller.core.delete_node.assert_not_called()
+
+    def test_karpenter_disrupted_node_creates_proactive_resume_request(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.core = MagicMock()
+        controller.core.list_node.return_value.items = [
+            SimpleNamespace(
+                metadata=SimpleNamespace(name="node-a"),
+                spec=SimpleNamespace(
+                    taints=[SimpleNamespace(key="karpenter.sh/disrupted", value="", effect="NoSchedule")]
+                ),
+            ),
+            SimpleNamespace(
+                metadata=SimpleNamespace(name="node-b"),
+                spec=SimpleNamespace(taints=[]),
+            ),
+        ]
+        controller.core.list_pod_for_all_namespaces.return_value.items = [
+            SimpleNamespace(
+                metadata=SimpleNamespace(
+                    name="demo-pod",
+                    namespace="tenant-a",
+                    deletion_timestamp=None,
+                    labels={"sandbox.platform/name": "demo"},
+                )
+            )
+        ]
+        controller.custom = MagicMock()
+
+        controller._drain_karpenter_disruptions()
+
+        controller.core.list_pod_for_all_namespaces.assert_called_once_with(
+            field_selector="spec.nodeName=node-a",
+            label_selector="sandbox.platform/managed=true,sandbox.platform/kind=sandbox",
+        )
+        body = controller.custom.create_namespaced_custom_object.call_args.args[-1]
+        self.assertEqual(body["spec"]["sandbox"], "demo")
+        self.assertTrue(body["spec"]["stopAfterCheckpoint"])
+        self.assertTrue(body["spec"]["resumeAfterCheckpoint"])
+        self.assertEqual(body["spec"]["reason"], "spot-karpenter-disrupted")
+
+    def test_karpenter_disruption_drain_is_idempotent(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.core = MagicMock()
+        controller.core.list_node.return_value.items = [
+            SimpleNamespace(
+                metadata=SimpleNamespace(name="node-a"),
+                spec=SimpleNamespace(
+                    taints=[SimpleNamespace(key="karpenter.sh/disrupted", value="", effect="NoSchedule")]
+                ),
+            ),
+        ]
+        controller.core.list_pod_for_all_namespaces.return_value.items = [
+            SimpleNamespace(
+                metadata=SimpleNamespace(
+                    name="demo-pod",
+                    namespace="tenant-a",
+                    deletion_timestamp=None,
+                    labels={"sandbox.platform/name": "demo"},
+                )
+            )
+        ]
+        controller.custom = MagicMock()
+        conflict = Exception("already exists")
+        conflict.status = 409
+        controller.custom.create_namespaced_custom_object.side_effect = conflict
+
+        controller._drain_karpenter_disruptions()
+
+        controller.custom.create_namespaced_custom_object.assert_called_once()
+
+    def test_guarded_recovery_releases_pin_to_deleted_node(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.apps = MagicMock()
+        controller.core = MagicMock()
+        controller.custom = MagicMock()
+        missing = Exception("gone")
+        missing.status = 404
+        controller.core.read_node.side_effect = missing
+        deployment = SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="demo",
+                namespace="tenant-a",
+                annotations={
+                    "sandbox.gvisor.dev/active-node": "node-gone",
+                    RECOVERY_REQUEST_ANNOTATION: "demo-recovery-abc",
+                    f"{LATEST_PREFIX}s3Key": "checkpoints/tenant-a/demo/checkpoint.tar",
+                },
+            ),
+            spec=SimpleNamespace(
+                replicas=1,
+                template=SimpleNamespace(spec=SimpleNamespace(node_name="node-gone")),
+            ),
+        )
+        controller.apps.list_deployment_for_all_namespaces.return_value.items = [deployment]
+
+        controller._recover_missing_nodes()
+
+        # Guard still holds: no second recovery request is created.
+        controller.custom.create_namespaced_custom_object.assert_not_called()
+        controller.apps.patch_namespaced_deployment.assert_called_once_with(
+            "demo", "tenant-a", {"spec": {"template": {"spec": {"nodeName": None}}}}
+        )
+        controller.apps.patch_namespaced_deployment_scale.assert_called_once_with(
+            "demo", "tenant-a", {"spec": {"replicas": 0}}
+        )
+
+    def test_restore_rejects_node_whose_installed_runtime_differs(self) -> None:
+        # A node that bootstrapped without the patched runsc still carries the
+        # NodePool's runtime-release label, so trust the binaries, not the label.
+        with self.assertRaises(RuntimeError) as caught:
+            CheckpointController._verify_runtime_release(
+                {"runtimeDigest": "000000000000"},
+                "20260817.0-restore-ac74b767c774",
+                "node-a",
+            )
+        self.assertIn("incompatible runtime", str(caught.exception))
+
+    def test_restore_requires_helper_to_report_runtime_digest(self) -> None:
+        with self.assertRaises(RuntimeError) as caught:
+            CheckpointController._verify_runtime_release(
+                {}, "20260817.0-restore-ac74b767c774", "node-a"
+            )
+        self.assertIn("did not report", str(caught.exception))
+
+    def test_restore_accepts_node_with_matching_installed_runtime(self) -> None:
+        CheckpointController._verify_runtime_release(
+            {"runtimeDigest": "ac74b767c774"},
+            "20260817.0-restore-ac74b767c774",
+            "node-a",
+        )
+
+    def test_helper_runtime_digest_matches_terraform_derivation(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "containerd-shim-runsc-v1").write_bytes(b"shim-binary")
+            (root / "runsc").write_bytes(b"runsc-binary")
+            shim = hashlib.sha256(b"shim-binary").hexdigest()
+            runsc = hashlib.sha256(b"runsc-binary").hexdigest()
+            expected = hashlib.sha256(f"{shim}:{runsc}".encode()).hexdigest()[:12]
+            with patch.object(helper, "RUNTIME_BIN_ROOT", root):
+                self.assertEqual(helper._runtime_release_digest(), expected)
 
     def test_spot_checkpoint_reuses_last_durable_ebs_snapshot(self) -> None:
         annotations = {
@@ -412,6 +785,9 @@ class CheckpointControllerTests(unittest.TestCase):
         controller.apps = MagicMock()
         controller.core = MagicMock()
         controller.custom = MagicMock()
+        missing = Exception("gone")
+        missing.status = 404
+        controller.core.read_node.side_effect = missing
         controller.apps.list_deployment_for_all_namespaces.return_value.items = [
             SimpleNamespace(
                 metadata=SimpleNamespace(
@@ -432,7 +808,6 @@ class CheckpointControllerTests(unittest.TestCase):
 
         controller._recover_missing_nodes()
 
-        controller.core.read_node.assert_not_called()
         controller.custom.create_namespaced_custom_object.assert_not_called()
 
     def test_cross_az_helper_excludes_source_zone(self) -> None:
@@ -451,7 +826,11 @@ class CheckpointControllerTests(unittest.TestCase):
             )
         )
         controller.core.read_namespaced_pod_log.return_value = json.dumps(
-            {"hostPath": "/var/lib/criu-dumps/checkpoint-a", "sha256": "a" * 64}
+            {
+                "hostPath": "/var/lib/criu-dumps/checkpoint-a",
+                "sha256": "a" * 64,
+                "runtimeDigest": "ac74b767c774",
+            }
         )
         deployment = SimpleNamespace(
             spec=SimpleNamespace(
@@ -472,7 +851,7 @@ class CheckpointControllerTests(unittest.TestCase):
             key="checkpoints/demo.tar",
             sha256="a" * 64,
             deployment=deployment,
-            runtime_release="20260817.0",
+            runtime_release="20260817.0-restore-ac74b767c774",
             excluded_zone="us-east-1a",
             capacity_type="on-demand",
             timeout=17,
@@ -490,6 +869,128 @@ class CheckpointControllerTests(unittest.TestCase):
         self.assertEqual(helper.spec.node_selector["karpenter.sh/capacity-type"], "on-demand")
         controller._wait_helper.assert_called_once_with(helper.metadata.name, 17)
         self.assertEqual(result["nodeName"], "node-c")
+
+    def test_restore_allows_karpenter_spot_with_on_demand_fallback(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(
+            bucket="checkpoint-bucket",
+            same_az_cpu_timeout_seconds=180,
+            same_az_gpu_timeout_seconds=600,
+            restore_timeout_seconds=900,
+        )
+        annotations = {
+            f"{LATEST_PREFIX}s3Bucket": "checkpoint-bucket",
+            f"{LATEST_PREFIX}s3Key": "checkpoints/tenant-a/demo/checkpoint.tar",
+            f"{LATEST_PREFIX}sha256": "a" * 64,
+            f"{LATEST_PREFIX}image": "python@sha256:test",
+            f"{LATEST_PREFIX}runtimeClass": "gvisor",
+            f"{LATEST_PREFIX}runtimeRelease": "20260817.0",
+            f"{LATEST_PREFIX}restoreFormat": "directory-v1",
+        }
+        deployment = SimpleNamespace(
+            metadata=SimpleNamespace(annotations=annotations),
+            spec=SimpleNamespace(
+                replicas=0,
+                template=SimpleNamespace(
+                    spec=SimpleNamespace(
+                        runtime_class_name="gvisor",
+                        containers=[
+                            SimpleNamespace(
+                                image="python@sha256:test",
+                                resources=None,
+                            )
+                        ],
+                    )
+                ),
+            ),
+        )
+        controller._managed_deployment = MagicMock(return_value=deployment)
+        controller._workspace_binding = MagicMock(return_value={"zone": "us-east-1a"})
+        controller._run_helper = MagicMock(
+            side_effect=[
+                TimeoutError("same-AZ capacity unavailable"),
+                {"nodeName": "node-b", "hostPath": "/var/lib/criu-dumps/checkpoint"},
+            ]
+        )
+        controller.s3 = MagicMock()
+        controller.s3.head_object.return_value = {"Metadata": {"sha256": "a" * 64}}
+        controller.core = MagicMock()
+        controller.core.read_node.side_effect = RuntimeError("stop after placement assertions")
+
+        with self.assertRaisesRegex(RuntimeError, "stop after placement assertions"):
+            controller._restore(
+                {
+                    "metadata": {"namespace": "tenant-a", "uid": "restore-uid"},
+                    "spec": {"sandbox": "demo", "operation": "restore"},
+                }
+            )
+
+        same_az = controller._run_helper.call_args_list[0].kwargs
+        cross_az = controller._run_helper.call_args_list[1].kwargs
+        self.assertEqual(same_az["target_zone"], "us-east-1a")
+        self.assertNotIn("capacity_type", same_az)
+        self.assertEqual(cross_az["excluded_zone"], "us-east-1a")
+        self.assertNotIn("capacity_type", cross_az)
+
+    def test_same_az_restore_also_reserves_the_staged_node(self) -> None:
+        # The download helper exits before the sandbox pod is scheduled. Without
+        # a reservation Karpenter reclaims the node as "Empty" and destroys the
+        # checkpoint it just staged, so restore must hold it in every case.
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(
+            bucket="checkpoint-bucket",
+            same_az_cpu_timeout_seconds=180,
+            same_az_gpu_timeout_seconds=600,
+            restore_timeout_seconds=900,
+        )
+        annotations = {
+            f"{LATEST_PREFIX}s3Bucket": "checkpoint-bucket",
+            f"{LATEST_PREFIX}s3Key": "checkpoints/tenant-a/demo/checkpoint.tar",
+            f"{LATEST_PREFIX}sha256": "a" * 64,
+            f"{LATEST_PREFIX}image": "python@sha256:test",
+            f"{LATEST_PREFIX}runtimeClass": "gvisor",
+            f"{LATEST_PREFIX}runtimeRelease": "20260817.0-restore-ac74b767c774",
+            f"{LATEST_PREFIX}restoreFormat": "directory-v1",
+        }
+        deployment = SimpleNamespace(
+            metadata=SimpleNamespace(annotations=annotations),
+            spec=SimpleNamespace(
+                replicas=0,
+                template=SimpleNamespace(
+                    spec=SimpleNamespace(
+                        runtime_class_name="gvisor",
+                        containers=[SimpleNamespace(image="python@sha256:test", resources=None)],
+                    )
+                ),
+            ),
+        )
+        controller._managed_deployment = MagicMock(return_value=deployment)
+        controller._workspace_binding = MagicMock(return_value={"zone": "us-east-1a"})
+        controller._run_helper = MagicMock(
+            return_value={"nodeName": "node-a", "hostPath": "/var/lib/criu-dumps/checkpoint"}
+        )
+        controller._reserve_restore_node = MagicMock(return_value="reservation-1")
+        controller._release_restore_node = MagicMock()
+        controller.s3 = MagicMock()
+        controller.s3.head_object.return_value = {"Metadata": {"sha256": "a" * 64}}
+        controller.core = MagicMock()
+        # Same AZ as the workspace, so this is not a cross-AZ migration.
+        controller.core.read_node.return_value = SimpleNamespace(
+            metadata=SimpleNamespace(labels={"topology.kubernetes.io/zone": "us-east-1a"})
+        )
+        controller.apps = MagicMock()
+        controller.apps.patch_namespaced_deployment.side_effect = RuntimeError("stop after reservation")
+
+        with self.assertRaisesRegex(RuntimeError, "stop after reservation"):
+            controller._restore(
+                {
+                    "metadata": {"namespace": "tenant-a", "uid": "restore-uid"},
+                    "spec": {"sandbox": "demo", "operation": "restore"},
+                }
+            )
+
+        controller._reserve_restore_node.assert_called_once_with("node-a")
+        controller._release_restore_node.assert_called_once_with("reservation-1")
 
     def test_restore_node_reservation_prevents_karpenter_disruption(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)

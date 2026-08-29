@@ -23,6 +23,7 @@ the container the host kernel ABI.
 - Reusable sandboxes, synchronous jobs, and detached jobs from one Python API
   and CLI.
 - Optional persistent EBS workspaces and IRSA-authorized S3 object storage.
+- A tenant-scoped virtual scheduler/controller API that never exposes Kubernetes credentials.
 - Restricted EKS endpoint, private workers, encrypted storage, control-plane
   and VPC flow logs, network policy, seccomp, and restricted pod privileges.
 - Terraform lockfile, automated acceptance tests, CI, Dependabot, and PyPI

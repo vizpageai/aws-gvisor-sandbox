@@ -10,6 +10,18 @@ high_availability_nat_gateway        = true
 
 gvisor_node_instance_types = ["m7i.large", "m7a.large", "m6i.large", "m6a.large", "m5.large", "m5a.large"]
 gvisor_max_size            = 4
+# Keep the common CPU environment resident on one ready worker. Pin it to the
+# AZ used for default EBS workspaces when predictable interactive latency is
+# more important than fully dynamic scale-to-zero.
+gvisor_warm_pool_replicas = 1
+gvisor_warm_pool_zone     = "us-east-1b"
+gvisor_warm_pool_instance_types = ["m7i.large", "m7a.large", "m6i.large"]
+gvisor_warm_pool_images = [
+  "docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65",
+  "docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03",
+  "docker.io/library/gcc@sha256:3ae15afe768b06d0c0fe088d822ba5f8045c26630bdacc8d8e7713cf5d8e7289",
+  "docker.io/library/rust@sha256:f75071363e7f4771769d4cf81b1b7b290e607f4d4459e8731f6abdcee9982dc8",
+]
 
 gvisor_release_channel = "release"
 gvisor_release_version = "20260817.0"
@@ -49,6 +61,7 @@ tags = {
 
 # Multi-tenant PostgreSQL (production defaults keep one cross-AZ failover reader).
 enable_chatgpt_multi_tenancy      = false
+enable_sandbox_automation         = false
 enable_aurora_tenant_databases    = false
 aurora_postgresql_engine_version  = "16.14"
 aurora_serverless_min_acu         = 0.5

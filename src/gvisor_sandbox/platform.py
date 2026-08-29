@@ -9,7 +9,7 @@ import shlex
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
@@ -49,6 +49,40 @@ CUDA_CHECKPOINT_SEQUENTIAL_ANNOTATION = "dev.gvisor.internal.checkpoint.cuda-che
 CUDA_CHECKPOINT_MOUNT = "/opt/gvisor-checkpoint"
 CUDA_CHECKPOINT_CONFIG_MAP = "gvisor-cuda-checkpoint-707fa7f54136"
 CPU_FEATURES_ANNOTATION = "dev.gvisor.internal.cpufeatures"
+PRESERVE_EXEC_PROCESSES_ANNOTATION = "dev.gvisor.internal.restore.preserve-exec-processes"
+PROCESS_SUPERVISOR_ANNOTATION = "sandbox.platform/process-supervisor"
+PROCESS_SUPERVISOR_VERSION = "v1"
+PROCESS_SUPERVISOR_ROOT = "/tmp/.gvisor-process-supervisor"
+WARM_CACHE_LABEL = "gvisor-warm-cache"
+WARM_CACHE_NAMESPACE = "gvisor-warm-system"
+PROCESS_SUPERVISOR_SCRIPT = f"""
+set -eu
+root={PROCESS_SUPERVISOR_ROOT}
+requests="$root/requests"
+queue="$root/queue"
+umask 077
+mkdir -p "$requests"
+rm -f "$queue"
+mkfifo "$queue"
+trap 'exit 0' TERM INT
+while :; do
+  request_id=''
+  IFS= read -r request_id < "$queue" || continue
+  case "$request_id" in
+    ''|*[!a-f0-9]*) continue ;;
+  esac
+  request="$requests/$request_id"
+  [ -f "$request/command" ] || continue
+  (
+    set +e
+    sh "$request/command" > "$request/output.pending" 2>&1
+    code=$?
+    mv "$request/output.pending" "$request/output"
+    printf '%s\n' "$code" > "$request/status.pending"
+    mv "$request/status.pending" "$request/status"
+  ) &
+done
+""".strip()
 # Common x86-64-v2/AVX2 features across the allowed current-generation AWS
 # CPU and GPU shapes. Hiding host-specific extensions makes gVisor checkpoints
 # portable between diversified Spot offerings.
@@ -85,6 +119,7 @@ class SandboxPlatform:
         checkpoint_restore_enabled: bool = False,
         checkpoint_helper_image: str | None = None,
         checkpoint_helper_config_map: str = CUDA_CHECKPOINT_CONFIG_MAP,
+        warm_cache_namespace: str | None = WARM_CACHE_NAMESPACE,
     ) -> None:
         self.namespace = namespace
         self.kube_context = kube_context
@@ -94,6 +129,7 @@ class SandboxPlatform:
         self.checkpoint_restore_enabled = checkpoint_restore_enabled
         self.checkpoint_helper_image = checkpoint_helper_image
         self.checkpoint_helper_config_map = checkpoint_helper_config_map
+        self.warm_cache_namespace = warm_cache_namespace
         self._core = None
         self._apps = None
         self._batch = None
@@ -236,6 +272,42 @@ class SandboxPlatform:
             database_proxy=proxy,
         )
         rendered = self._deployment(name, spec, replicas=deployment.spec.replicas or 0)
+        # Checkpoint and restore state is owned by the trusted controller and
+        # lives outside SandboxSpec. Re-rendering a Deployment must not erase
+        # that state, otherwise start_sandbox silently falls back to a cold
+        # scale-up after a successful checkpoint. Preserve all existing
+        # metadata while replacing only the durable platform spec annotation.
+        rendered_annotations = dict(rendered.metadata.annotations or {})
+        spec_annotation = rendered_annotations[SPEC_ANNOTATION]
+        rendered_annotations.update(deployment.metadata.annotations or {})
+        rendered_annotations[SPEC_ANNOTATION] = spec_annotation
+        rendered.metadata.annotations = rendered_annotations
+
+        # A restore in progress pins the replacement pod to the node where the
+        # verified image was staged and passes its trusted host path through a
+        # pod annotation. Database credential reconciliation must preserve both
+        # fields or it can roll the sandbox into an ordinary cold pod.
+        rendered_template_annotations = dict(rendered.spec.template.metadata.annotations or {})
+        rendered_template_annotations.update(deployment.spec.template.metadata.annotations or {})
+        rendered.spec.template.metadata.annotations = rendered_template_annotations
+        rendered.spec.template.spec.node_name = deployment.spec.template.spec.node_name
+
+        # Cross-AZ recovery can replace the workspace PVC while leaving the
+        # durable SandboxSpec pointed at its original claim. Keep the live PVC
+        # bindings by volume name so an unrelated database reconciliation
+        # cannot roll a restored sandbox back to an unavailable AZ-local EBS
+        # volume. Non-PVC volumes still come from the newly rendered spec.
+        existing_pvc_volumes = {
+            volume.name: volume
+            for volume in (deployment.spec.template.spec.volumes or [])
+            if volume.persistent_volume_claim is not None
+        }
+        rendered.spec.template.spec.volumes = [
+            existing_pvc_volumes.get(volume.name, volume)
+            if volume.persistent_volume_claim is not None
+            else volume
+            for volume in (rendered.spec.template.spec.volumes or [])
+        ] or None
         # A strategic-merge patch merges container environment entries by name.
         # That can retain a legacy valueFrom next to the new passwordless value,
         # producing either an invalid pod template or an accidental secret mount.
@@ -493,6 +565,15 @@ class SandboxPlatform:
         if self.checkpoint_restore_enabled:
             annotations[KARPENTER_PROTECTION_ANNOTATION] = "true"
             annotations[CPU_FEATURES_ANNOTATION] = PORTABLE_AMD64_CPU_FEATURES
+            # Managed terminals and background commands are detached from the
+            # original containerd exec caller. The patched runtime can safely
+            # retain those processes and rebuild their control-plane entries
+            # when the sandbox is restored.
+            annotations[PRESERVE_EXEC_PROCESSES_ANNOTATION] = "true"
+        # Durable commands must be forked by PID 1. Kubernetes/containerd exec
+        # sessions depend on host-side callers and cannot be resumed reliably
+        # from a gVisor checkpoint after those callers disappear.
+        annotations[PROCESS_SUPERVISOR_ANNOTATION] = PROCESS_SUPERVISOR_VERSION
         if self.checkpoint_restore_enabled and spec.gpu is not None:
             if not re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", self.checkpoint_helper_config_map):
                 raise ValueError("GPU checkpointing requires a valid immutable helper ConfigMap name")
@@ -563,12 +644,11 @@ class SandboxPlatform:
         if spec.ebs is not None:
             env.setdefault("SANDBOX_WORKSPACE", spec.ebs.mount_path)
 
+        # Requests and limits must stay identical: a Guaranteed pod's
+        # oom_score_adj is a constant, so a checkpoint stays restorable on a
+        # node whose memory capacity differs from where it was taken.
         requests = {"cpu": spec.resources.cpu, "memory": spec.resources.memory}
-        limits: dict[str, str] = {}
-        if spec.resources.cpu_limit:
-            limits["cpu"] = spec.resources.cpu_limit
-        if spec.resources.memory_limit:
-            limits["memory"] = spec.resources.memory_limit
+        limits: dict[str, str] = dict(requests)
         if spec.resources.ephemeral_storage:
             requests["ephemeral-storage"] = spec.resources.ephemeral_storage
             limits["ephemeral-storage"] = spec.resources.ephemeral_storage
@@ -629,7 +709,7 @@ class SandboxPlatform:
         container = client.V1Container(
             name="sandbox",
             image=spec.image,
-            command=command or ["sh", "-lc", "trap 'exit 0' TERM INT; while true; do sleep 3600; done"],
+            command=command or ["sh", "-c", PROCESS_SUPERVISOR_SCRIPT],
             env=[
                 *[client.V1EnvVar(name=key, value=value) for key, value in sorted(env.items())],
                 *[
@@ -687,9 +767,12 @@ class SandboxPlatform:
                             f"cn={proxy.upstream_host},min-version=TLS1.3"
                         ),
                     ],
+                    # Identical to the requests: one Burstable container would
+                    # put the whole pod in the Burstable QoS class and make the
+                    # sandbox's oom_score_adj node-dependent again.
                     resources=client.V1ResourceRequirements(
-                        requests={"cpu": "25m", "memory": "32Mi"},
-                        limits={"cpu": "200m", "memory": "128Mi"},
+                        requests={"cpu": "100m", "memory": "128Mi"},
+                        limits={"cpu": "100m", "memory": "128Mi"},
                     ),
                     volume_mounts=[
                         client.V1VolumeMount(
@@ -708,6 +791,24 @@ class SandboxPlatform:
                     ),
                 )
             )
+        affinity = None
+        if spec.gpu is None and self.warm_cache_namespace:
+            affinity = client.V1Affinity(
+                pod_affinity=client.V1PodAffinity(
+                    preferred_during_scheduling_ignored_during_execution=[
+                        client.V1WeightedPodAffinityTerm(
+                            weight=100,
+                            pod_affinity_term=client.V1PodAffinityTerm(
+                                label_selector=client.V1LabelSelector(
+                                    match_labels={"app": WARM_CACHE_LABEL}
+                                ),
+                                namespaces=[self.warm_cache_namespace],
+                                topology_key="kubernetes.io/hostname",
+                            ),
+                        )
+                    ]
+                )
+            )
         return client.V1PodSpec(
             automount_service_account_token=False,
             enable_service_links=False,
@@ -717,6 +818,7 @@ class SandboxPlatform:
             service_account_name=self._service_account(spec),
             containers=containers,
             init_containers=init_containers,
+            affinity=affinity,
             tolerations=tolerations,
             volumes=volumes or None,
             security_context=client.V1PodSecurityContext(seccomp_profile=client.V1SeccompProfile(type="RuntimeDefault")),
@@ -766,15 +868,58 @@ class SandboxPlatform:
 
     def _wait_for_sandbox(self, name: str, timeout_seconds: int) -> None:
         deadline = time.monotonic() + timeout_seconds
-        last_error: str | None = None
+        selector = f"{NAME_LABEL}={name},{KIND_LABEL}=sandbox"
+
+        # A one-second polling loop was visible in the interactive startup path:
+        # an already-ready gVisor pod could sit idle until the next poll. Watch the
+        # pod stream instead. This also replaces one list request per second per
+        # concurrent create with a single API-server watch connection.
+        pod = self._sandbox_pod(name, require=False)
+        if pod is not None and self._pod_ready(pod):
+            return
+        watcher = None
+        try:
+            from kubernetes import watch
+
+            watcher = watch.Watch()
+            remaining = max(1, int(deadline - time.monotonic()))
+            for event in watcher.stream(
+                self._core_api().list_namespaced_pod,
+                namespace=self.namespace,
+                label_selector=selector,
+                timeout_seconds=remaining,
+            ):
+                pod = event.get("object") if isinstance(event, dict) else None
+                if (
+                    pod is not None
+                    and pod.metadata.deletion_timestamp is None
+                    and self._pod_ready(pod)
+                ):
+                    return
+                if time.monotonic() >= deadline:
+                    break
+        except Exception:
+            # A watch can be closed during API-server rotation or an idle proxy
+            # timeout. Finish with a bounded low-frequency fallback instead of
+            # failing an otherwise healthy sandbox creation.
+            pass
+        finally:
+            if watcher is not None:
+                watcher.stop()
+
         while time.monotonic() < deadline:
             pod = self._sandbox_pod(name, require=False)
             if pod is not None and self._pod_ready(pod):
                 return
-            if pod is not None:
-                last_error = self._scheduling_error(pod.metadata.name) or last_error
-            time.sleep(1)
+            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+
+        pod = self._sandbox_pod(name, require=False)
+        if pod is not None and self._pod_ready(pod):
+            return
         message = f"Sandbox {name} did not become ready within {timeout_seconds}s"
+        last_error = None
+        if pod is not None:
+            last_error = self._scheduling_error(pod.metadata.name)
         if last_error:
             raise SchedulingError(f"{message}; last scheduling error: {last_error}")
         raise TimeoutError(message)
@@ -892,7 +1037,15 @@ class SandboxPlatform:
     @staticmethod
     def _stored_spec(annotations: Mapping[str, str]) -> SandboxSpec:
         raw = json.loads(annotations[SPEC_ANNOTATION])
-        raw["resources"] = ComputeResources(**raw.pop("resources"))
+        # Sandboxes created before sandboxes became Guaranteed QoS persisted
+        # cpu_limit and memory_limit. Those fields no longer exist, so drop any
+        # key the dataclass does not define instead of failing to read an
+        # existing sandbox.
+        stored_resources = raw.pop("resources")
+        known = {field.name for field in fields(ComputeResources)}
+        raw["resources"] = ComputeResources(
+            **{key: value for key, value in stored_resources.items() if key in known}
+        )
         if raw.get("gpu"):
             raw["gpu"] = GPU(**raw["gpu"])
         if raw.get("s3"):
@@ -1007,6 +1160,9 @@ class SandboxHandle:
 
     def exec(self, command: Sequence[str], *, timeout_seconds: int = 300) -> str:
         pod = self.platform._ready_sandbox_pod(self.name, timeout_seconds)
+        return self._exec_in_pod(pod, command, timeout_seconds=timeout_seconds)
+
+    def _exec_in_pod(self, pod: object, command: Sequence[str], *, timeout_seconds: int) -> str:
         return stream(
             self.platform._core_api().connect_get_namespaced_pod_exec,
             pod.metadata.name,
@@ -1023,10 +1179,34 @@ class SandboxHandle:
     def run(self, command: Sequence[str], *, timeout_seconds: int = 300) -> CommandResult:
         marker = f"__SANDBOX_EXIT_{uuid.uuid4().hex}__"
         shell_command = shlex.join(list(command))
-        output = self.exec(
-            ["sh", "-c", f"{shell_command}; code=$?; printf '\\n{marker}%s\\n' \"$code\""],
-            timeout_seconds=timeout_seconds,
-        )
+        pod = self.platform._ready_sandbox_pod(self.name, timeout_seconds)
+        annotations = pod.metadata.annotations or {}
+        if annotations.get(PROCESS_SUPERVISOR_ANNOTATION) == PROCESS_SUPERVISOR_VERSION:
+            request_id = uuid.uuid4().hex
+            request = f"{PROCESS_SUPERVISOR_ROOT}/requests/{request_id}"
+            client = (
+                "set -eu; umask 077; "
+                f"request={shlex.quote(request)}; mkdir -- \"$request\"; "
+                f"printf '%s\\n' {shlex.quote(shell_command)} > \"$request/command\"; "
+                f"printf '%s\\n' {shlex.quote(request_id)} > "
+                f"{shlex.quote(PROCESS_SUPERVISOR_ROOT + '/queue')}; "
+                "while [ ! -f \"$request/status\" ]; do sleep 0.05; done; "
+                "cat \"$request/output\"; code=$(cat \"$request/status\"); "
+                f"printf '\\n{marker}%s\\n' \"$code\"; "
+                "rm -rf -- \"$request\""
+            )
+            output = self._exec_in_pod(
+                pod,
+                ["sh", "-c", client],
+                timeout_seconds=timeout_seconds,
+            )
+        else:
+            # Compatibility for sandboxes created before the supervisor rollout.
+            output = self._exec_in_pod(
+                pod,
+                ["sh", "-c", f"{shell_command}; code=$?; printf '\\n{marker}%s\\n' \"$code\""],
+                timeout_seconds=timeout_seconds,
+            )
         before, separator, after = output.rpartition(marker)
         if not separator:
             raise RuntimeError("Sandbox command ended without an exit-code marker")

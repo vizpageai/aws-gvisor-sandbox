@@ -106,7 +106,7 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:48ad2475264abeb437c1c543e4e30d770e4400c2e71af7ab0ef2beb3e73798d8
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:09852a8f8e2db4503da078040f0201c59fdd80d1284566b36d98caa7d012ec9a
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
@@ -122,6 +122,20 @@ spec:
           value: gvisor-chatgpt-artifacts-045064753427-us-east-1
         - name: GVISOR_APP_USER_TABLE
           value: gvisor-chatgpt-users
+        # One MCP operation derives tenant IDs, namespace, S3 and EBS metadata
+        # several times. Cache the authenticated registry result briefly; the
+        # cache key includes the OIDC identity hash and never crosses tenants.
+        - name: GVISOR_APP_TENANT_RECORD_CACHE_SECONDS
+          value: "2"
+        - name: GVISOR_APP_AUTOMATION_TABLE
+          value: gvisor-sandbox-automations
+        - name: GVISOR_APP_AUTOMATION_WORKER_ENABLED
+          value: "true"
+        - name: GVISOR_APP_CAPABILITY_SIGNING_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: gvisor-chatgpt-app-secrets
+              key: capability-signing-secret
         # Aurora tenant databases are provisioned by the trusted MCP controller.
         - name: GVISOR_APP_DATABASE_ENABLED
           value: "true"
@@ -176,6 +190,8 @@ spec:
           value: http://gvisor-chatgpt-storage.default.svc.cluster.local:8000/storage/v1
         - name: GVISOR_APP_STORAGE_CLASS
           value: gvisor-gp3-encrypted
+        - name: GVISOR_APP_STORAGE_RECONCILE_TIMEOUT_SECONDS
+          value: "20"
         - name: GVISOR_APP_ALLOWED_IMAGES
           value: docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65,docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03,docker.io/library/gcc@sha256:3ae15afe768b06d0c0fe088d822ba5f8045c26630bdacc8d8e7713cf5d8e7289,docker.io/library/rust@sha256:f75071363e7f4771769d4cf81b1b7b290e607f4d4459e8731f6abdcee9982dc8
         - name: GVISOR_APP_CODEX_IMAGE
@@ -197,7 +213,7 @@ spec:
         - name: GVISOR_APP_CHECKPOINT_RESTORE
           value: "true"
         - name: GVISOR_APP_CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:19427375da757023af7527021213bfa2ff150cb6cf1ab527f0e7760b59bc0aa7
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:09852a8f8e2db4503da078040f0201c59fdd80d1284566b36d98caa7d012ec9a
         - name: GVISOR_APP_READ_SCOPE
           value: https://sandbox.vizpageai.com/mcp/read
         - name: GVISOR_APP_WRITE_SCOPE

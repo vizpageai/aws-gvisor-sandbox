@@ -144,11 +144,23 @@ resource "helm_release" "karpenter_resources" {
     gpuSubnetIDs    = concat(module.vpc.private_subnets, aws_subnet.karpenter_gpu_overflow[*].id)
     securityGroupID = module.eks.node_security_group_id
     tags            = local.tags
-    gvisorRelease   = var.gvisor_release_version
-    restoreEnabled  = var.enable_checkpoint_restore
+    # Checkpoints are compatible with the exact patched runsc build, not merely
+    # its upstream release. Including the reviewed binary digest in the node
+    # label prevents an old checkpoint from being restored by a different local
+    # patch revision while still downloading the pinned upstream release below.
+    gvisorRelease  = var.enable_checkpoint_restore ? "${var.gvisor_release_version}-restore-${substr(sha256(join(":", [var.checkpoint_restore_shim_sha256, var.checkpoint_restore_runsc_sha256])), 0, 12)}" : var.gvisor_release_version
+    restoreEnabled = var.enable_checkpoint_restore
     cpu = {
       instanceTypes = var.gvisor_node_instance_types
       maxNodes      = var.gvisor_max_size
+      warmPool = {
+        enabled       = var.gvisor_warm_pool_replicas > 0
+        replicas      = var.gvisor_warm_pool_replicas
+        namespace     = "gvisor-warm-system"
+        zone          = var.gvisor_warm_pool_zone
+        instanceTypes = var.gvisor_warm_pool_instance_types
+        images        = var.gvisor_warm_pool_images
+      }
       userData = templatefile("${path.module}/templates/gvisor-node-user-data.sh.tftpl", {
         cluster_name           = module.eks.cluster_name
         cluster_endpoint       = module.eks.cluster_endpoint

@@ -19,10 +19,8 @@ spec = SandboxSpec(
     gpu=GPU.from_type("nvidia-gpu"),
     resources=ComputeResources(
         cpu="2",
-        memory="10Gi",
+        memory="12Gi",
         ephemeral_storage="30Gi",
-        cpu_limit="4",
-        memory_limit="12Gi",
     ),
 )
 

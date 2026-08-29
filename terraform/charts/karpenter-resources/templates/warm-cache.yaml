@@ -1,0 +1,94 @@
+{{- if and .Values.cpu.warmPool .Values.cpu.warmPool.enabled }}
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: gvisor-warm-cache
+value: -10
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+description: "Low-priority capacity and immutable image cache for interactive gVisor sandboxes."
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.cpu.warmPool.namespace }}
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gvisor-warm-cache
+  namespace: {{ .Values.cpu.warmPool.namespace }}
+  labels:
+    app: gvisor-warm-cache
+spec:
+  replicas: {{ .Values.cpu.warmPool.replicas }}
+  selector:
+    matchLabels:
+      app: gvisor-warm-cache
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: gvisor-warm-cache
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      priorityClassName: gvisor-warm-cache
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      nodeSelector:
+        runtime.gvisor.dev/enabled: "true"
+{{- if .Values.cpu.warmPool.zone }}
+        topology.kubernetes.io/zone: {{ .Values.cpu.warmPool.zone | quote }}
+{{- end }}
+{{- if .Values.cpu.warmPool.instanceTypes }}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node.kubernetes.io/instance-type
+                    operator: In
+                    values:
+{{- range .Values.cpu.warmPool.instanceTypes }}
+                      - {{ . | quote }}
+{{- end }}
+{{- end }}
+      terminationGracePeriodSeconds: 5
+      containers:
+{{- range $index, $image := .Values.cpu.warmPool.images }}
+        - name: cache-{{ $index }}
+          image: {{ $image | quote }}
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - trap 'exit 0' TERM INT; while :; do sleep 3600; done
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi
+            limits:
+              cpu: 50m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+{{- end }}
+{{- end }}

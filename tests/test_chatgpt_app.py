@@ -12,7 +12,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from starlette.testclient import TestClient
 
 from gvisor_chatgpt_app import server
-from gvisor_sandbox import GPU, EBSBlockStorage, SandboxStatus
+from gvisor_sandbox import GPU, EBSBlockStorage, SandboxSpec, SandboxStatus
 
 
 class ChatGptAppTests(unittest.TestCase):
@@ -77,6 +77,41 @@ class ChatGptAppTests(unittest.TestCase):
         self.assertEqual(record["namespace"], "tenant-c2adeaed6ed66c8b")
 
     @patch("gvisor_chatgpt_app.server.get_access_token")
+    def test_tenant_registry_is_briefly_cached_per_authenticated_identity(self, get_token) -> None:
+        get_token.return_value = self.token
+        table = MagicMock()
+        table.get_item.return_value = {
+            "Item": {
+                "identity_hash": "identity",
+                "tenant_id": "a" * 24,
+                "namespace": f"tenant-{'a' * 24}",
+                "status": "active",
+            }
+        }
+        dynamodb = MagicMock()
+        dynamodb.Table.return_value = table
+        server._TENANT_RECORD_CACHE.set(None)
+        try:
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "GVISOR_APP_USER_TABLE": "users",
+                        "GVISOR_APP_TENANT_RECORD_CACHE_SECONDS": "2",
+                    },
+                    clear=True,
+                ),
+                patch("boto3.resource", return_value=dynamodb),
+            ):
+                first = server._tenant_record()
+                second = server._tenant_record()
+        finally:
+            server._TENANT_RECORD_CACHE.set(None)
+
+        self.assertEqual(first, second)
+        table.get_item.assert_called_once()
+
+    @patch("gvisor_chatgpt_app.server.get_access_token")
     def test_s3_prefix_is_tenant_scoped(self, get_token) -> None:
         get_token.return_value = self.token
         self.assertRegex(server._s3_prefix("demo"), r"^users/[0-9a-f]{16}/sandboxes/demo$")
@@ -102,6 +137,7 @@ class ChatGptAppTests(unittest.TestCase):
     def test_user_storage_resolves_cross_az_replacement_pvc(self) -> None:
         original = MagicMock()
         original.metadata.name = "storage-default"
+        original.metadata.deletion_timestamp = None
         original.metadata.labels = {
             "gvisor-sandbox/owner": "tenant-a",
             "gvisor-sandbox/storage": "default",
@@ -109,6 +145,7 @@ class ChatGptAppTests(unittest.TestCase):
         }
         migrated = MagicMock()
         migrated.metadata.name = "sandbox-xaz-123"
+        migrated.metadata.deletion_timestamp = None
         migrated.metadata.labels = {
             **original.metadata.labels,
             "sandbox.gvisor.dev/migrated": "true",
@@ -129,6 +166,65 @@ class ChatGptAppTests(unittest.TestCase):
             "label_selector"
         ]
         self.assertIn("gvisor-sandbox/owner=tenant-a", selector)
+
+    def test_ensure_user_storage_waits_for_terminating_claim_then_recreates(self) -> None:
+        terminating = MagicMock()
+        terminating.metadata.name = "storage-default"
+        terminating.metadata.deletion_timestamp = "2026-08-26T00:00:00Z"
+        terminating.metadata.labels = {
+            "gvisor-sandbox/owner": "tenant-a",
+            "gvisor-sandbox/storage": "default",
+            "gvisor-sandbox/kind": "user-storage",
+        }
+        fresh = MagicMock()
+        fresh.metadata.name = "storage-default"
+        fresh.metadata.deletion_timestamp = None
+        fresh.metadata.labels = dict(terminating.metadata.labels)
+        fresh.spec.resources.requests = {"storage": "8Gi"}
+        fresh.spec.storage_class_name = "gvisor-gp3-encrypted"
+        core = MagicMock()
+        core.list_namespaced_persistent_volume_claim.side_effect = [
+            MagicMock(items=[terminating]),
+            MagicMock(items=[terminating]),
+            MagicMock(items=[]),
+            MagicMock(items=[]),
+        ]
+        core.read_namespaced_persistent_volume_claim.return_value = fresh
+        platform = MagicMock(namespace="tenant-a")
+        platform._core_api.return_value = core
+
+        with (
+            patch.object(server, "_platform", return_value=platform),
+            patch.object(server, "_tenant_id", return_value="tenant-a"),
+            patch.object(server.time, "monotonic", return_value=1.0),
+            patch.object(server.time, "sleep"),
+        ):
+            volume = server._ensure_user_storage("default", 8, provision_tenant=False)
+
+        self.assertEqual(volume.pvc_name, "storage-default")
+        core.create_namespaced_persistent_volume_claim.assert_called_once()
+
+    def test_ensure_user_storage_reports_claim_still_terminating(self) -> None:
+        terminating = MagicMock()
+        terminating.metadata.name = "storage-default"
+        terminating.metadata.deletion_timestamp = "2026-08-26T00:00:00Z"
+        core = MagicMock()
+        core.list_namespaced_persistent_volume_claim.return_value.items = [terminating]
+        platform = MagicMock(namespace="tenant-a")
+        platform._core_api.return_value = core
+
+        with (
+            patch.object(server, "_platform", return_value=platform),
+            patch.object(server, "_tenant_id", return_value="tenant-a"),
+            patch.object(server.time, "monotonic", side_effect=[1.0, 22.0]),
+            patch.dict(
+                os.environ,
+                {"GVISOR_APP_STORAGE_RECONCILE_TIMEOUT_SECONDS": "20"},
+                clear=True,
+            ),
+            self.assertRaisesRegex(RuntimeError, "still being deleted.*retry"),
+        ):
+            server._ensure_user_storage("default", 8, provision_tenant=False)
 
     def test_tenant_policy_allows_eks_dns_service_ip(self) -> None:
         core = MagicMock()
@@ -151,6 +247,54 @@ class ChatGptAppTests(unittest.TestCase):
         dns_peers = policy.spec.egress[0].to
         self.assertEqual(dns_peers[1].ip_block.cidr, "172.20.0.10/32")
         self.assertEqual(policy.spec.ingress, [])
+
+    def test_current_tenant_infrastructure_skips_expensive_reconciliation(self) -> None:
+        record = {
+            "identity_hash": "identity",
+            "tenant_id": "a" * 24,
+            "namespace": f"tenant-{'a' * 24}",
+            "status": "active",
+            "tenant_resources_status": "active",
+            "tenant_resources_version": server.TENANT_RESOURCES_VERSION,
+        }
+        with (
+            patch.object(server, "_tenant_record", return_value=record),
+            patch.object(server, "_ensure_user_storage") as ensure_storage,
+            patch("kubernetes.config.load_kube_config") as load_config,
+            patch.dict(os.environ, {}, clear=True),
+        ):
+            resolved = server._ensure_tenant_resources()
+
+        self.assertEqual(resolved, record)
+        ensure_storage.assert_not_called()
+        load_config.assert_not_called()
+
+    def test_kubernetes_client_pool_is_cached_per_tenant_namespace(self) -> None:
+        server._platform_for_namespace.cache_clear()
+        try:
+            with (
+                patch.object(server, "_tenant_namespace", return_value="tenant-a"),
+                patch.dict(
+                    os.environ,
+                    {
+                        "GVISOR_APP_CHECKPOINT_RESTORE": "true",
+                        "GVISOR_APP_CHECKPOINT_HELPER_IMAGE": "helper@sha256:test",
+                    },
+                    clear=True,
+                ),
+            ):
+                first = server._platform()
+                second = server._platform()
+        finally:
+            server._platform_for_namespace.cache_clear()
+
+        self.assertIs(first, second)
+        self.assertEqual(first.namespace, "tenant-a")
+
+        with patch.object(server, "_tenant_namespace", return_value="tenant-b"):
+            third = server._platform()
+        self.assertIsNot(first, third)
+        server._platform_for_namespace.cache_clear()
 
     def test_tenant_policy_allows_only_own_trusted_database_gateway(self) -> None:
         core = MagicMock()
@@ -498,6 +642,57 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(platform.start.call_args.kwargs["wait"])
         self.assertFalse(platform.stop.call_args.kwargs["wait"])
 
+    async def test_start_sandbox_preserves_checkpoint_and_requests_restore(self) -> None:
+        platform = MagicMock()
+        platform.sandbox_spec.return_value = SandboxSpec()
+        events: list[str] = []
+        platform.latest_checkpoint.side_effect = lambda _name: events.append("checkpoint") or {
+            "s3Bucket": "checkpoints",
+            "s3Key": "checkpoints/tenant/sandbox/id.tar",
+            "sha256": "a" * 64,
+            "runtimeRelease": "20260817.0",
+            "restoreFormat": "directory-v1",
+            "image": "python@sha256:test",
+        }
+        platform.update_env.side_effect = lambda *_args: events.append("environment")
+        platform.request_restore.side_effect = lambda _name: events.append("restore") or {
+            "metadata": {"name": "restore-request"}
+        }
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_CHECKPOINT_RESTORE": "true",
+                },
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_tenant_id", return_value="0123456789abcdef"),
+            patch.object(server, "_platform", return_value=platform),
+            patch.object(
+                server,
+                "_ensure_tenant_resources",
+                side_effect=lambda: events.append("tenant") or {},
+            ),
+        ):
+            app = server.create_app()
+            result = await app.call_tool("start_sandbox", {"sandbox": "test"})
+
+        self.assertEqual(events, ["checkpoint", "tenant", "environment", "restore"])
+        self.assertEqual(result[1]["phase"], "RestoreRequested")
+        self.assertEqual(result[1]["checkpoint_request"], "restore-request")
+        platform.start.assert_not_called()
+
     async def test_new_sandbox_automatically_receives_scoped_s3_gateway(self) -> None:
         platform = MagicMock()
         platform.create.return_value.status.return_value = self._status()
@@ -757,3 +952,37 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spec.security_profile.value, "restricted")
         self.assertEqual(spec.ebs.pvc_name, "storage-default")
         self.assertFalse(platform.create.call_args.kwargs["wait"])
+
+    async def test_delete_sandbox_storage_never_deletes_shared_pvc(self) -> None:
+        platform = MagicMock()
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                },
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_platform", return_value=platform),
+            patch.object(server, "_tenant_id", return_value="0123456789abcdef"),
+        ):
+            app = server.create_app()
+            result = await app.call_tool(
+                "delete_sandbox_storage",
+                {"sandbox": "demo", "confirm_sandbox": "demo"},
+            )
+
+        platform.delete.assert_called_once_with(
+            "cgpt-0123456789abcdef-demo", delete_storage=False
+        )
+        self.assertFalse(result[1]["ebs_deleted"])
+        self.assertTrue(result[1]["storage_retained"])

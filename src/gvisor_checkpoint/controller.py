@@ -31,6 +31,8 @@ ACTIVE_WORKSPACE_PVC_ANNOTATION = "sandbox.gvisor.dev/active-workspace-pvc"
 PREVIOUS_WORKSPACE_PVC_ANNOTATION = "sandbox.gvisor.dev/previous-workspace-pvc"
 MIGRATED_WORKSPACE_PV_ANNOTATION = "sandbox.gvisor.dev/migrated-workspace-pv"
 SPOT_TAINT_KEY = "sandbox.gvisor.dev/spot-interruption"
+SPOT_EVENT_TYPE_ANNOTATION = f"{SPOT_TAINT_KEY}-type"
+KARPENTER_DISRUPTION_TAINT_KEY = "karpenter.sh/disrupted"
 TERMINAL_PHASES = {"Completed", "Failed"}
 SPOT_REASONS = {"EC2 Spot Instance Interruption Warning", "EC2 Instance Rebalance Recommendation"}
 LOGGER = logging.getLogger("gvisor-checkpoint-controller")
@@ -65,8 +67,11 @@ class ControllerConfig:
     periodic_cpu_seconds: int = 600
     periodic_gpu_seconds: int = 900
     restore_timeout_seconds: int = 900
+    restore_stabilization_seconds: int = 10
     same_az_cpu_timeout_seconds: int = 180
     same_az_gpu_timeout_seconds: int = 600
+    helper_progress_grace_seconds: int = 900
+    spot_retire_grace_seconds: int = 30
     request_retention_seconds: int = 86400
 
     @classmethod
@@ -89,8 +94,17 @@ class ControllerConfig:
             periodic_cpu_seconds=int(os.getenv("CHECKPOINT_PERIODIC_CPU_SECONDS", "600")),
             periodic_gpu_seconds=int(os.getenv("CHECKPOINT_PERIODIC_GPU_SECONDS", "900")),
             restore_timeout_seconds=int(os.getenv("CHECKPOINT_RESTORE_TIMEOUT_SECONDS", "900")),
+            restore_stabilization_seconds=int(
+                os.getenv("CHECKPOINT_RESTORE_STABILIZATION_SECONDS", "10")
+            ),
             same_az_cpu_timeout_seconds=int(os.getenv("CHECKPOINT_SAME_AZ_CPU_TIMEOUT_SECONDS", "180")),
             same_az_gpu_timeout_seconds=int(os.getenv("CHECKPOINT_SAME_AZ_GPU_TIMEOUT_SECONDS", "600")),
+            helper_progress_grace_seconds=int(
+                os.getenv("CHECKPOINT_HELPER_PROGRESS_GRACE_SECONDS", "900")
+            ),
+            spot_retire_grace_seconds=int(
+                os.getenv("CHECKPOINT_SPOT_RETIRE_GRACE_SECONDS", "30")
+            ),
             request_retention_seconds=int(os.getenv("CHECKPOINT_REQUEST_RETENTION_SECONDS", "86400")),
         )
 
@@ -137,6 +151,7 @@ class CheckpointController:
 
     def reconcile_once(self) -> None:
         self._drain_interruption_events()
+        self._drain_karpenter_disruptions()
         requests = self.custom.list_cluster_custom_object(GROUP, VERSION, PLURAL).get("items", [])
         for request in requests:
             phase = request.get("status", {}).get("phase", "Pending")
@@ -174,6 +189,7 @@ class CheckpointController:
         self._schedule_periodic_checkpoints()
         self._recover_missing_nodes()
         self._track_active_nodes()
+        self._retire_interrupted_nodes()
         self._gc_checkpoint_requests()
 
     def _managed_deployment(self, namespace: str, sandbox: str):
@@ -224,7 +240,7 @@ class CheckpointController:
         if node is None:
             LOGGER.info("interruption event does not target a registered node", extra={"instance_id": instance_id})
             return
-        self._taint_interrupted_node(node, event_id)
+        self._taint_interrupted_node(node, event_id, detail_type)
         pods = self.core.list_pod_for_all_namespaces(
             field_selector=f"spec.nodeName={node.metadata.name}",
             label_selector=f"{MANAGED_LABEL}=true,{KIND_LABEL}=sandbox",
@@ -261,7 +277,7 @@ class CheckpointController:
                 extra={"instance_id": instance_id, "node": node.metadata.name, "sandbox": sandbox},
             )
 
-    def _taint_interrupted_node(self, node: Any, event_id: str) -> None:
+    def _taint_interrupted_node(self, node: Any, event_id: str, detail_type: str) -> None:
         """Keep checkpoint helpers and replacement pods off a doomed node.
 
         A hostname ``NotIn`` affinity prevents Karpenter from provisioning a
@@ -283,11 +299,143 @@ class CheckpointController:
                     "annotations": {
                         f"{SPOT_TAINT_KEY}-event": event_id[:128],
                         f"{SPOT_TAINT_KEY}-at": datetime.now(timezone.utc).isoformat(),
+                        SPOT_EVENT_TYPE_ANNOTATION: detail_type[:128],
                     }
                 },
                 "spec": {"taints": taints},
             },
         )
+
+    def _retire_interrupted_nodes(self) -> None:
+        """Retire drained Spot nodes instead of leaving permanent dead capacity.
+
+        Rebalance recommendations do not guarantee that EC2 terminates the
+        instance. The interruption taint is intentionally permanent so no new
+        tenant work lands on a risky node, but that means the controller must
+        finish the lifecycle after checkpoint handoff. Deleting the Karpenter
+        Node object invokes its termination finalizer, which drains remaining
+        platform pods and terminates the backing instance safely.
+        """
+
+        now = datetime.now(timezone.utc)
+        for node in self.core.list_node().items:
+            if node.metadata.deletion_timestamp is not None:
+                continue
+            taints = node.spec.taints or []
+            if not any(taint.key == SPOT_TAINT_KEY for taint in taints):
+                continue
+            labels = node.metadata.labels or {}
+            if not labels.get("karpenter.sh/nodepool"):
+                LOGGER.error(
+                    "refusing to retire interrupted node not owned by Karpenter",
+                    extra={"node": node.metadata.name},
+                )
+                continue
+            interrupted_at = (node.metadata.annotations or {}).get(f"{SPOT_TAINT_KEY}-at", "")
+            try:
+                age = (now - datetime.fromisoformat(interrupted_at)).total_seconds()
+            except (TypeError, ValueError):
+                # Old taints without a trustworthy timestamp require operator
+                # review instead of an unbounded or immediate node deletion.
+                LOGGER.error(
+                    "interrupted node has no valid retirement timestamp",
+                    extra={"node": node.metadata.name},
+                )
+                continue
+            if age < self.settings.spot_retire_grace_seconds:
+                continue
+            pods = self.core.list_pod_for_all_namespaces(
+                field_selector=f"spec.nodeName={node.metadata.name}"
+            ).items
+            blockers = []
+            for pod in pods:
+                if pod.metadata.deletion_timestamp is not None:
+                    continue
+                pod_labels = pod.metadata.labels or {}
+                managed_sandbox = (
+                    pod_labels.get(MANAGED_LABEL) == "true"
+                    and pod_labels.get(KIND_LABEL) == "sandbox"
+                )
+                checkpoint_helper = pod_labels.get("app") in {
+                    "gvisor-checkpoint-helper",
+                    "gvisor-checkpoint-reservation",
+                }
+                if managed_sandbox or checkpoint_helper:
+                    blockers.append(f"{pod.metadata.namespace}/{pod.metadata.name}")
+            if blockers:
+                LOGGER.info(
+                    "interrupted node retirement waits for checkpoint handoff",
+                    extra={"node": node.metadata.name, "blockers": blockers},
+                )
+                continue
+            LOGGER.warning(
+                "retiring drained interrupted Karpenter node",
+                extra={
+                    "node": node.metadata.name,
+                    "event_type": (node.metadata.annotations or {}).get(
+                        SPOT_EVENT_TYPE_ANNOTATION, "unknown"
+                    ),
+                },
+            )
+            self.core.delete_node(node.metadata.name)
+
+    def _drain_karpenter_disruptions(self) -> None:
+        """Proactively migrate sandboxes off nodes Karpenter is voluntarily
+        replacing (consolidation, drift, expiration).
+
+        A restored sandbox's Deployment is pinned to its node via a
+        ``spec.nodeName`` patch (see ``_restore``). Karpenter evicts pods on
+        such a node on its own schedule, bypassing PodDisruptionBudgets, but
+        never deletes the Node object until it is fully drained. Without this
+        step, a pinned Deployment simply recreates its pod on the very same
+        tainted node every time Karpenter evicts it, which both pods flap
+        forever and prevents the node from ever finishing its drain. Moving
+        the sandbox off proactively - the same way a genuine Spot
+        interruption notice is handled - breaks that standoff.
+        """
+
+        nodes = self.core.list_node().items
+        for node in nodes:
+            taints = node.spec.taints or []
+            if not any(taint.key == KARPENTER_DISRUPTION_TAINT_KEY for taint in taints):
+                continue
+            pods = self.core.list_pod_for_all_namespaces(
+                field_selector=f"spec.nodeName={node.metadata.name}",
+                label_selector=f"{MANAGED_LABEL}=true,{KIND_LABEL}=sandbox",
+            ).items
+            for pod in pods:
+                if pod.metadata.deletion_timestamp is not None:
+                    continue
+                sandbox = (pod.metadata.labels or {}).get("sandbox.platform/name")
+                if not sandbox:
+                    continue
+                token = hashlib.sha256(
+                    f"{node.metadata.name}:{pod.metadata.namespace}:{sandbox}".encode()
+                ).hexdigest()[:10]
+                name = f"{sandbox[:45].rstrip('-')}-drain-{token}"
+                body = {
+                    "apiVersion": f"{GROUP}/{VERSION}",
+                    "kind": "SandboxCheckpoint",
+                    "metadata": {"name": name, "namespace": pod.metadata.namespace},
+                    "spec": {
+                        "sandbox": sandbox,
+                        "operation": "checkpoint",
+                        "stopAfterCheckpoint": True,
+                        "resumeAfterCheckpoint": True,
+                        "reason": "spot-karpenter-disrupted",
+                    },
+                }
+                try:
+                    self.custom.create_namespaced_custom_object(
+                        GROUP, VERSION, pod.metadata.namespace, PLURAL, body
+                    )
+                except Exception as exc:
+                    if getattr(exc, "status", None) != 409:
+                        raise
+                LOGGER.warning(
+                    "queued proactive recovery off Karpenter-disrupted node",
+                    extra={"node": node.metadata.name, "namespace": pod.metadata.namespace, "sandbox": sandbox},
+                )
 
     def _schedule_periodic_checkpoints(self) -> None:
         deployments = self.apps.list_deployment_for_all_namespaces(
@@ -394,17 +542,33 @@ class CheckpointController:
         pod = pods[0]
         source_node = self.core.read_node(pod.spec.node_name)
         node_labels = source_node.metadata.labels or {}
-        self._kubelet_checkpoint(pod.spec.node_name, namespace, pod.metadata.name)
-        uid = request["metadata"]["uid"]
-        key = f"checkpoints/{namespace}/{sandbox}/{uid}.tar"
-        artifact = self._run_helper(
-            "upload",
-            pod.spec.node_name,
-            namespace,
-            sandbox,
-            pod_name=pod.metadata.name,
-            key=key,
-        )
+        stop_after = request["spec"].get("stopAfterCheckpoint", True)
+        # A stopped sandbox leaves its worker empty and eligible for immediate
+        # Karpenter disruption. Reserve the source node before checkpointing so
+        # the trusted uploader can retrieve the host artifact after compute is
+        # scaled to zero.
+        reservation = self._reserve_restore_node(pod.spec.node_name) if stop_after else None
+        try:
+            self._kubelet_checkpoint(pod.spec.node_name, namespace, pod.metadata.name)
+            # The patched shim uses --leave-running so periodic recovery points
+            # do not interrupt live sandboxes. For an explicit stop or Spot
+            # handoff, stop immediately after the state file is committed before
+            # image upload so EBS cannot drift while a large artifact is copied.
+            if stop_after:
+                self._stop_sandbox(namespace, sandbox)
+            uid = request["metadata"]["uid"]
+            key = f"checkpoints/{namespace}/{sandbox}/{uid}.tar"
+            artifact = self._run_helper(
+                "upload",
+                pod.spec.node_name,
+                namespace,
+                sandbox,
+                pod_name=pod.metadata.name,
+                key=key,
+            )
+        finally:
+            if reservation:
+                self._release_restore_node(reservation)
         reason = request.get("spec", {}).get("reason", "")
         spot_recovery = reason.startswith("spot-")
         # Persist the process artifact before stopping a Spot sandbox so a
@@ -429,8 +593,6 @@ class CheckpointController:
         if spot_recovery:
             metadata["workspaceSnapshotRequired"] = "true"
             self._patch_checkpoint_metadata(namespace, sandbox, metadata)
-        if request["spec"].get("stopAfterCheckpoint", True):
-            self._stop_sandbox(namespace, sandbox)
         snapshot = self._snapshot_workspace(
             deployment,
             namespace,
@@ -563,7 +725,6 @@ class CheckpointController:
                 deployment=deployment,
                 runtime_release=runtime_release,
                 target_zone=source_zone,
-                capacity_type="on-demand",
                 timeout=same_az_timeout,
             )
         except TimeoutError:
@@ -583,13 +744,16 @@ class CheckpointController:
                 deployment=deployment,
                 runtime_release=runtime_release,
                 excluded_zone=source_zone,
-                capacity_type="on-demand",
                 timeout=self.settings.restore_timeout_seconds,
             )
         destination_node = self.core.read_node(staged["nodeName"])
         destination_zone = (destination_node.metadata.labels or {}).get("topology.kubernetes.io/zone")
         cross_az = bool(workspace and destination_zone and destination_zone != source_zone)
-        reservation = self._reserve_restore_node(staged["nodeName"]) if cross_az else None
+        # The download helper exits before the sandbox pod is scheduled, so the
+        # staged node is briefly empty and Karpenter reclaims it as "Empty",
+        # destroying the checkpoint it just staged. Hold the node for the whole
+        # restore, not only while a cross-AZ volume is materialized.
+        reservation = self._reserve_restore_node(staged["nodeName"])
         migration = None
         try:
             if cross_az and destination_zone is not None:
@@ -727,6 +891,29 @@ class CheckpointController:
         kwargs["_request_timeout"] = 105
         return self.api_client.call_api(path, "POST", **kwargs)
 
+    @staticmethod
+    def _verify_runtime_release(result: dict[str, Any], runtime_release: str, node_name: str | None) -> None:
+        """Reject a staging node whose installed runtime is not the checkpointed one.
+
+        ``sandbox.gvisor.dev/runtime-release`` is a static Karpenter NodePool
+        label, so a node that bootstrapped without the patched runsc/shim still
+        advertises it. Restoring there fails deep inside gVisor with an opaque
+        spec-validation error, so compare the digest the helper computed from
+        the binaries on disk against the release the checkpoint was taken on.
+        """
+
+        expected = runtime_release.rsplit("-", 1)[-1]
+        observed = result.get("runtimeDigest")
+        if not observed:
+            raise RuntimeError(
+                f"restore helper on node {node_name} did not report an installed gVisor runtime digest"
+            )
+        if observed != expected:
+            raise RuntimeError(
+                f"node {node_name} advertises gVisor runtime release {runtime_release} but its installed "
+                f"binaries hash to {observed}; refusing to restore onto an incompatible runtime"
+            )
+
     def _run_helper(
         self,
         operation: str,
@@ -762,6 +949,18 @@ class CheckpointController:
         host_path = "/var/lib/kubelet/checkpoints" if operation == "upload" else "/var/lib/criu-dumps"
         volumes = [client.V1Volume(name="checkpoint-host", host_path=client.V1HostPathVolumeSource(path=host_path, type="DirectoryOrCreate"))]
         mounts = [client.V1VolumeMount(name="checkpoint-host", mount_path="/checkpoint-host")]
+        if operation == "download":
+            # Read-only so the helper can identify the runtime actually
+            # installed on this node without being able to replace it.
+            volumes.append(
+                client.V1Volume(
+                    name="runtime-bin",
+                    host_path=client.V1HostPathVolumeSource(path="/usr/local/bin", type="Directory"),
+                )
+            )
+            mounts.append(
+                client.V1VolumeMount(name="runtime-bin", mount_path="/runtime-bin", read_only=True)
+            )
         node_selector = None
         tolerations: list[Any] = []
         if not node_name:
@@ -834,6 +1033,8 @@ class CheckpointController:
                 raise RuntimeError(f"checkpoint helper failed: {logs[-1500:]}")
             result = _parse_helper_result(logs)
             result["nodeName"] = completed.spec.node_name
+            if operation == "download" and runtime_release:
+                self._verify_runtime_release(result, runtime_release, completed.spec.node_name)
             return result
         finally:
             self.core.delete_namespaced_pod(helper_name, self.settings.helper_namespace, grace_period_seconds=0)
@@ -1161,16 +1362,33 @@ class CheckpointController:
 
     def _wait_helper(self, name: str, timeout: int = 900):
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        progress_deadline: float | None = None
+        while True:
             self._heartbeat()
             pod = self.core.read_namespaced_pod(name, self.settings.helper_namespace)
             if pod.status.phase in {"Succeeded", "Failed"}:
                 return pod
+            now = time.monotonic()
+            # Provisioning a cold node can consume almost the entire placement
+            # budget. Once Kubernetes has assigned a node, allow a separate,
+            # bounded execution grace period instead of killing the helper as
+            # its image pull or S3 transfer begins.
+            if pod.spec.node_name and progress_deadline is None:
+                progress_deadline = max(
+                    deadline,
+                    now + self.settings.helper_progress_grace_seconds,
+                )
+            effective_deadline = progress_deadline or deadline
+            if now >= effective_deadline:
+                break
             time.sleep(2)
-        raise TimeoutError(f"checkpoint helper {name} timed out")
+        stage = "after node assignment" if progress_deadline is not None else "while scheduling"
+        raise TimeoutError(f"checkpoint helper {name} timed out {stage}")
 
     def _wait_pod_ready(self, namespace: str, sandbox: str, timeout: int) -> Any:
         deadline = time.monotonic() + timeout
+        ready_uid: str | None = None
+        ready_since: float | None = None
         while time.monotonic() < deadline:
             self._heartbeat()
             pods = self.core.list_namespaced_pod(
@@ -1183,7 +1401,28 @@ class CheckpointController:
                     condition.type == "Ready" and condition.status == "True"
                     for condition in (pod.status.conditions or [])
                 ):
-                    return pod
+                    statuses = pod.status.container_statuses or []
+                    unhealthy = any(
+                        status.restart_count
+                        or (status.state and status.state.terminated is not None)
+                        for status in statuses
+                    )
+                    uid = str(pod.metadata.uid or pod.metadata.name)
+                    now = time.monotonic()
+                    if unhealthy:
+                        ready_uid = None
+                        ready_since = None
+                    elif uid != ready_uid:
+                        ready_uid = uid
+                        ready_since = now
+                    elif ready_since is not None and (
+                        now - ready_since >= self.settings.restore_stabilization_seconds
+                    ):
+                        # Do not report a transiently Ready replacement as a
+                        # completed restore. Re-read it after a stabilization
+                        # window so an immediate shim/runtime exit is surfaced.
+                        return pod
+                    continue
                 if pod.status.phase == "Failed":
                     raise RuntimeError(f"restored sandbox pod {pod.metadata.name} failed")
                 for container_status in pod.status.container_statuses or []:
@@ -1361,6 +1600,24 @@ class CheckpointController:
         finally:
             self.core.delete_namespaced_pod(name, self.settings.helper_namespace, grace_period_seconds=0)
 
+    def _release_lost_node_pin(self, deployment: Any) -> None:
+        """Stop a sandbox still pinned to a node that no longer exists."""
+
+        self.apps.patch_namespaced_deployment(
+            deployment.metadata.name,
+            deployment.metadata.namespace,
+            {"spec": {"template": {"spec": {"nodeName": None}}}},
+        )
+        self.apps.patch_namespaced_deployment_scale(
+            deployment.metadata.name,
+            deployment.metadata.namespace,
+            {"spec": {"replicas": 0}},
+        )
+        LOGGER.warning(
+            "released sandbox pinned to a deleted node; awaiting explicit retry",
+            extra={"namespace": deployment.metadata.namespace, "sandbox": deployment.metadata.name},
+        )
+
     def _recover_missing_nodes(self) -> None:
         deployments = self.apps.list_deployment_for_all_namespaces(label_selector=f"{MANAGED_LABEL}=true,{KIND_LABEL}=sandbox").items
         for deployment in deployments:
@@ -1368,16 +1625,21 @@ class CheckpointController:
             node = annotations.get(ACTIVE_NODE_ANNOTATION) or deployment.spec.template.spec.node_name
             if not node or not annotations.get(f"{LATEST_PREFIX}s3Key") or (deployment.spec.replicas or 0) != 1:
                 continue
-            if annotations.get(RECOVERY_REQUEST_ANNOTATION):
-                # A failed automatic recovery remains stopped for an explicit
-                # user/admin retry instead of creating an unbounded stream of
-                # GPU NodeClaims and restore requests. Success clears this
-                # guard in _set_active_node.
-                continue
             try:
                 self.core.read_node(node)
+                continue
             except Exception as exc:
                 if getattr(exc, "status", None) != 404:
+                    continue
+                if annotations.get(RECOVERY_REQUEST_ANNOTATION):
+                    # A failed automatic recovery remains stopped for an
+                    # explicit user/admin retry instead of creating an
+                    # unbounded stream of GPU NodeClaims and restore requests.
+                    # Success clears this guard in _set_active_node. The
+                    # deployment is still pinned to the node that vanished, so
+                    # release it here; otherwise the ReplicaSet recreates a pod
+                    # against a deleted node forever and never schedules.
+                    self._release_lost_node_pin(deployment)
                     continue
                 recovery_token = hashlib.sha256(
                     f"{node}:{annotations[f'{LATEST_PREFIX}s3Key']}".encode()

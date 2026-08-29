@@ -5,6 +5,9 @@ MCP server. It lets ChatGPT create a tenant-scoped sandbox, run generated code,
 and retain artifacts in EBS or S3 rather than relying on ChatGPT's built-in
 execution environment.
 
+For tenant-scoped Kubernetes-style scheduling without Kubernetes access, see the
+[virtual sandbox control plane](virtual-control-plane.md).
+
 The app does not disable or replace OpenAI's internal tools globally. When a
 conversation enables this app, its tool descriptions tell ChatGPT to use the
 AWS gVisor tools for code execution and persistent artifacts.

@@ -93,7 +93,7 @@ rules:
   verbs: [create, get, list, watch, patch, delete]
 - apiGroups: [""]
   resources: [nodes]
-  verbs: [get, list, watch, patch]
+  verbs: [delete, get, list, watch, patch]
 - apiGroups: [""]
   resources: [nodes/proxy]
   verbs: [create, get]
@@ -132,13 +132,13 @@ spec:
       serviceAccountName: gvisor-checkpoint-controller
       containers:
       - name: controller
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:48ad2475264abeb437c1c543e4e30d770e4400c2e71af7ab0ef2beb3e73798d8
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:09852a8f8e2db4503da078040f0201c59fdd80d1284566b36d98caa7d012ec9a
         command: [gvisor-checkpoint-controller]
         env:
         - name: CHECKPOINT_S3_BUCKET
           value: gvisor-chatgpt-artifacts-045064753427-us-east-1
         - name: CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:19427375da757023af7527021213bfa2ff150cb6cf1ab527f0e7760b59bc0aa7
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:09852a8f8e2db4503da078040f0201c59fdd80d1284566b36d98caa7d012ec9a
         - name: CHECKPOINT_SERVICE_ACCOUNT
           value: gvisor-checkpoint-controller
         - name: CHECKPOINT_MAX_BYTES
@@ -151,6 +151,20 @@ spec:
           value: "900"
         - name: CHECKPOINT_RESTORE_TIMEOUT_SECONDS
           value: "900"
+        # A restored pod must remain Ready with zero container restarts before
+        # the controller publishes a successful operation.
+        - name: CHECKPOINT_RESTORE_STABILIZATION_SECONDS
+          value: "10"
+        # Once a helper is assigned to a node, give image pulls and large
+        # checkpoint transfers their own deadline instead of consuming the
+        # capacity-provisioning budget.
+        - name: CHECKPOINT_HELPER_PROGRESS_GRACE_SECONDS
+          value: "900"
+        # Rebalance recommendations can leave healthy-looking instances alive
+        # indefinitely. Once tenant/helper workloads have moved, delete the
+        # Karpenter Node so its finalizer drains and terminates the instance.
+        - name: CHECKPOINT_SPOT_RETIRE_GRACE_SECONDS
+          value: "30"
         # Prefer reattaching the existing volume. If that AZ cannot schedule
         # within this bound, stage in another enabled regional AZ and restore
         # a replacement EBS volume from the controller-owned snapshot.

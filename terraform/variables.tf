@@ -69,6 +69,59 @@ variable "gvisor_max_size" {
   default     = 4
 }
 
+variable "gvisor_warm_pool_replicas" {
+  description = "Low-priority image-cache pods that deliberately retain ready CPU sandbox capacity."
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.gvisor_warm_pool_replicas >= 0 && var.gvisor_warm_pool_replicas <= var.gvisor_max_size
+    error_message = "gvisor_warm_pool_replicas must be between zero and gvisor_max_size."
+  }
+}
+
+variable "gvisor_warm_pool_zone" {
+  description = "Optional AZ for the warm CPU pool. Pin this to the default EBS workspace AZ for consistently fast attachment."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.gvisor_warm_pool_zone == null || can(regex("^[a-z]{2}-[a-z]+-[0-9][a-z]$", var.gvisor_warm_pool_zone))
+    error_message = "gvisor_warm_pool_zone must be null or an Availability Zone such as us-east-1b."
+  }
+}
+
+variable "gvisor_warm_pool_images" {
+  description = "Immutable CPU sandbox images kept resident by each warm-pool pod."
+  type        = list(string)
+  default = [
+    "docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65",
+    "docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03",
+    "docker.io/library/gcc@sha256:3ae15afe768b06d0c0fe088d822ba5f8045c26630bdacc8d8e7713cf5d8e7289",
+    "docker.io/library/rust@sha256:f75071363e7f4771769d4cf81b1b7b290e607f4d4459e8731f6abdcee9982dc8",
+  ]
+
+  validation {
+    condition = (
+      length(var.gvisor_warm_pool_images) > 0 &&
+      alltrue([for image in var.gvisor_warm_pool_images : can(regex("@sha256:[0-9a-f]{64}$", image))])
+    )
+    error_message = "gvisor_warm_pool_images must contain one or more digest-pinned images."
+  }
+}
+
+variable "gvisor_warm_pool_instance_types" {
+  description = "Current-generation CPU shapes reserved for latency-sensitive warm sandbox capacity."
+  type        = list(string)
+  default     = ["m7i.large", "m7a.large", "m6i.large"]
+
+  validation {
+    condition     = length(var.gvisor_warm_pool_instance_types) >= 3
+    error_message = "Provide at least three warm-pool instance types to preserve Karpenter Spot diversity."
+  }
+}
+
 variable "gvisor_release_channel" {
   description = "gVisor release channel path segment used by the public release bucket."
   type        = string
@@ -346,6 +399,23 @@ variable "chatgpt_user_table_name" {
   description = "DynamoDB table mapping OAuth identities to opaque tenant records."
   type        = string
   default     = "gvisor-chatgpt-users"
+}
+
+variable "enable_sandbox_automation" {
+  description = "Create the tenant-scoped virtual scheduler/controller control plane."
+  type        = bool
+  default     = false
+
+  validation {
+    condition     = !var.enable_sandbox_automation || var.enable_chatgpt_multi_tenancy
+    error_message = "enable_sandbox_automation requires enable_chatgpt_multi_tenancy."
+  }
+}
+
+variable "sandbox_automation_table_name" {
+  description = "DynamoDB table containing virtual automations and run history."
+  type        = string
+  default     = "gvisor-sandbox-automations"
 }
 
 variable "enable_aurora_tenant_databases" {
