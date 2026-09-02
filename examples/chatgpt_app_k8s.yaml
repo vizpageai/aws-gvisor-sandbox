@@ -86,6 +86,92 @@ roleRef:
   kind: ClusterRole
   name: gvisor-chatgpt-tenant-controller
 ---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gvisor-instant-pool
+  labels:
+    kubernetes.io/metadata.name: gvisor-instant-pool
+    sandbox.gvisor.dev/purpose: neutral-instant-pool
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: neutral-pool-quota
+  namespace: gvisor-instant-pool
+spec:
+  hard:
+    pods: "200"
+    requests.cpu: "100"
+    limits.cpu: "200"
+    requests.memory: 256Gi
+    limits.memory: 512Gi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: neutral-pool-default-deny
+  namespace: gvisor-instant-pool
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: neutral-pool-claimed-egress
+  namespace: gvisor-instant-pool
+spec:
+  podSelector:
+    matchLabels:
+      sandbox.platform/managed: "true"
+      sandbox.platform/claimed: "true"
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    - ipBlock:
+        cidr: 172.20.0.10/32
+    ports:
+    - {protocol: UDP, port: 53}
+    - {protocol: TCP, port: 53}
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: default
+      podSelector:
+        matchLabels:
+          app: gvisor-chatgpt-app
+    ports:
+    - {protocol: TCP, port: 8000}
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: gvisor-database-gateway
+      podSelector:
+        matchLabels:
+          sandbox.gvisor.dev/database-gateway: "true"
+    ports:
+    - {protocol: TCP, port: 5432}
+  - to:
+    - ipBlock:
+        cidr: 0.0.0.0/0
+        except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]
+    ports:
+    - {protocol: TCP, port: 80}
+    - {protocol: TCP, port: 443}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -106,7 +192,7 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:09852a8f8e2db4503da078040f0201c59fdd80d1284566b36d98caa7d012ec9a
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:258432e8fd98551e8558b603b27ff8780705026592d3157941d6e82cd18384ea
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
@@ -186,6 +272,8 @@ spec:
             secretKeyRef:
               name: gvisor-chatgpt-app-secrets
               key: storage-signing-secret
+        - name: GVISOR_APP_STORAGE_TOKEN_TTL_SECONDS
+          value: "86400"
         - name: GVISOR_APP_SANDBOX_STORAGE_ENDPOINT
           value: http://gvisor-chatgpt-storage.default.svc.cluster.local:8000/storage/v1
         - name: GVISOR_APP_STORAGE_CLASS
@@ -213,7 +301,28 @@ spec:
         - name: GVISOR_APP_CHECKPOINT_RESTORE
           value: "true"
         - name: GVISOR_APP_CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:09852a8f8e2db4503da078040f0201c59fdd80d1284566b36d98caa7d012ec9a
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:258432e8fd98551e8558b603b27ff8780705026592d3157941d6e82cd18384ea
+        - name: GVISOR_APP_MAX_INSTANT_WORKSPACE_GIB
+          value: "20"
+        # Common disposable CPU profiles claim one-time-use, tenant-neutral
+        # gVisor Pods. Slots contain no tenant identity until an atomic claim.
+        - name: GVISOR_APP_NEUTRAL_POOL_ENABLED
+          value: "true"
+        - name: GVISOR_APP_NEUTRAL_POOL_NAMESPACE
+          value: gvisor-instant-pool
+        - name: GVISOR_APP_NEUTRAL_POOL_IMAGES
+          value: python,node
+        - name: GVISOR_APP_NEUTRAL_POOL_SIZE
+          value: "2"
+        - name: GVISOR_APP_NEUTRAL_POOL_IDLE_SECONDS
+          value: "900"
+        - name: GVISOR_APP_NEUTRAL_POOL_RECONCILE_SECONDS
+          value: "5"
+        # Uncommon image/resource profiles retain the tenant-local fallback.
+        - name: GVISOR_APP_INSTANT_WARM_POOL_PER_TENANT
+          value: "1"
+        - name: GVISOR_APP_INSTANT_WARM_POOL_IDLE_SECONDS
+          value: "900"
         - name: GVISOR_APP_READ_SCOPE
           value: https://sandbox.vizpageai.com/mcp/read
         - name: GVISOR_APP_WRITE_SCOPE

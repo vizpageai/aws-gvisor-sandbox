@@ -17,12 +17,34 @@ LOGGER = logging.getLogger(__name__)
 
 def _platform(item: dict[str, Any]) -> SandboxPlatform:
     tenant = str(item["tenant_id"])
-    return SandboxPlatform(
+    internal_name = f"cgpt-{tenant}-{item['sandbox']}"
+    platform = SandboxPlatform(
         namespace=f"tenant-{tenant}",
         service_account_name=os.getenv("GVISOR_APP_SANDBOX_SERVICE_ACCOUNT") or None,
         checkpoint_restore_enabled=os.getenv("GVISOR_APP_CHECKPOINT_RESTORE", "false").lower() == "true",
         checkpoint_helper_image=os.getenv("GVISOR_APP_CHECKPOINT_HELPER_IMAGE") or None,
     )
+    try:
+        platform._apps_api().read_namespaced_deployment(internal_name, platform.namespace)
+        return platform
+    except Exception as exc:
+        if getattr(exc, "status", None) != 404:
+            raise
+    if os.getenv("GVISOR_APP_NEUTRAL_POOL_ENABLED", "false").lower() not in {
+        "1",
+        "true",
+        "yes",
+    }:
+        platform._apps_api().read_namespaced_deployment(internal_name, platform.namespace)
+    neutral = SandboxPlatform(
+        namespace=os.getenv("GVISOR_APP_NEUTRAL_POOL_NAMESPACE", "gvisor-instant-pool")
+    )
+    deployment = neutral._apps_api().read_namespaced_deployment(
+        internal_name, neutral.namespace
+    )
+    if (deployment.metadata.labels or {}).get("gvisor-sandbox/owner") != tenant:
+        raise PermissionError("sandbox ownership metadata does not match automation tenant")
+    return neutral
 
 
 def execute(store: ControlPlaneStore, item: dict[str, Any]) -> None:

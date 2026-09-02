@@ -124,6 +124,15 @@ copies do not move a running Karpenter node or EKS cluster; regional recovery
 requires a separately provisioned compatible cluster and restoring a PVC from
 the copied snapshot before process restore.
 
+## Instant sandbox boundary
+
+Sandboxes labeled `gvisor-sandbox/startup-class=instant` are intentionally
+excluded from runtime/EBS checkpoint requests, including periodic, Spot, and
+Karpenter-disruption paths. They have no PVC, snapshot helper, or controller
+that recreates their Pod. Spot interruption and eviction discard them without
+restore. Durable CPU and GPU sandboxes continue to use the process-checkpoint
+path described here.
+
 ## Production Spot behavior
 
 The checkpoint controller and ChatGPT app run on an EKS Fargate profile, not on

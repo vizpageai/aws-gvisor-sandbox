@@ -452,6 +452,58 @@ class CheckpointControllerTests(unittest.TestCase):
         )
         controller.sqs.delete_message.assert_called_once()
 
+    def test_spot_event_discards_instant_sandbox_without_checkpoint(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(
+            interruption_queue_url="https://sqs.example/interruptions"
+        )
+        controller.sqs = MagicMock()
+        controller._heartbeat = MagicMock()
+        controller.api_client = MagicMock()
+        controller.api_client.sanitize_for_serialization.side_effect = lambda value: value
+        event = {
+            "id": "event-1",
+            "detail-type": "EC2 Spot Instance Interruption Warning",
+            "detail": {"instance-id": "i-0123abcdef"},
+        }
+        controller.sqs.receive_message.return_value = {
+            "Messages": [{"Body": json.dumps(event), "ReceiptHandle": "receipt"}]
+        }
+        controller.core = MagicMock()
+        controller.apps = MagicMock()
+        controller.core.list_node.return_value.items = [
+            SimpleNamespace(
+                metadata=SimpleNamespace(name="node-a"),
+                spec=SimpleNamespace(provider_id="aws:///us-east-1a/i-0123abcdef", taints=[]),
+            )
+        ]
+        controller.core.list_pod_for_all_namespaces.return_value.items = [
+            SimpleNamespace(
+                metadata=SimpleNamespace(
+                    name="instant-pod",
+                    namespace="tenant-a",
+                    deletion_timestamp=None,
+                    labels={
+                        "sandbox.platform/name": "instant",
+                        "gvisor-sandbox/startup-class": "instant",
+                    },
+                )
+            )
+        ]
+        controller.custom = MagicMock()
+
+        controller._drain_interruption_events()
+
+        controller.core.patch_node.assert_called_once()
+        controller.apps.patch_namespaced_deployment_scale.assert_called_once_with(
+            "instant", "tenant-a", {"spec": {"replicas": 0}}
+        )
+        controller.core.delete_namespaced_pod.assert_called_once_with(
+            "instant-pod", "tenant-a", grace_period_seconds=0
+        )
+        controller.custom.create_namespaced_custom_object.assert_not_called()
+        controller.sqs.delete_message.assert_called_once()
+
     def test_drained_interrupted_karpenter_node_is_retired(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
         controller.settings = SimpleNamespace(spot_retire_grace_seconds=30)
@@ -607,6 +659,60 @@ class CheckpointControllerTests(unittest.TestCase):
         controller._drain_karpenter_disruptions()
 
         controller.custom.create_namespaced_custom_object.assert_called_once()
+
+    def test_karpenter_disruption_discards_instant_sandbox(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.core = MagicMock()
+        controller.apps = MagicMock()
+        controller.core.list_node.return_value.items = [
+            SimpleNamespace(
+                metadata=SimpleNamespace(name="node-a"),
+                spec=SimpleNamespace(
+                    taints=[SimpleNamespace(key="karpenter.sh/disrupted", value="", effect="NoSchedule")]
+                ),
+            )
+        ]
+        controller.core.list_pod_for_all_namespaces.return_value.items = [
+            SimpleNamespace(
+                metadata=SimpleNamespace(
+                    name="instant-pod",
+                    namespace="tenant-a",
+                    deletion_timestamp=None,
+                    labels={
+                        "sandbox.platform/name": "instant",
+                        "gvisor-sandbox/startup-class": "instant",
+                    },
+                )
+            )
+        ]
+        controller.custom = MagicMock()
+
+        controller._drain_karpenter_disruptions()
+
+        controller.apps.patch_namespaced_deployment_scale.assert_called_once_with(
+            "instant", "tenant-a", {"spec": {"replicas": 0}}
+        )
+        controller.core.delete_namespaced_pod.assert_called_once_with(
+            "instant-pod", "tenant-a", grace_period_seconds=0
+        )
+        controller.custom.create_namespaced_custom_object.assert_not_called()
+
+    def test_manual_runtime_checkpoint_rejects_instant_sandbox(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller._managed_deployment = MagicMock(
+            return_value=SimpleNamespace(
+                metadata=SimpleNamespace(
+                    labels={"gvisor-sandbox/startup-class": "instant"}
+                )
+            )
+        )
+        request = {
+            "metadata": {"namespace": "tenant-a"},
+            "spec": {"sandbox": "instant", "operation": "checkpoint"},
+        }
+
+        with self.assertRaisesRegex(ValueError, "disposable"):
+            controller._checkpoint(request)
 
     def test_guarded_recovery_releases_pin_to_deleted_node(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)

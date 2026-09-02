@@ -160,6 +160,8 @@ resource "helm_release" "karpenter_resources" {
         zone          = var.gvisor_warm_pool_zone
         instanceTypes = var.gvisor_warm_pool_instance_types
         images        = var.gvisor_warm_pool_images
+        reserveCpu    = var.gvisor_warm_pool_reserve_cpu
+        reserveMemory = var.gvisor_warm_pool_reserve_memory
       }
       userData = templatefile("${path.module}/templates/gvisor-node-user-data.sh.tftpl", {
         cluster_name           = module.eks.cluster_name

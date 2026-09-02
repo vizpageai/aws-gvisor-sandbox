@@ -72,12 +72,15 @@ The MCP service account currently has cluster-wide CRUD access to deployments, S
 
 Reference: [AWS EKS tenant-isolation guidance](https://docs.aws.amazon.com/eks/latest/best-practices/tenant-isolation.html).
 
-### 7. Replace long-lived sandbox storage tokens
+### 7. Complete sandbox storage-token lifecycle controls
 
-`src/gvisor_chatgpt_app/server.py` currently generates deterministic HMAC tokens without an expiration. Tokens are injected into sandbox environment variables and serialized into deployment annotations.
+Storage tokens are now signed JWT capabilities with tenant, sandbox, scope,
+audience, expiry and a unique identifier. They are injected into sandbox
+environment variables and serialized into deployment annotations.
 
-- Issue short-lived tokens containing tenant, sandbox, permitted prefix/scope, audience, expiry, and a unique token identifier.
 - Support per-sandbox revocation and signing-key rotation.
+- Stop serializing the bearer capability in the Deployment annotation; deliver
+  it through a dedicated workload identity channel instead.
 - Do not serialize credentials into Deployment annotations or other broadly readable metadata.
 - Revoke access when a sandbox or user is stopped, deleted, or suspended.
 - Audit token use and reject replay outside the token's intended sandbox and scope.

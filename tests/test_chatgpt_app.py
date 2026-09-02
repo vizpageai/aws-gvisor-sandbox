@@ -12,7 +12,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from starlette.testclient import TestClient
 
 from gvisor_chatgpt_app import server
-from gvisor_sandbox import GPU, EBSBlockStorage, SandboxSpec, SandboxStatus
+from gvisor_sandbox import GPU, EBSBlockStorage, EphemeralWorkspace, SandboxSpec, SandboxStatus
 
 
 class ChatGptAppTests(unittest.TestCase):
@@ -127,6 +127,56 @@ class ChatGptAppTests(unittest.TestCase):
             self.assertFalse(server._storage_request_allowed(first, None))
         with self.assertRaises(ValueError):
             server._internal_s3_prefix("unscoped-sandbox")
+
+    def test_storage_capability_is_signed_scoped_and_expires(self) -> None:
+        sandbox = "cgpt-0123456789abcdef-demo"
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_STORAGE_SIGNING_SECRET": "s" * 32,
+                    "GVISOR_APP_STORAGE_TOKEN_TTL_SECONDS": "900",
+                },
+                clear=True,
+            ),
+            patch.object(server.time, "time", return_value=1_800_000_000),
+        ):
+            token = server._storage_token(sandbox)
+            claims = server.jwt.decode(
+                token,
+                options={"verify_signature": False},
+                algorithms=["HS256"],
+            )
+
+        self.assertEqual(claims["sub"], sandbox)
+        self.assertEqual(claims["tenant"], "0123456789abcdef")
+        self.assertEqual(claims["exp"] - claims["iat"], 900)
+        self.assertIn("jti", claims)
+
+    def test_neutral_quota_uses_an_expiring_atomic_slot(self) -> None:
+        table = MagicMock()
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_USER_TABLE": "users",
+                    "GVISOR_APP_TENANT_MAX_SANDBOXES": "5",
+                },
+                clear=True,
+            ),
+            patch.object(server, "_tenant_id", return_value="a" * 24),
+            patch.object(server, "_tenant_table", return_value=table),
+        ):
+            slot = server._acquire_neutral_quota("demo")
+            server._release_neutral_quota("demo", slot)
+
+        self.assertEqual(slot, "0")
+        put = table.put_item.call_args.kwargs
+        self.assertEqual(put["Item"]["record_type"], "neutral_sandbox_slot")
+        self.assertEqual(put["Item"]["sandbox"], "demo")
+        self.assertIn("expires_at < :now", put["ConditionExpression"])
+        delete = table.delete_item.call_args.kwargs
+        self.assertEqual(delete["ConditionExpression"], "sandbox = :sandbox")
 
     def test_internal_user_home_prefix_is_tenant_scoped(self) -> None:
         self.assertEqual(
@@ -440,6 +490,40 @@ class ChatGptAppTests(unittest.TestCase):
         )
         self.assertNotIn("AWS_ACCESS_KEY_ID", s3.put_object.call_args.kwargs)
 
+    def test_explicit_s3_gateway_streams_large_artifact_as_multipart(self) -> None:
+        s3 = MagicMock()
+        s3.create_multipart_upload.return_value = {"UploadId": "upload-1"}
+        s3.upload_part.return_value = {"ETag": '"part"'}
+        sandbox_name = "cgpt-0123456789abcdef-demo"
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example/mcp",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_S3_BUCKET": "artifacts",
+                    "GVISOR_APP_STORAGE_SIGNING_SECRET": "s" * 32,
+                    "GVISOR_APP_MAX_S3_ARTIFACT_BYTES": str(9 * 1024**2),
+                },
+                clear=True,
+            ),
+            patch.object(server, "_s3_client", return_value=s3),
+        ):
+            app = server.create_app()
+            token = server._storage_token(sandbox_name)
+            with TestClient(app.streamable_http_app()) as client:
+                response = client.put(
+                    f"/storage/v1/{sandbox_name}/objects/manual/workspace.tar.gz",
+                    headers={"Authorization": f"Bearer {token}"},
+                    content=b"x" * (8 * 1024**2 + 1),
+                )
+
+        self.assertEqual(response.status_code, 200)
+        s3.create_multipart_upload.assert_called_once()
+        self.assertEqual(s3.upload_part.call_count, 2)
+        s3.complete_multipart_upload.assert_called_once()
+        s3.put_object.assert_not_called()
+
     def test_image_allowlist(self) -> None:
         with patch.dict(os.environ, {"GVISOR_APP_ALLOWED_IMAGES": "python:3.12-slim,python:3.13-slim"}):
             self.assertEqual(server._allowed_image("python:3.13-slim"), "python:3.13-slim")
@@ -609,7 +693,9 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_lifecycle_tools_do_not_wait_for_kubernetes(self) -> None:
         platform = MagicMock()
+        platform.claim_disposable.return_value = None
         platform.create.return_value.status.return_value = self._status()
+        platform.sandbox_spec.return_value = SandboxSpec()
         platform.start.return_value = self._status()
         platform.stop.return_value = self._status(phase="Stopped")
         token = AccessToken(
@@ -682,7 +768,7 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 server,
                 "_ensure_tenant_resources",
-                side_effect=lambda: events.append("tenant") or {},
+                side_effect=lambda **_kwargs: events.append("tenant") or {},
             ),
         ):
             app = server.create_app()
@@ -692,6 +778,41 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result[1]["phase"], "RestoreRequested")
         self.assertEqual(result[1]["checkpoint_request"], "restore-request")
         platform.start.assert_not_called()
+
+    async def test_start_instant_sandbox_never_uses_process_checkpoint(self) -> None:
+        platform = MagicMock()
+        platform.sandbox_spec.return_value = SandboxSpec(
+            ephemeral_workspace=EphemeralWorkspace()
+        )
+        platform.start.return_value = self._status()
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_CHECKPOINT_RESTORE": "true",
+                },
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_tenant_id", return_value="0123456789abcdef"),
+            patch.object(server, "_platform", return_value=platform),
+            patch.object(server, "_ensure_tenant_resources", return_value={}),
+        ):
+            app = server.create_app()
+            await app.call_tool("start_sandbox", {"sandbox": "fast"})
+
+        platform.latest_checkpoint.assert_not_called()
+        platform.request_restore.assert_not_called()
+        platform.start.assert_called_once_with("cgpt-0123456789abcdef-fast", wait=False)
 
     async def test_new_sandbox_automatically_receives_scoped_s3_gateway(self) -> None:
         platform = MagicMock()
@@ -727,6 +848,173 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(env["SANDBOX_S3_BUCKET"], "artifacts")
         self.assertRegex(env["SANDBOX_S3_PREFIX"], r"^users/[0-9a-f]{16}/home$")
         self.assertIn("SANDBOX_STORAGE_TOKEN", env)
+
+    async def test_instant_sandbox_skips_ebs_and_is_disposable(self) -> None:
+        platform = MagicMock()
+        platform.claim_disposable.return_value = None
+        platform.create.return_value.status.return_value = self._status()
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_S3_BUCKET": "artifacts",
+                    "GVISOR_APP_STORAGE_SIGNING_SECRET": "s" * 32,
+                },
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_platform", return_value=platform),
+            patch.object(server, "_ensure_tenant_resources", return_value={}),
+            patch.object(server, "_ensure_user_storage") as ensure_storage,
+        ):
+            app = server.create_app()
+            await app.call_tool(
+                "create_sandbox",
+                {"sandbox": "fast", "startup_class": "instant", "workspace_size_gib": 3},
+            )
+
+        spec = platform.create.call_args.args[1]
+        self.assertIsNone(spec.ebs)
+        self.assertIsInstance(spec.ephemeral_workspace, EphemeralWorkspace)
+        self.assertEqual(spec.ephemeral_workspace.size_gib, 3)
+        self.assertEqual(spec.resources.ephemeral_storage, "4Gi")
+        self.assertEqual(spec.labels["gvisor-sandbox/storage"], "disposable")
+        self.assertNotIn("SANDBOX_WORKSPACE_STORAGE_ENDPOINT", spec.env)
+        ensure_storage.assert_not_called()
+        self.assertFalse(platform.create.call_args.kwargs["wait"])
+
+    async def test_instant_warm_claim_skips_tenant_reconciliation(self) -> None:
+        platform = MagicMock()
+        platform.claim_disposable.return_value.status.return_value = self._status()
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        record = {
+            "identity_hash": "1" * 64,
+            "tenant_id": "2" * 24,
+            "namespace": "tenant-" + "2" * 24,
+            "status": "active",
+            "tenant_resources_status": "active",
+            "tenant_resources_version": server.TENANT_RESOURCES_VERSION,
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                },
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_tenant_record", return_value=record),
+            patch.object(server, "_platform", return_value=platform),
+            patch.object(server, "_ensure_tenant_resources") as ensure_resources,
+            patch.object(server, "_replenish_instant_pool") as replenish,
+        ):
+            app = server.create_app()
+            await app.call_tool(
+                "create_sandbox",
+                {"sandbox": "fast", "startup_class": "instant"},
+            )
+
+        ensure_resources.assert_not_called()
+        platform.create.assert_not_called()
+        platform.claim_disposable.assert_called_once()
+        replenish.assert_called_once()
+
+    async def test_neutral_warm_claim_is_one_time_and_skips_tenant_reconciliation(self) -> None:
+        tenant_platform = MagicMock()
+        neutral_platform = MagicMock()
+        neutral_platform.claim_disposable.return_value.status.return_value = self._status()
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        record = {
+            "identity_hash": "1" * 64,
+            "tenant_id": "2" * 24,
+            "namespace": "tenant-" + "2" * 24,
+            "status": "active",
+            "tenant_resources_status": "active",
+            "tenant_resources_version": server.TENANT_RESOURCES_VERSION,
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_NEUTRAL_POOL_ENABLED": "true",
+                },
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_tenant_record", return_value=record),
+            patch.object(server, "_platform", return_value=tenant_platform),
+            patch.object(server, "_neutral_platform", return_value=neutral_platform),
+            patch.object(server, "_ensure_tenant_resources") as ensure_resources,
+            patch.object(server, "_replenish_neutral_pool") as replenish,
+        ):
+            app = server.create_app()
+            await app.call_tool(
+                "create_sandbox",
+                {"sandbox": "fast", "startup_class": "instant"},
+            )
+
+        ensure_resources.assert_not_called()
+        tenant_platform.create.assert_not_called()
+        neutral_platform.claim_disposable.assert_called_once()
+        self.assertTrue(
+            neutral_platform.claim_disposable.call_args.kwargs["tenant_neutral"]
+        )
+        claimed_spec = neutral_platform.claim_disposable.call_args.args[1]
+        self.assertEqual(claimed_spec.labels["gvisor-sandbox/owner"], "2" * 24)
+        replenish.assert_called_once_with(neutral_platform, claimed_spec)
+
+    async def test_stopping_instant_sandbox_discards_without_snapshot(self) -> None:
+        platform = MagicMock()
+        platform.sandbox_spec.return_value = SandboxSpec(
+            ephemeral_workspace=EphemeralWorkspace()
+        )
+        platform.stop.return_value = self._status(phase="Stopped")
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {"GVISOR_APP_RESOURCE_URL": "https://sandbox.example", "GVISOR_APP_DEV_TOKEN": "secret"},
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_platform", return_value=platform),
+            patch.object(server, "_tenant_id", return_value="0123456789abcdef"),
+        ):
+            app = server.create_app()
+            await app.call_tool("stop_sandbox", {"sandbox": "fast"})
+
+        platform.stop.assert_called_once_with("cgpt-0123456789abcdef-fast", wait=False)
 
     async def test_gpu_sandbox_selects_public_gpu_capability(self) -> None:
         platform = MagicMock()

@@ -14,6 +14,11 @@ resource "aws_dynamodb_table" "chatgpt_users" {
     enabled = true
   }
 
+  ttl {
+    attribute_name = "expires_at"
+    enabled        = true
+  }
+
   point_in_time_recovery {
     enabled = true
   }
@@ -75,6 +80,7 @@ data "aws_iam_policy_document" "chatgpt_user_registry" {
     effect = "Allow"
     actions = [
       "dynamodb:DescribeTable",
+      "dynamodb:DeleteItem",
       "dynamodb:GetItem",
       "dynamodb:PutItem",
       "dynamodb:UpdateItem",

@@ -23,6 +23,7 @@ VERSION = "v1alpha1"
 PLURAL = "sandboxcheckpoints"
 MANAGED_LABEL = "sandbox.platform/managed"
 KIND_LABEL = "sandbox.platform/kind"
+STARTUP_CLASS_LABEL = "gvisor-sandbox/startup-class"
 RESTORE_ANNOTATION = "dev.gvisor.internal.restore.host-image-path"
 LATEST_PREFIX = "sandbox.gvisor.dev/checkpoint-"
 ACTIVE_NODE_ANNOTATION = "sandbox.gvisor.dev/active-node"
@@ -248,6 +249,9 @@ class CheckpointController:
         for pod in pods:
             if pod.metadata.deletion_timestamp is not None:
                 continue
+            if self._is_instant(pod):
+                self._discard_instant(pod, f"spot-{detail_type}")
+                continue
             sandbox = (pod.metadata.labels or {}).get("sandbox.platform/name")
             if not sandbox:
                 continue
@@ -406,6 +410,9 @@ class CheckpointController:
             for pod in pods:
                 if pod.metadata.deletion_timestamp is not None:
                     continue
+                if self._is_instant(pod):
+                    self._discard_instant(pod, "karpenter-disruption")
+                    continue
                 sandbox = (pod.metadata.labels or {}).get("sandbox.platform/name")
                 if not sandbox:
                     continue
@@ -444,6 +451,8 @@ class CheckpointController:
         now = datetime.now(timezone.utc)
         for deployment in deployments:
             if (deployment.spec.replicas or 0) != 1:
+                continue
+            if self._is_instant(deployment):
                 continue
             namespace = deployment.metadata.namespace
             sandbox = deployment.metadata.name
@@ -528,10 +537,38 @@ class CheckpointController:
                 return True
         return False
 
+    @staticmethod
+    def _is_instant(resource: Any) -> bool:
+        return (getattr(resource.metadata, "labels", None) or {}).get(STARTUP_CLASS_LABEL) == "instant"
+
+    def _discard_instant(self, pod: Any, reason: str) -> None:
+        """Terminate a disposable Pod without checkpointing or replacement."""
+
+        self.apps.patch_namespaced_deployment_scale(
+            (pod.metadata.labels or {})["sandbox.platform/name"],
+            pod.metadata.namespace,
+            {"spec": {"replicas": 0}},
+        )
+        self.core.delete_namespaced_pod(
+            pod.metadata.name,
+            pod.metadata.namespace,
+            grace_period_seconds=0,
+        )
+        LOGGER.warning(
+            "discarded instant sandbox",
+            extra={
+                "namespace": pod.metadata.namespace,
+                "sandbox": (pod.metadata.labels or {}).get("sandbox.platform/name"),
+                "reason": reason,
+            },
+        )
+
     def _checkpoint(self, request: dict[str, Any]) -> dict[str, Any]:
         namespace = request["metadata"]["namespace"]
         sandbox = request["spec"]["sandbox"]
         deployment = self._managed_deployment(namespace, sandbox)
+        if self._is_instant(deployment):
+            raise ValueError("instant sandboxes are disposable and do not support runtime checkpoints")
         previous = dict(deployment.metadata.annotations or {})
         pods = self.core.list_namespaced_pod(
             namespace, label_selector=f"sandbox.platform/name={sandbox},sandbox.platform/kind=sandbox"

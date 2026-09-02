@@ -121,6 +121,20 @@ class EBSBlockStorage:
 
 
 @dataclass(frozen=True)
+class EphemeralWorkspace:
+    """Bounded, disposable node-local workspace backed by ``emptyDir``."""
+
+    size_gib: int = 4
+    mount_path: str = "/workspace"
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.size_gib <= 100:
+            raise ValueError("ephemeral workspace size must be between 1 and 100 GiB")
+        if not self.mount_path.startswith("/"):
+            raise ValueError("ephemeral workspace mount_path must be absolute")
+
+
+@dataclass(frozen=True)
 class ComputeResources:
     """Fixed CPU, memory, and ephemeral disk reservations for a sandbox.
 
@@ -155,13 +169,21 @@ class DatabaseProxy:
     """Passwordless loopback proxy backed by a sidecar-only mTLS identity."""
 
     image: str
-    upstream_host: str
-    tls_secret_name: str
+    upstream_host: str = ""
+    tls_secret_name: str = ""
     upstream_port: int = 5432
+    dynamic: bool = False
+    tls_secret_namespace: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.image or not self.upstream_host or not self.tls_secret_name:
-            raise ValueError("database proxy image, upstream host, and TLS secret are required")
+        if not self.image:
+            raise ValueError("database proxy image is required")
+        if not self.dynamic and (not self.upstream_host or not self.tls_secret_name):
+            raise ValueError("database proxy upstream host and TLS secret are required")
+        if bool(self.upstream_host) != bool(self.tls_secret_name):
+            raise ValueError("database proxy upstream host and TLS secret must be configured together")
+        if self.tls_secret_namespace is not None and not self.dynamic:
+            raise ValueError("a cross-namespace TLS source requires a dynamic database proxy")
         if not 1 <= self.upstream_port <= 65535:
             raise ValueError("database proxy upstream port must be valid")
 
@@ -183,6 +205,7 @@ class SandboxSpec:
     labels: dict[str, str] = field(default_factory=dict)
     s3: S3ObjectStorage | None = None
     ebs: EBSBlockStorage | None = None
+    ephemeral_workspace: EphemeralWorkspace | None = None
     working_dir: str | None = None
     ttl_seconds: int | None = None
 
@@ -197,6 +220,8 @@ class SandboxSpec:
             )
         if runtime == RuntimeMode.GVISOR_NVPROXY and self.gpu is None:
             raise UnsupportedConfiguration("runtime='gvisor-nvproxy' requires a GPU request")
+        if self.ebs is not None and self.ephemeral_workspace is not None:
+            raise UnsupportedConfiguration("a sandbox cannot use EBS and an ephemeral workspace")
         if self.working_dir is not None and not self.working_dir.startswith("/"):
             raise ValueError("working_dir must be an absolute container path")
         if self.ttl_seconds is not None and self.ttl_seconds < 1:
@@ -239,6 +264,8 @@ class SandboxStatus:
     security_profile: SecurityProfile = SecurityProfile.RESTRICTED
     s3: S3ObjectStorage | None = None
     ebs: EBSBlockStorage | None = None
+    workspace_type: str | None = None
+    workspace_size_gib: int | None = None
     gpu: GPU | None = None
     stopped: bool = False
 

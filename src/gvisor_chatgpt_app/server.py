@@ -4,7 +4,7 @@ import asyncio
 import base64
 import functools
 import hashlib
-import hmac
+import logging
 import mimetypes
 import os
 import re
@@ -13,7 +13,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, ParamSpec, TypeVar
@@ -26,9 +26,17 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl, TypeAdapter
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
-from gvisor_sandbox import GPU, ComputeResources, EBSBlockStorage, SandboxPlatform, SandboxSpec
+from gvisor_sandbox import (
+    GPU,
+    ComputeResources,
+    DatabaseProxy,
+    EBSBlockStorage,
+    EphemeralWorkspace,
+    SandboxPlatform,
+    SandboxSpec,
+)
 
 from .control_plane import (
     Action,
@@ -51,6 +59,8 @@ from .database_gateway import (
     gateway_access,
     reconcile_database_gateway,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 CUDA_CHECKPOINT_SHA256 = "707fa7f54136824d6c1d6dd724b9b1717610f831033c00d06da474de363a06db"
 CUDA_CHECKPOINT_CONFIG_MAP = f"gvisor-cuda-checkpoint-{CUDA_CHECKPOINT_SHA256[:12]}"
@@ -80,10 +90,12 @@ DEFAULT_GPU_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox
 DEFAULT_CODEX_IMAGE = (
     "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:ca7ee2bcd059fbeac67d706502611a1a1754f5668973b2b2e0f6e3a04bb1350f"
 )
-TENANT_RESOURCES_VERSION = "20260828.1"
+TENANT_RESOURCES_VERSION = "20260901.1"
+NEUTRAL_POOL_NAMESPACE_DEFAULT = "gvisor-instant-pool"
 _TENANT_RECORD_CACHE: ContextVar[tuple[str, str, float, dict[str, str]] | None] = ContextVar(
     "gvisor_tenant_record_cache", default=None
 )
+_NEUTRAL_POOL_RECONCILE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -431,9 +443,18 @@ def _database_environment(record: dict[str, str]) -> dict[str, str]:
     return access.environment() if access is not None else {}
 
 
-def _database_proxy(record: dict[str, str]):
+def _database_proxy(
+    record: dict[str, str], *, dynamic: bool = False
+):
     access = _database_access(record)
-    return access.proxy() if access is not None else None
+    return (
+        access.proxy(
+            dynamic=dynamic,
+            tls_secret_namespace=record["namespace"] if dynamic else None,
+        )
+        if access is not None
+        else None
+    )
 
 
 def _require_scope(scope: str) -> None:
@@ -465,7 +486,7 @@ def _capability_secret() -> bytes:
 
 def _assert_owned_sandbox(alias: str) -> str:
     alias = _safe_alias(alias)
-    _platform().status(_sandbox_name(alias))
+    _sandbox_platform(alias).status(_sandbox_name(alias))
     return alias
 
 
@@ -475,7 +496,7 @@ def _cancel_tenant_run(store: ControlPlaneStore, tenant_id: str, run_id: str) ->
         return run
     clean_run_id = safe_name(run_id, "run_id")
     sandbox = _safe_alias(str(run["sandbox"]))
-    platform = SandboxPlatform(namespace=f"tenant-{tenant_id}")
+    platform = _sandbox_platform_for_tenant(tenant_id, sandbox)
     script = (
         f"test ! -f /tmp/gvisor-automation-{clean_run_id}.pid || "
         f"kill $(cat /tmp/gvisor-automation-{clean_run_id}.pid)"
@@ -575,18 +596,51 @@ def _storage_secret() -> bytes:
 
 
 def _storage_token(sandbox_name: str) -> str:
-    _internal_s3_prefix(sandbox_name)
-    return hmac.new(_storage_secret(), f"storage-v1\0{sandbox_name}".encode(), hashlib.sha256).hexdigest()
+    match = INTERNAL_SANDBOX_RE.fullmatch(sandbox_name)
+    if match is None:
+        raise ValueError("invalid internal sandbox name")
+    ttl = int(os.getenv("GVISOR_APP_STORAGE_TOKEN_TTL_SECONDS", "86400"))
+    if not 300 <= ttl <= 86400:
+        raise RuntimeError("storage token TTL must be between 300 and 86400 seconds")
+    now = int(time.time())
+    return jwt.encode(
+        {
+            "iss": "gvisor-chatgpt-storage",
+            "aud": "sandbox-storage",
+            "sub": sandbox_name,
+            "tenant": match.group(1),
+            "scope": "home objects",
+            "iat": now,
+            "exp": now + ttl,
+            "jti": secrets.token_hex(16),
+        },
+        _storage_secret(),
+        algorithm="HS256",
+    )
 
 
 def _storage_request_allowed(sandbox_name: str, authorization: str | None) -> bool:
     if not authorization or not authorization.startswith("Bearer "):
         return False
+    token = authorization.removeprefix("Bearer ").strip()
     try:
-        expected = _storage_token(sandbox_name)
-    except (RuntimeError, ValueError):
+        claims = jwt.decode(
+            token,
+            _storage_secret(),
+            algorithms=["HS256"],
+            audience="sandbox-storage",
+            issuer="gvisor-chatgpt-storage",
+            options={"require": ["exp", "iat", "iss", "aud", "sub", "tenant", "jti"]},
+        )
+        match = INTERNAL_SANDBOX_RE.fullmatch(sandbox_name)
+        return bool(
+            match is not None
+            and claims.get("sub") == sandbox_name
+            and claims.get("tenant") == match.group(1)
+            and claims.get("scope") == "home objects"
+        )
+    except (jwt.PyJWTError, RuntimeError, ValueError):
         return False
-    return hmac.compare_digest(authorization.removeprefix("Bearer ").strip(), expected)
 
 
 def _sandbox_s3_env(alias: str) -> dict[str, str]:
@@ -711,8 +765,208 @@ def _sandbox_storage(ebs_size_gib: int) -> EBSBlockStorage:
     )
 
 
+def _instant_workspace(size_gib: int) -> EphemeralWorkspace:
+    """Build a bounded, PVC-free, intentionally disposable workspace."""
+
+    maximum_size = int(os.getenv("GVISOR_APP_MAX_INSTANT_WORKSPACE_GIB", "20"))
+    if not 1 <= size_gib <= maximum_size:
+        raise ValueError(f"workspace_size_gib must be between 1 and {maximum_size}")
+    return EphemeralWorkspace(size_gib=size_gib)
+
+
 def _sandbox_labels() -> dict[str, str]:
-    return {"gvisor-sandbox/owner": _tenant_id(), "gvisor-sandbox/source": "chatgpt"}
+    tenant = _tenant_id()
+    return {
+        "gvisor-sandbox/owner": tenant,
+        "gvisor-sandbox/tenant": tenant,
+        "gvisor-sandbox/source": "chatgpt",
+    }
+
+
+def _instant_sandbox_spec(
+    record: dict[str, str],
+    alias: str,
+    *,
+    image: str,
+    security_profile: Literal["restricted", "developer"],
+    memory_gib: Literal[2, 4, 8, 16],
+    workspace_size_gib: int,
+    dynamic_database_proxy: bool = False,
+) -> SandboxSpec:
+    return SandboxSpec(
+        image=_allowed_image(image),
+        security_profile=security_profile,
+        resources=ComputeResources(
+            memory=f"{memory_gib}Gi",
+            ephemeral_storage=f"{workspace_size_gib + 1}Gi",
+        ),
+        env={**_sandbox_s3_env(alias), **_database_environment(record)},
+        database_proxy=_database_proxy(record, dynamic=dynamic_database_proxy),
+        ephemeral_workspace=_instant_workspace(workspace_size_gib),
+        labels={
+            **_sandbox_labels(),
+            "gvisor-sandbox/startup-class": "instant",
+            "gvisor-sandbox/storage": "disposable",
+        },
+        ttl_seconds=int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400")),
+    )
+
+
+def _replenish_instant_pool(platform: SandboxPlatform, spec: SandboxSpec) -> None:
+    count = int(os.getenv("GVISOR_APP_INSTANT_WARM_POOL_PER_TENANT", "1"))
+    if count <= 0:
+        return
+    idle_seconds = int(os.getenv("GVISOR_APP_INSTANT_WARM_POOL_IDLE_SECONDS", "900"))
+
+    def reconcile() -> None:
+        try:
+            platform.ensure_disposable_pool(
+                spec, count=count, idle_seconds=idle_seconds
+            )
+        except Exception:
+            LOGGER.exception("failed to replenish tenant instant warm pool")
+
+    threading.Thread(
+        target=reconcile,
+        name=f"instant-pool-{platform.namespace}",
+        daemon=True,
+    ).start()
+
+
+def _neutral_pool_enabled() -> bool:
+    return os.getenv("GVISOR_APP_NEUTRAL_POOL_ENABLED", "false").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def _neutral_pool_eligible(
+    *,
+    image: str,
+    security_profile: str,
+    memory_gib: int,
+    workspace_size_gib: int,
+) -> bool:
+    if not _neutral_pool_enabled():
+        return False
+    aliases = {
+        value.strip()
+        for value in os.getenv("GVISOR_APP_NEUTRAL_POOL_IMAGES", "python,node").split(",")
+        if value.strip()
+    }
+    requested = image.strip().lower()
+    requested = CPU_IMAGE_TAG_ALIASES.get(requested, requested)
+    resolved = CPU_IMAGE_ALIASES.get(requested, image.strip())
+    eligible_images = {
+        CPU_IMAGE_ALIASES.get(CPU_IMAGE_TAG_ALIASES.get(value, value), value)
+        for value in aliases
+    }
+    return (
+        resolved in eligible_images
+        and security_profile == "restricted"
+        and memory_gib == 2
+        and workspace_size_gib == 4
+    )
+
+
+def _neutral_pool_spec(spec: SandboxSpec) -> SandboxSpec:
+    proxy = spec.database_proxy
+    if proxy is not None:
+        proxy = DatabaseProxy(image=proxy.image, dynamic=True)
+    return replace(
+        spec,
+        env={},
+        labels={
+            "gvisor-sandbox/startup-class": "instant",
+            "gvisor-sandbox/storage": "disposable",
+        },
+        database_proxy=proxy,
+        ttl_seconds=None,
+    )
+
+
+def _replenish_neutral_pool(platform: SandboxPlatform, spec: SandboxSpec) -> None:
+    count = int(os.getenv("GVISOR_APP_NEUTRAL_POOL_SIZE", "4"))
+    if count <= 0:
+        return
+    idle_seconds = int(os.getenv("GVISOR_APP_NEUTRAL_POOL_IDLE_SECONDS", "900"))
+    pool_spec = _neutral_pool_spec(spec)
+
+    def reconcile() -> None:
+        try:
+            with _NEUTRAL_POOL_RECONCILE_LOCK:
+                platform.ensure_disposable_pool(
+                    pool_spec,
+                    count=count,
+                    idle_seconds=idle_seconds,
+                    tenant_neutral=True,
+                )
+        except Exception:
+            LOGGER.exception("failed to replenish tenant-neutral instant pool")
+
+    threading.Thread(
+        target=reconcile,
+        name=f"neutral-pool-{platform.namespace}",
+        daemon=True,
+    ).start()
+
+
+def _bootstrap_neutral_pool() -> None:
+    """Seed reviewed common profiles without constructing any tenant identity."""
+
+    if not _neutral_pool_enabled() or not os.getenv("KUBERNETES_SERVICE_HOST"):
+        return
+    aliases = [
+        value.strip()
+        for value in os.getenv("GVISOR_APP_NEUTRAL_POOL_IMAGES", "python,node").split(",")
+        if value.strip()
+    ]
+    proxy = None
+    if database_enabled():
+        if not database_gateway_enabled():
+            raise RuntimeError("tenant-neutral pool requires the secure database gateway")
+        proxy = DatabaseProxy(
+            image=os.environ["GVISOR_APP_DATABASE_GATEWAY_IMAGE"], dynamic=True
+        )
+    platform = _neutral_platform()
+    for image in aliases:
+        spec = SandboxSpec(
+            image=_allowed_image(image),
+            security_profile="restricted",
+            resources=ComputeResources(memory="2Gi", ephemeral_storage="5Gi"),
+            database_proxy=proxy,
+            ephemeral_workspace=EphemeralWorkspace(size_gib=4),
+            labels={
+                "gvisor-sandbox/startup-class": "instant",
+                "gvisor-sandbox/storage": "disposable",
+            },
+        )
+        _replenish_neutral_pool(platform, spec)
+
+
+def _start_neutral_pool_reconciler() -> None:
+    """Continuously repair forcefully disrupted or otherwise missing warm slots."""
+
+    if not _neutral_pool_enabled() or not os.getenv("KUBERNETES_SERVICE_HOST"):
+        return
+    interval = int(os.getenv("GVISOR_APP_NEUTRAL_POOL_RECONCILE_SECONDS", "10"))
+    if not 5 <= interval <= 300:
+        raise ValueError("GVISOR_APP_NEUTRAL_POOL_RECONCILE_SECONDS must be between 5 and 300")
+
+    def reconcile_forever() -> None:
+        while True:
+            time.sleep(interval)
+            try:
+                _bootstrap_neutral_pool()
+            except Exception:
+                LOGGER.exception("tenant-neutral pool reconciliation failed")
+
+    threading.Thread(
+        target=reconcile_forever,
+        name="neutral-pool-reconciler",
+        daemon=True,
+    ).start()
 
 
 @functools.lru_cache(maxsize=1024)
@@ -743,6 +997,131 @@ def _platform() -> SandboxPlatform:
         os.getenv("GVISOR_APP_CHECKPOINT_HELPER_IMAGE") or None,
         os.getenv("GVISOR_APP_CUDA_CHECKPOINT_CONFIG_MAP", CUDA_CHECKPOINT_CONFIG_MAP),
     )
+
+
+def _neutral_platform() -> SandboxPlatform:
+    return _platform_for_namespace(
+        os.getenv("GVISOR_APP_NEUTRAL_POOL_NAMESPACE", NEUTRAL_POOL_NAMESPACE_DEFAULT),
+        None,
+        False,
+        None,
+        CUDA_CHECKPOINT_CONFIG_MAP,
+    )
+
+
+def _sandbox_platform_for_tenant(tenant_id: str, alias: str) -> SandboxPlatform:
+    internal_name = f"cgpt-{tenant_id}-{_safe_alias(alias)}"
+    tenant = _platform_for_namespace(
+        f"tenant-{tenant_id}",
+        os.getenv("GVISOR_APP_SANDBOX_SERVICE_ACCOUNT") or None,
+        os.getenv("GVISOR_APP_CHECKPOINT_RESTORE", "false").lower() == "true",
+        os.getenv("GVISOR_APP_CHECKPOINT_HELPER_IMAGE") or None,
+        os.getenv("GVISOR_APP_CUDA_CHECKPOINT_CONFIG_MAP", CUDA_CHECKPOINT_CONFIG_MAP),
+    )
+    try:
+        tenant._apps_api().read_namespaced_deployment(internal_name, tenant.namespace)
+        return tenant
+    except Exception as exc:
+        if getattr(exc, "status", None) != 404:
+            raise
+    if not _neutral_pool_enabled():
+        # Preserve the Kubernetes API's normal not-found response.
+        tenant._apps_api().read_namespaced_deployment(internal_name, tenant.namespace)
+    neutral = _neutral_platform()
+    deployment = neutral._apps_api().read_namespaced_deployment(
+        internal_name, neutral.namespace
+    )
+    owner = (deployment.metadata.labels or {}).get("gvisor-sandbox/owner")
+    if owner != tenant_id:
+        raise PermissionError("sandbox ownership metadata does not match the authenticated tenant")
+    return neutral
+
+
+def _sandbox_platform(alias: str) -> SandboxPlatform:
+    tenant_id = _tenant_id()
+    internal_name = _sandbox_name(alias)
+    tenant = _platform()
+    try:
+        tenant._apps_api().read_namespaced_deployment(internal_name, tenant.namespace)
+        return tenant
+    except Exception as exc:
+        if getattr(exc, "status", None) != 404:
+            raise
+    if not _neutral_pool_enabled():
+        tenant._apps_api().read_namespaced_deployment(internal_name, tenant.namespace)
+    neutral = _neutral_platform()
+    deployment = neutral._apps_api().read_namespaced_deployment(
+        internal_name, neutral.namespace
+    )
+    owner = (deployment.metadata.labels or {}).get("gvisor-sandbox/owner")
+    if owner != tenant_id:
+        raise PermissionError("sandbox ownership metadata does not match the authenticated tenant")
+    return neutral
+
+
+def _acquire_neutral_quota(alias: str) -> str | None:
+    """Acquire one expiring tenant sandbox slot without a cross-request race."""
+
+    maximum = int(os.getenv("GVISOR_APP_TENANT_MAX_SANDBOXES", "5"))
+    if not 1 <= maximum <= 50:
+        raise RuntimeError("tenant sandbox quota must be between 1 and 50")
+    table_name = os.getenv("GVISOR_APP_USER_TABLE")
+    tenant = _tenant_id()
+    if not table_name:
+        deployments = _neutral_platform()._apps_api().list_namespaced_deployment(
+            _neutral_platform().namespace,
+            label_selector=(
+                f"sandbox.platform/managed=true,gvisor-sandbox/owner={tenant}"
+            ),
+        )
+        if len(deployments.items) >= maximum:
+            raise PermissionError("tenant concurrent sandbox quota is exhausted")
+        return None
+
+    from botocore.exceptions import ClientError
+
+    table = _tenant_table()
+    now = int(time.time())
+    expires = now + int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400")) + 300
+    for index in range(maximum):
+        slot = str(index)
+        key = f"neutral-slot#{tenant}#{slot}"
+        try:
+            table.put_item(
+                Item={
+                    "identity_hash": key,
+                    "record_type": "neutral_sandbox_slot",
+                    "tenant_id": tenant,
+                    "sandbox": alias,
+                    "expires_at": expires,
+                },
+                ConditionExpression=(
+                    "attribute_not_exists(identity_hash) OR expires_at < :now"
+                ),
+                ExpressionAttributeValues={":now": now},
+            )
+            return slot
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+    raise PermissionError("tenant concurrent sandbox quota is exhausted")
+
+
+def _release_neutral_quota(alias: str, slot: str | None) -> None:
+    if slot is None or not os.getenv("GVISOR_APP_USER_TABLE"):
+        return
+    from botocore.exceptions import ClientError
+
+    key = f"neutral-slot#{_tenant_id()}#{slot}"
+    try:
+        _tenant_table().delete_item(
+            Key={"identity_hash": key},
+            ConditionExpression="sandbox = :sandbox",
+            ExpressionAttributeValues={":sandbox": alias},
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
 
 
 def _api_create(call: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
@@ -803,7 +1182,11 @@ def _mark_tenant_resources_current(record: dict[str, str]) -> dict[str, str]:
     return _remember_tenant_record(record.get("identity_hash", record["tenant_id"]), updated)
 
 
-def _ensure_tenant_resources(default_size_gib: int | None = None) -> dict[str, str]:
+def _ensure_tenant_resources(
+    default_size_gib: int | None = None,
+    *,
+    provision_default_storage: bool = True,
+) -> dict[str, str]:
     """Idempotently provision namespace policy and the user's default EBS claim."""
     from kubernetes import client, config
 
@@ -986,11 +1369,12 @@ def _ensure_tenant_resources(default_size_gib: int | None = None) -> dict[str, s
                     f"immutable CUDA checkpoint ConfigMap {config_map_name} has wrong content"
                 ) from exc
 
-    _ensure_user_storage(
-        "default",
-        default_size_gib or int(os.getenv("GVISOR_APP_DEFAULT_EBS_GIB", "8")),
-        provision_tenant=False,
-    )
+    if provision_default_storage:
+        _ensure_user_storage(
+            "default",
+            default_size_gib or int(os.getenv("GVISOR_APP_DEFAULT_EBS_GIB", "8")),
+            provision_tenant=False,
+        )
     database = _ensure_tenant_database(record)
     if database is not None:
         access = reconcile_database_gateway(
@@ -1280,15 +1664,15 @@ def create_app() -> FastMCP:
     def storage_error(message: str, status_code: int) -> JSONResponse:
         return JSONResponse({"error": message}, status_code=status_code)
 
-    def authorize_storage(request: Request) -> tuple[str, str] | JSONResponse:
+    def authorize_storage(request: Request) -> tuple[str, str, str] | JSONResponse:
         sandbox_name = request.path_params["sandbox"]
         if not _storage_request_allowed(sandbox_name, request.headers.get("authorization")):
             return storage_error("invalid sandbox storage token", 401)
         storage_scope = request.path_params["storage_scope"]
         if storage_scope == "home":
-            return sandbox_name, _internal_user_s3_prefix(sandbox_name)
+            return sandbox_name, _internal_user_s3_prefix(sandbox_name), storage_scope
         if storage_scope == "objects":
-            return sandbox_name, _internal_s3_prefix(sandbox_name)
+            return sandbox_name, _internal_s3_prefix(sandbox_name), storage_scope
         return storage_error("unknown storage scope", 404)
 
     @app.custom_route(
@@ -1302,7 +1686,7 @@ def create_app() -> FastMCP:
         authorized = authorize_storage(request)
         if isinstance(authorized, JSONResponse):
             return authorized
-        _, base = authorized
+        _, base, _ = authorized
         try:
             prefix = _artifact_prefix(request.query_params.get("prefix", ""))
         except ValueError as exc:
@@ -1335,7 +1719,7 @@ def create_app() -> FastMCP:
         authorized = authorize_storage(request)
         if isinstance(authorized, JSONResponse):
             return authorized
-        _, base = authorized
+        _, base, storage_scope = authorized
         try:
             relative_key = _artifact_prefix(request.path_params["artifact_path"])
         except ValueError as exc:
@@ -1349,23 +1733,93 @@ def create_app() -> FastMCP:
 
         if request.method == "PUT":
             content_length = request.headers.get("content-length")
-            if content_length and int(content_length) > max_bytes:
+            try:
+                declared_length = int(content_length) if content_length is not None else None
+            except ValueError:
+                return storage_error("Content-Length must be an integer", 400)
+            if declared_length is not None and (declared_length < 0 or declared_length > max_bytes):
                 return storage_error(f"artifact exceeds configured {max_bytes}-byte limit", 413)
-            content = bytearray()
-            async for chunk in request.stream():
-                content.extend(chunk)
-                if len(content) > max_bytes:
-                    return storage_error(f"artifact exceeds configured {max_bytes}-byte limit", 413)
             content_type = _content_type(relative_key, request.headers.get("content-type"))
-            await asyncio.to_thread(
-                client.put_object,
-                Bucket=bucket,
-                Key=key,
-                Body=bytes(content),
-                ContentType=content_type,
-                **_put_encryption(),
-            )
-            return JSONResponse({"key": relative_key, "bytes": len(content), "content_type": content_type})
+            part_size = 8 * 1024**2
+            content = bytearray()
+            total = 0
+            upload_id: str | None = None
+            parts: list[dict[str, Any]] = []
+            try:
+                async for chunk in request.stream():
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(f"artifact exceeds configured {max_bytes}-byte limit")
+                    content.extend(chunk)
+                    while len(content) >= part_size:
+                        if upload_id is None:
+                            upload = await asyncio.to_thread(
+                                client.create_multipart_upload,
+                                Bucket=bucket,
+                                Key=key,
+                                ContentType=content_type,
+                                **_put_encryption(),
+                            )
+                            upload_id = upload["UploadId"]
+                        payload = bytes(content[:part_size])
+                        del content[:part_size]
+                        response = await asyncio.to_thread(
+                            client.upload_part,
+                            Bucket=bucket,
+                            Key=key,
+                            UploadId=upload_id,
+                            PartNumber=len(parts) + 1,
+                            Body=payload,
+                        )
+                        parts.append({"PartNumber": len(parts) + 1, "ETag": response["ETag"]})
+                if declared_length is not None and declared_length != total:
+                    raise ValueError("request body does not match Content-Length")
+                if upload_id is None:
+                    await asyncio.to_thread(
+                        client.put_object,
+                        Bucket=bucket,
+                        Key=key,
+                        Body=bytes(content),
+                        ContentType=content_type,
+                        **_put_encryption(),
+                    )
+                else:
+                    if content:
+                        response = await asyncio.to_thread(
+                            client.upload_part,
+                            Bucket=bucket,
+                            Key=key,
+                            UploadId=upload_id,
+                            PartNumber=len(parts) + 1,
+                            Body=bytes(content),
+                        )
+                        parts.append({"PartNumber": len(parts) + 1, "ETag": response["ETag"]})
+                    await asyncio.to_thread(
+                        client.complete_multipart_upload,
+                        Bucket=bucket,
+                        Key=key,
+                        UploadId=upload_id,
+                        MultipartUpload={"Parts": parts},
+                    )
+            except ValueError as exc:
+                if upload_id is not None:
+                    await asyncio.to_thread(
+                        client.abort_multipart_upload,
+                        Bucket=bucket,
+                        Key=key,
+                        UploadId=upload_id,
+                    )
+                return storage_error(str(exc), 413)
+            except Exception:
+                if upload_id is not None:
+                    await asyncio.to_thread(
+                        client.abort_multipart_upload,
+                        Bucket=bucket,
+                        Key=key,
+                        UploadId=upload_id,
+                    )
+                raise
+            return JSONResponse({"key": relative_key, "bytes": total, "content_type": content_type})
 
         try:
             response = await asyncio.to_thread(client.get_object, Bucket=bucket, Key=key)
@@ -1379,10 +1833,20 @@ def create_app() -> FastMCP:
         }
         if request.method == "HEAD":
             return Response(status_code=200, media_type=response.get("ContentType"), headers=headers)
-        content = await asyncio.to_thread(response["Body"].read, max_bytes + 1)
-        if len(content) > max_bytes:
-            return storage_error(f"artifact exceeds configured {max_bytes}-byte download limit", 413)
-        return Response(content, media_type=response.get("ContentType"), headers=headers)
+        body = response["Body"]
+
+        async def stream_object():
+            try:
+                while chunk := await asyncio.to_thread(body.read, 1024 * 1024):
+                    yield chunk
+            finally:
+                await asyncio.to_thread(body.close)
+
+        return StreamingResponse(
+            stream_object(),
+            media_type=response.get("ContentType"),
+            headers=headers,
+        )
 
     def authorize_control(request: Request, capability: str) -> dict[str, Any] | JSONResponse:
         authorization = request.headers.get("authorization", "")
@@ -1537,7 +2001,20 @@ def create_app() -> FastMCP:
         """Register the authenticated user and idempotently provision isolated default EBS and S3 storage."""
         _require_scope(_write_scope())
         record = _ensure_tenant_resources(default_ebs_size_gib)
-        volume = _existing_user_storage("default")
+        volume = _ensure_user_storage("default", default_ebs_size_gib)
+        pool_spec = _instant_sandbox_spec(
+            record,
+            "warm-default",
+            image="python",
+            security_profile="restricted",
+            memory_gib=2,
+            workspace_size_gib=4,
+            dynamic_database_proxy=_neutral_pool_enabled(),
+        )
+        if _neutral_pool_enabled():
+            _replenish_neutral_pool(_neutral_platform(), pool_spec)
+        else:
+            _replenish_instant_pool(_platform(), pool_spec)
         return {
             "registered": True,
             "tenant": record["tenant_id"],
@@ -1554,6 +2031,7 @@ def create_app() -> FastMCP:
                 else None,
             },
             "isolation": "namespace, quota, network policy, gVisor, RWOP EBS, scoped S3 gateway",
+            "instant_warm_pool": "provisioning",
         }
 
     @app.tool(title="Get user database", annotations=READ_ONLY, meta=read_auth, structured_output=True)
@@ -1807,9 +2285,15 @@ def create_app() -> FastMCP:
         _require_scope(_read_scope())
         prefix = f"cgpt-{_tenant_id()}-"
         sandboxes = []
-        for status in _platform().list():
-            if status.name.startswith(prefix):
-                sandboxes.append(_status_payload(status, status.name.removeprefix(prefix)))
+        platforms = [_platform()]
+        if _neutral_pool_enabled():
+            platforms.append(_neutral_platform())
+        seen: set[str] = set()
+        for platform in platforms:
+            for status in platform.list():
+                if status.name.startswith(prefix) and status.name not in seen:
+                    sandboxes.append(_status_payload(status, status.name.removeprefix(prefix)))
+                    seen.add(status.name)
         return {"sandboxes": sandboxes}
 
     @app.tool(title="Get sandbox status", annotations=READ_ONLY, meta=read_auth, structured_output=True)
@@ -1817,7 +2301,10 @@ def create_app() -> FastMCP:
     def get_sandbox(sandbox: str) -> dict[str, Any]:
         """Inspect one sandbox. Poll this after create/start until ready is true before running code."""
         _require_scope(_read_scope())
-        return _status_payload(_platform().status(_sandbox_name(sandbox)), _safe_alias(sandbox))
+        alias = _safe_alias(sandbox)
+        return _status_payload(
+            _sandbox_platform(alias).status(_sandbox_name(alias)), alias
+        )
 
     @app.tool(title="List available GPU types", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
@@ -1854,38 +2341,122 @@ def create_app() -> FastMCP:
         ebs_size_gib: int = 8,
         memory_gib: Literal[2, 4, 8, 16] = 2,
         storage: str = "default",
+        startup_class: Literal["durable", "instant"] = "durable",
+        workspace_size_gib: int = 4,
         start: bool = True,
     ) -> dict[str, Any]:
         """Create a CPU sandbox using one official language container from Docker Hub.
 
         Set image to python (default), node, cpp, or rust. Use restricted by default, or developer to permit apt-get
         with a limited capability set. Runtime system-package installs are ephemeral. Set memory_gib to reserve more
-        memory; it is a fixed reservation, not a burst ceiling. Creation returns promptly;
-        poll get_sandbox until ready is true.
+        memory; it is a fixed reservation, not a burst ceiling. startup_class=durable keeps the current encrypted
+        EBS workspace. startup_class=instant uses a disposable emptyDir workspace with no EBS attachment,
+        checkpoint, automatic S3 save, or automatic restart after node loss. Use the provided tenant-scoped S3
+        gateway explicitly for any files that must survive.
+        Creation returns promptly; poll get_sandbox until ready is true.
         """
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
-        record = _ensure_tenant_resources()
-        volume = (
-            _ensure_user_storage("default", ebs_size_gib)
-            if _storage_alias(storage) == "default"
-            else _existing_user_storage(storage)
-        )
-        if start:
-            _assert_storage_available(volume)
-        spec = SandboxSpec(
-            image=_allowed_image(image),
+        instant = startup_class == "instant"
+        if instant and _storage_alias(storage) != "default":
+            raise ValueError("named EBS storage cannot be attached to an instant sandbox")
+        internal_name = _sandbox_name(alias)
+        neutral_eligible = instant and _neutral_pool_eligible(
+            image=image,
             security_profile=security_profile,
-            resources=ComputeResources(memory=f"{memory_gib}Gi"),
-            env={**_sandbox_s3_env(alias), **_database_environment(record)},
-            database_proxy=_database_proxy(record),
-            ebs=volume,
-            labels={**_sandbox_labels(), "gvisor-sandbox/storage": _storage_alias(storage)},
-            ttl_seconds=int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400")),
+            memory_gib=memory_gib,
+            workspace_size_gib=workspace_size_gib,
         )
-        handle = _platform().create(
-            _sandbox_name(alias), spec, start=start, wait=False
-        )
+
+        # Pool members can only be claimed after the tenant database and policy
+        # resources are known current. The neutral pool itself contains no
+        # tenant identity; a successful atomic claim activates tenant mTLS and
+        # short-lived environment capabilities before user commands can run.
+        if instant and start:
+            record = _tenant_record()
+            if _tenant_resources_are_current(record):
+                spec = _instant_sandbox_spec(
+                    record,
+                    alias,
+                    image=image,
+                    security_profile=security_profile,
+                    memory_gib=memory_gib,
+                    workspace_size_gib=workspace_size_gib,
+                    dynamic_database_proxy=neutral_eligible,
+                )
+                platform = _neutral_platform() if neutral_eligible else _platform()
+                quota_slot = _acquire_neutral_quota(alias) if neutral_eligible else None
+                if quota_slot is not None:
+                    spec = replace(
+                        spec,
+                        labels={
+                            **spec.labels,
+                            "gvisor-sandbox/quota-slot": quota_slot,
+                        },
+                    )
+                try:
+                    handle = platform.claim_disposable(
+                        internal_name,
+                        spec,
+                        tenant_neutral=neutral_eligible,
+                    )
+                except Exception:
+                    if neutral_eligible:
+                        _release_neutral_quota(alias, quota_slot)
+                    raise
+                if handle is not None:
+                    if neutral_eligible:
+                        _replenish_neutral_pool(platform, spec)
+                    else:
+                        _replenish_instant_pool(platform, spec)
+                    return _status_payload(handle.status(), alias)
+                if neutral_eligible:
+                    _release_neutral_quota(alias, quota_slot)
+
+        record = _ensure_tenant_resources(provision_default_storage=not instant)
+        if instant:
+            spec = _instant_sandbox_spec(
+                record,
+                alias,
+                image=image,
+                security_profile=security_profile,
+                memory_gib=memory_gib,
+                workspace_size_gib=workspace_size_gib,
+            )
+        else:
+            environment = {**_sandbox_s3_env(alias), **_database_environment(record)}
+            volume = (
+                _ensure_user_storage("default", ebs_size_gib)
+                if _storage_alias(storage) == "default"
+                else _existing_user_storage(storage)
+            )
+            if start:
+                _assert_storage_available(volume)
+            spec = SandboxSpec(
+                image=_allowed_image(image),
+                security_profile=security_profile,
+                resources=ComputeResources(memory=f"{memory_gib}Gi", ephemeral_storage="4Gi"),
+                env=environment,
+                database_proxy=_database_proxy(record),
+                ebs=volume,
+                labels={
+                    **_sandbox_labels(),
+                    "gvisor-sandbox/startup-class": startup_class,
+                    "gvisor-sandbox/storage": _storage_alias(storage),
+                },
+                ttl_seconds=int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400")),
+            )
+        platform = _platform()
+        handle = platform.create(internal_name, spec, start=start, wait=False)
+        if instant:
+            if neutral_eligible:
+                neutral_spec = replace(
+                    spec,
+                    database_proxy=_database_proxy(record, dynamic=True),
+                )
+                _replenish_neutral_pool(_neutral_platform(), neutral_spec)
+            else:
+                _replenish_instant_pool(platform, spec)
         return _status_payload(handle.status(), alias)
 
     @app.tool(title="Create Codex sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
@@ -2013,15 +2584,32 @@ def create_app() -> FastMCP:
         """Begin starting a sandbox and return promptly. Poll get_sandbox until ready is true."""
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
-        platform = _platform()
+        platform = _sandbox_platform(alias)
         internal_name = _sandbox_name(alias)
+        spec = platform.sandbox_spec(internal_name)
+        if (
+            platform.namespace
+            == os.getenv("GVISOR_APP_NEUTRAL_POOL_NAMESPACE", NEUTRAL_POOL_NAMESPACE_DEFAULT)
+            and spec.ephemeral_workspace is not None
+        ):
+            current = platform.status(internal_name)
+            if current.stopped:
+                raise ValueError(
+                    "a stopped instant sandbox is disposable; delete and create it again to claim a pristine slot"
+                )
+            return _status_payload(current, alias)
         checkpoint_restore = os.getenv("GVISOR_APP_CHECKPOINT_RESTORE", "false").lower() == "true"
         # Read controller-owned state before tenant/database reconciliation can
         # mutate the Deployment. A known checkpoint must always take the
         # restore path (and fail visibly there) rather than silently cold-start.
-        checkpoint = platform.latest_checkpoint(internal_name) if checkpoint_restore else None
-        record = _ensure_tenant_resources()
-        spec = platform.sandbox_spec(internal_name)
+        checkpoint = (
+            platform.latest_checkpoint(internal_name)
+            if checkpoint_restore and spec.ephemeral_workspace is None
+            else None
+        )
+        record = _ensure_tenant_resources(
+            provision_default_storage=spec.ephemeral_workspace is None
+        )
         if spec.ebs is not None:
             _assert_storage_available(spec.ebs, exclude=internal_name)
         platform.update_env(internal_name, _sandbox_s3_env(alias))
@@ -2063,7 +2651,23 @@ def create_app() -> FastMCP:
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
         env = _sandbox_s3_env(alias)
-        _platform().update_env(_sandbox_name(alias), env)
+        platform = _sandbox_platform(alias)
+        internal_name = _sandbox_name(alias)
+        spec = platform.sandbox_spec(internal_name)
+        if (
+            platform.namespace
+            == os.getenv("GVISOR_APP_NEUTRAL_POOL_NAMESPACE", NEUTRAL_POOL_NAMESPACE_DEFAULT)
+            and spec.ephemeral_workspace is not None
+        ):
+            return {
+                "sandbox": alias,
+                "attached": True,
+                "s3_uri": env["SANDBOX_S3_URI"],
+                "endpoint_variable": "SANDBOX_STORAGE_ENDPOINT",
+                "token_variable": "SANDBOX_STORAGE_TOKEN",
+                "running_sandbox_restarts": False,
+            }
+        platform.update_env(internal_name, env)
         return {
             "sandbox": alias,
             "attached": True,
@@ -2076,18 +2680,23 @@ def create_app() -> FastMCP:
     @app.tool(title="Stop sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
     def stop_sandbox(sandbox: str) -> dict[str, Any]:
-        """Checkpoint and stop compute when restore is enabled; EBS and S3 data are preserved."""
+        """Stop compute. Instant workspace data is intentionally discarded."""
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
+        platform = _sandbox_platform(alias)
+        internal_name = _sandbox_name(alias)
+        spec = platform.sandbox_spec(internal_name)
+        if spec.ephemeral_workspace is not None:
+            return _status_payload(platform.stop(internal_name, wait=False), alias)
         if os.getenv("GVISOR_APP_CHECKPOINT_RESTORE", "false").lower() == "true":
-            request = _platform().request_checkpoint(_sandbox_name(alias), stop=True)
+            request = platform.request_checkpoint(internal_name, stop=True)
             return {
                 "sandbox": alias,
                 "phase": "CheckpointRequested",
                 "checkpoint_request": request["metadata"]["name"],
                 "poll_with": "get_checkpoint_operation",
             }
-        return _status_payload(_platform().stop(_sandbox_name(alias), wait=False), alias)
+        return _status_payload(platform.stop(internal_name, wait=False), alias)
 
     @app.tool(title="Get checkpoint operation", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
@@ -2111,7 +2720,9 @@ def create_app() -> FastMCP:
             raise ValueError("code exceeds 256 KB")
         if not 1 <= timeout_seconds <= int(os.getenv("GVISOR_APP_MAX_RUN_SECONDS", "900")):
             raise ValueError("timeout_seconds is outside the configured limit")
-        result = _platform().sandbox(_sandbox_name(sandbox)).run_python(code, timeout_seconds=timeout_seconds)
+        result = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run_python(
+            code, timeout_seconds=timeout_seconds
+        )
         output = result.output
         truncated = len(output) > MAX_OUTPUT_CHARS
         return {"exit_code": result.exit_code, "output": output[:MAX_OUTPUT_CHARS], "truncated": truncated}
@@ -2123,7 +2734,9 @@ def create_app() -> FastMCP:
         _require_scope(_write_scope())
         if not argv or len(argv) > 128 or any(len(item) > 8192 for item in argv):
             raise ValueError("argv must contain 1-128 bounded arguments")
-        result = _platform().sandbox(_sandbox_name(sandbox)).run(argv, timeout_seconds=timeout_seconds)
+        result = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run(
+            argv, timeout_seconds=timeout_seconds
+        )
         output = result.output
         return {
             "exit_code": result.exit_code,
@@ -2136,7 +2749,7 @@ def create_app() -> FastMCP:
     def list_terminal_sessions(sandbox: str) -> dict[str, Any]:
         """List durable interactive PTY sessions currently running inside one sandbox."""
         _require_scope(_read_scope())
-        handle = _platform().sandbox(_sandbox_name(sandbox))
+        handle = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox))
         return {"terminals": [asdict(item) for item in handle.list_terminals()]}
 
     @app.tool(title="Start terminal session", annotations=WRITE, meta=write_auth, structured_output=True)
@@ -2152,7 +2765,7 @@ def create_app() -> FastMCP:
         _require_scope(_write_scope())
         if not argv or len(argv) > 128 or any(len(item) > 8192 for item in argv):
             raise ValueError("argv must contain 1-128 bounded arguments")
-        handle = _platform().sandbox(_sandbox_name(sandbox))
+        handle = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox))
         status = handle.start_terminal(
             terminal,
             argv,
@@ -2168,7 +2781,7 @@ def create_app() -> FastMCP:
     def read_terminal_session(sandbox: str, terminal: str, lines: int = 500) -> dict[str, Any]:
         """Read the current screen and bounded scrollback from a durable interactive terminal."""
         _require_scope(_read_scope())
-        handle = _platform().sandbox(_sandbox_name(sandbox))
+        handle = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox))
         return _terminal_payload(handle.terminal_status(terminal), handle.read_terminal(terminal, lines=lines))
 
     @app.tool(title="Write terminal session", annotations=WRITE, meta=write_auth, structured_output=True)
@@ -2197,7 +2810,7 @@ def create_app() -> FastMCP:
         _require_scope(_write_scope())
         if key == "enter" and press_enter:
             raise ValueError("choose key=enter or press_enter, not both")
-        handle = _platform().sandbox(_sandbox_name(sandbox))
+        handle = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox))
         status = handle.write_terminal(
             terminal,
             text,
@@ -2212,7 +2825,7 @@ def create_app() -> FastMCP:
     def resize_terminal_session(sandbox: str, terminal: str, columns: int, rows: int) -> dict[str, Any]:
         """Resize a terminal PTY for full-screen programs such as Codex, editors, and debuggers."""
         _require_scope(_write_scope())
-        handle = _platform().sandbox(_sandbox_name(sandbox))
+        handle = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox))
         return _terminal_payload(handle.resize_terminal(terminal, columns=columns, rows=rows))
 
     @app.tool(title="Close terminal session", annotations=DELETE, meta=write_auth, structured_output=True)
@@ -2220,7 +2833,7 @@ def create_app() -> FastMCP:
     def close_terminal_session(sandbox: str, terminal: str) -> dict[str, Any]:
         """Interrupt the foreground process, capture final output, and remove one terminal session."""
         _require_scope(_write_scope())
-        output = _platform().sandbox(_sandbox_name(sandbox)).close_terminal(terminal)
+        output = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).close_terminal(terminal)
         return {
             "terminal": terminal,
             "closed": True,
@@ -2237,7 +2850,7 @@ def create_app() -> FastMCP:
         again and then call get_codex_login_status.
         """
         _require_scope(_write_scope())
-        handle = _platform().sandbox(_sandbox_name(sandbox))
+        handle = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox))
         version = _prepare_codex(handle)
         status = handle.start_terminal(
             terminal,
@@ -2261,7 +2874,9 @@ def create_app() -> FastMCP:
     def get_codex_login_status(sandbox: str) -> dict[str, Any]:
         """Check whether Codex has a valid cached login without returning credentials."""
         _require_scope(_read_scope())
-        result = _platform().sandbox(_sandbox_name(sandbox)).run(["codex", "login", "status"], timeout_seconds=30)
+        result = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run(
+            ["codex", "login", "status"], timeout_seconds=30
+        )
         return {
             "authenticated": result.ok,
             "output": result.output[:MAX_OUTPUT_CHARS],
@@ -2273,7 +2888,7 @@ def create_app() -> FastMCP:
     def start_codex_session(sandbox: str, terminal: str = "codex") -> dict[str, Any]:
         """Start Codex in a durable PTY after device login; use terminal read/write tools to interact with it."""
         _require_scope(_write_scope())
-        handle = _platform().sandbox(_sandbox_name(sandbox))
+        handle = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox))
         version = _prepare_codex(handle)
         auth_status = handle.run(["codex", "login", "status"], timeout_seconds=30)
         if not auth_status.ok:
@@ -2294,7 +2909,7 @@ def create_app() -> FastMCP:
         if len(content.encode()) > MAX_TEXT_BYTES:
             raise ValueError("content exceeds 1 MB")
         remote_path = _workspace_path(path)
-        _platform().sandbox(_sandbox_name(sandbox)).put_text(remote_path, content)
+        _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).put_text(remote_path, content)
         return {"path": remote_path, "bytes": len(content.encode())}
 
     @app.tool(title="Read workspace file", annotations=READ_ONLY, meta=read_auth, structured_output=True)
@@ -2303,7 +2918,7 @@ def create_app() -> FastMCP:
         """Read a UTF-8 artifact from the user's persistent EBS workspace."""
         _require_scope(_read_scope())
         remote_path = _workspace_path(path)
-        content = _platform().sandbox(_sandbox_name(sandbox)).get_text(remote_path)
+        content = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).get_text(remote_path)
         if len(content.encode()) > MAX_TEXT_BYTES:
             raise ValueError("file exceeds 1 MB; store large artifacts in S3")
         return {"path": remote_path, "content": content}
@@ -2329,7 +2944,7 @@ def create_app() -> FastMCP:
         """Copy a bounded workspace file to this user's server-enforced S3 artifact prefix."""
         _require_scope(_write_scope())
         remote_path = _workspace_path(workspace_path)
-        content = _platform().sandbox(_sandbox_name(sandbox)).get_bytes(remote_path)
+        content = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).get_bytes(remote_path)
         max_bytes = int(os.getenv("GVISOR_APP_MAX_S3_ARTIFACT_BYTES", "10000000"))
         if len(content) > max_bytes:
             raise ValueError(f"artifact exceeds configured {max_bytes}-byte limit")
@@ -2478,10 +3093,18 @@ def create_app() -> FastMCP:
     @app.tool(title="Delete sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
     def delete_sandbox(sandbox: str) -> dict[str, Any]:
-        """Delete sandbox compute but retain its EBS PVC and S3 artifacts."""
+        """Delete sandbox compute. Instant workspace data is discarded with its Pod."""
         _require_scope(_write_scope())
-        _platform().delete(_sandbox_name(sandbox), delete_storage=False)
-        return {"sandbox": _safe_alias(sandbox), "compute_deleted": True, "storage_deleted": False}
+        alias = _safe_alias(sandbox)
+        platform = _sandbox_platform(alias)
+        internal_name = _sandbox_name(alias)
+        spec = platform.sandbox_spec(internal_name)
+        platform.delete(internal_name, delete_storage=False)
+        if platform.namespace == os.getenv(
+            "GVISOR_APP_NEUTRAL_POOL_NAMESPACE", NEUTRAL_POOL_NAMESPACE_DEFAULT
+        ):
+            _release_neutral_quota(alias, spec.labels.get("gvisor-sandbox/quota-slot"))
+        return {"sandbox": alias, "compute_deleted": True, "storage_deleted": False}
 
     @app.tool(title="Delete sandbox and retain shared EBS", annotations=DELETE, meta=write_auth, structured_output=True)
     @_offload
@@ -2495,7 +3118,14 @@ def create_app() -> FastMCP:
         alias = _safe_alias(sandbox)
         if confirm_sandbox != alias:
             raise ValueError("confirm_sandbox must exactly match sandbox")
-        _platform().delete(_sandbox_name(alias), delete_storage=False)
+        platform = _sandbox_platform(alias)
+        internal_name = _sandbox_name(alias)
+        spec = platform.sandbox_spec(internal_name)
+        platform.delete(internal_name, delete_storage=False)
+        if platform.namespace == os.getenv(
+            "GVISOR_APP_NEUTRAL_POOL_NAMESPACE", NEUTRAL_POOL_NAMESPACE_DEFAULT
+        ):
+            _release_neutral_quota(alias, spec.labels.get("gvisor-sandbox/quota-slot"))
         return {
             "sandbox": alias,
             "compute_deleted": True,
@@ -2504,6 +3134,8 @@ def create_app() -> FastMCP:
             "s3_deleted": False,
         }
 
+    _bootstrap_neutral_pool()
+    _start_neutral_pool_reconciler()
     return app
 
 

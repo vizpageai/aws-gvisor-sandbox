@@ -15,6 +15,8 @@ gvisor_max_size            = 4
 # more important than fully dynamic scale-to-zero.
 gvisor_warm_pool_replicas = 1
 gvisor_warm_pool_zone     = "us-east-1b"
+gvisor_warm_pool_reserve_cpu    = "1500m"
+gvisor_warm_pool_reserve_memory = "6Gi"
 gvisor_warm_pool_instance_types = ["m7i.large", "m7a.large", "m6i.large"]
 gvisor_warm_pool_images = [
   "docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65",

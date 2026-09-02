@@ -11,6 +11,7 @@ from gvisor_sandbox import (
     ComputeResources,
     DatabaseProxy,
     EBSBlockStorage,
+    EphemeralWorkspace,
     RuntimeMode,
     S3ObjectStorage,
     SandboxPlatform,
@@ -153,6 +154,224 @@ class PlatformResourceTests(unittest.TestCase):
         self.assertEqual(env["SANDBOX_WORKSPACE"], "/work")
         self.assertEqual(container.volume_mounts[0].mount_path, "/work")
 
+    def test_instant_workspace_is_an_ownerless_disposable_pod(self) -> None:
+        workspace = EphemeralWorkspace(size_gib=4)
+        self.platform.checkpoint_restore_enabled = True
+        deployment = self.platform._deployment(
+            "instant-agent",
+            SandboxSpec(
+                image="python@sha256:test",
+                ephemeral_workspace=workspace,
+                resources=ComputeResources(ephemeral_storage="5Gi"),
+            ),
+            replicas=0,
+        )
+        disposable = self.platform._disposable_pod(
+            "instant-agent",
+            SandboxSpec(
+                image="python@sha256:test",
+                ephemeral_workspace=workspace,
+                resources=ComputeResources(ephemeral_storage="5Gi"),
+            ),
+        )
+
+        pod = disposable.spec
+        volume = next(item for item in pod.volumes if item.name == "workspace")
+        self.assertIsNotNone(volume.empty_dir)
+        self.assertEqual(volume.empty_dir.size_limit, "4Gi")
+        self.assertIsNone(volume.persistent_volume_claim)
+        self.assertIsNone(pod.init_containers)
+        self.assertEqual([item.name for item in pod.containers], ["sandbox"])
+        self.assertEqual(pod.containers[0].working_dir, "/workspace")
+        self.assertEqual(pod.restart_policy, "Never")
+        self.assertEqual(pod.termination_grace_period_seconds, 10)
+        self.assertIsNone(disposable.metadata.owner_references)
+        self.assertEqual(deployment.spec.replicas, 0)
+        self.assertNotIn("karpenter.sh/do-not-disrupt", deployment.metadata.annotations)
+
+    def test_tenant_warm_pool_has_no_session_environment(self) -> None:
+        core = MagicMock()
+        core.list_namespaced_pod.return_value.items = []
+        spec = SandboxSpec(
+            image="python@sha256:test",
+            env={"SANDBOX_STORAGE_TOKEN": "tenant-secret"},
+            ephemeral_workspace=EphemeralWorkspace(),
+            labels={"gvisor-sandbox/owner": "tenant-a"},
+        )
+        with patch.object(self.platform, "_core_api", return_value=core):
+            slots = self.platform.ensure_disposable_pool(spec)
+
+        self.assertEqual(len(slots), 1)
+        pod = core.create_namespaced_pod.call_args.args[1]
+        self.assertEqual(pod.metadata.labels["sandbox.platform/kind"], "warm")
+        self.assertEqual(pod.metadata.labels["gvisor-sandbox/owner"], "tenant-a")
+        env = {item.name: item.value for item in pod.spec.containers[0].env}
+        self.assertNotIn("SANDBOX_STORAGE_TOKEN", env)
+        self.assertEqual(env["SANDBOX_WARM_POOL_IDLE_SECONDS"], "900")
+        self.assertEqual(pod.spec.restart_policy, "Never")
+
+    def test_claim_warm_pod_atomically_relabels_activates_and_records(self) -> None:
+        spec = SandboxSpec(
+            image="python@sha256:test",
+            env={"SANDBOX_STORAGE_TOKEN": "tenant-secret"},
+            ephemeral_workspace=EphemeralWorkspace(),
+            labels={"gvisor-sandbox/owner": "tenant-a"},
+        )
+        key = self.platform.disposable_pool_key(spec)
+        pod = self.platform._disposable_pod("warm-slot", spec)
+        pod.metadata.resource_version = "7"
+        pod.metadata.creation_timestamp = "2026-09-01T00:00:00Z"
+        pod.metadata.labels["sandbox.platform/warm-pool"] = "true"
+        pod.metadata.labels["sandbox.platform/warm-key"] = key
+        pod.status = SimpleNamespace(
+            phase="Running",
+            conditions=[SimpleNamespace(type="Ready", status="True")]
+        )
+        core = MagicMock()
+        core.list_namespaced_pod.return_value.items = [pod]
+        apps = MagicMock()
+        with (
+            patch.object(self.platform, "_core_api", return_value=core),
+            patch.object(self.platform, "_apps_api", return_value=apps),
+            patch("gvisor_sandbox.platform.stream") as exec_stream,
+        ):
+            handle = self.platform.claim_disposable("claimed", spec)
+
+        self.assertIsNotNone(handle)
+        labels = core.patch_namespaced_pod.call_args.args[2]["metadata"]["labels"]
+        self.assertIsNone(labels["sandbox.platform/warm-pool"])
+        self.assertEqual(labels["sandbox.platform/name"], "claimed")
+        exec_stream.assert_called_once()
+        deployment = apps.create_namespaced_deployment.call_args.args[1]
+        self.assertEqual(deployment.spec.replicas, 0)
+
+    def test_neutral_pool_strips_tenant_identity_and_uses_dormant_proxy(self) -> None:
+        core = MagicMock()
+        core.list_namespaced_pod.return_value.items = []
+        spec = SandboxSpec(
+            image="python@sha256:test",
+            env={"SANDBOX_STORAGE_TOKEN": "tenant-secret"},
+            ephemeral_workspace=EphemeralWorkspace(),
+            labels={
+                "gvisor-sandbox/owner": "tenant-a",
+                "gvisor-sandbox/tenant": "tenant-a",
+            },
+            database_proxy=DatabaseProxy(
+                image="gateway@sha256:test",
+                upstream_host="tenant-a.gateway.svc.cluster.local",
+                tls_secret_name="database-client",
+                tls_secret_namespace="tenant-a",
+                dynamic=True,
+            ),
+        )
+        with patch.object(self.platform, "_core_api", return_value=core):
+            self.platform.ensure_disposable_pool(spec, tenant_neutral=True)
+
+        pod = core.create_namespaced_pod.call_args.args[1]
+        self.assertNotIn("gvisor-sandbox/owner", pod.metadata.labels)
+        self.assertNotIn("gvisor-sandbox/tenant", pod.metadata.labels)
+        self.assertEqual(pod.metadata.labels["sandbox.platform/neutral-pool"], "true")
+        self.assertEqual(pod.metadata.annotations["karpenter.sh/do-not-disrupt"], "true")
+        env = {item.name: item.value for item in pod.spec.containers[0].env}
+        self.assertNotIn("SANDBOX_STORAGE_TOKEN", env)
+        proxy = next(item for item in pod.spec.containers if item.name == "database-sidecar")
+        self.assertEqual(proxy.command, ["/bin/sh", "-c"])
+        self.assertEqual(proxy.volume_mounts[0].name, "database-proxy-runtime")
+        volume = next(item for item in pod.spec.volumes if item.name == "database-proxy-runtime")
+        self.assertIsNotNone(volume.empty_dir)
+        self.assertIsNone(volume.secret)
+
+    def test_neutral_pool_key_ignores_tenant_database_identity(self) -> None:
+        def spec(tenant: str) -> SandboxSpec:
+            return SandboxSpec(
+                image="python@sha256:test",
+                ephemeral_workspace=EphemeralWorkspace(),
+                database_proxy=DatabaseProxy(
+                    image="gateway@sha256:test",
+                    upstream_host=f"{tenant}.gateway.svc.cluster.local",
+                    tls_secret_name="database-client",
+                    tls_secret_namespace=tenant,
+                    dynamic=True,
+                ),
+            )
+
+        self.assertEqual(
+            self.platform.disposable_pool_key(spec("tenant-a"), tenant_neutral=True),
+            self.platform.disposable_pool_key(spec("tenant-b"), tenant_neutral=True),
+        )
+
+    def test_neutral_claim_loads_mtls_only_into_sidecar_after_atomic_claim(self) -> None:
+        spec = SandboxSpec(
+            image="python@sha256:test",
+            env={"SANDBOX_STORAGE_TOKEN": "tenant-secret"},
+            ephemeral_workspace=EphemeralWorkspace(),
+            labels={
+                "gvisor-sandbox/owner": "tenant-a",
+                "gvisor-sandbox/tenant": "tenant-a",
+            },
+            database_proxy=DatabaseProxy(
+                image="gateway@sha256:test",
+                upstream_host="tenant-a.gateway.svc.cluster.local",
+                tls_secret_name="database-client",
+                tls_secret_namespace="tenant-a",
+                dynamic=True,
+            ),
+        )
+        key = self.platform.disposable_pool_key(spec, tenant_neutral=True)
+        pool_spec = SandboxSpec(
+            image=spec.image,
+            ephemeral_workspace=spec.ephemeral_workspace,
+            database_proxy=DatabaseProxy(image="gateway@sha256:test", dynamic=True),
+        )
+        pod = self.platform._disposable_pod("warm-slot", pool_spec)
+        pod.metadata.resource_version = "9"
+        pod.metadata.creation_timestamp = "2026-09-01T00:00:00Z"
+        pod.metadata.labels["sandbox.platform/warm-pool"] = "true"
+        pod.metadata.labels["sandbox.platform/warm-key"] = key
+        pod.status = SimpleNamespace(
+            phase="Running",
+            conditions=[SimpleNamespace(type="Ready", status="True")],
+        )
+        core = MagicMock()
+        core.list_namespaced_pod.return_value.items = [pod]
+        core.read_namespaced_secret.return_value.data = {
+            name: base64.b64encode(name.encode()).decode()
+            for name in ("ca.crt", "client.crt", "client.key")
+        }
+        apps = MagicMock()
+        with (
+            patch.object(self.platform, "_core_api", return_value=core),
+            patch.object(self.platform, "_apps_api", return_value=apps),
+            patch("gvisor_sandbox.platform.stream") as exec_stream,
+        ):
+            handle = self.platform.claim_disposable(
+                "claimed", spec, tenant_neutral=True
+            )
+
+        self.assertIsNotNone(handle)
+        core.read_namespaced_secret.assert_called_once_with(
+            "database-client", "tenant-a"
+        )
+        self.assertEqual(exec_stream.call_count, 2)
+        database_command = " ".join(
+            exec_stream.call_args_list[0].kwargs["command"]
+        )
+        self.assertNotIn(base64.b64encode(b"client.key").decode(), database_command)
+        exec_stream.return_value.write_stdin.assert_called_once()
+        self.assertTrue(exec_stream.call_args_list[0].kwargs["stdin"])
+        self.assertFalse(exec_stream.call_args_list[0].kwargs["_preload_content"])
+        labels = core.patch_namespaced_pod.call_args.args[2]["metadata"]["labels"]
+        self.assertEqual(labels["sandbox.platform/claimed"], "true")
+        self.assertEqual(labels["gvisor-sandbox/owner"], "tenant-a")
+        self.assertEqual(labels["gvisor-sandbox/tenant"], "tenant-a")
+
+    def test_sandbox_rejects_ebs_and_ephemeral_workspace_together(self) -> None:
+        with self.assertRaises(UnsupportedConfiguration):
+            SandboxSpec(
+                ebs=EBSBlockStorage(),
+                ephemeral_workspace=EphemeralWorkspace(),
+            )
+
     def test_pvc_uses_single_pod_access_mode(self) -> None:
         core = MagicMock()
         storage = EBSBlockStorage(pvc_name="storage-default", access_mode="ReadWriteOncePod")
@@ -196,6 +415,13 @@ class PlatformResourceTests(unittest.TestCase):
         restored = self.platform._stored_spec(self.platform._annotations(original))
         self.assertEqual(restored, original)
         self.assertEqual(restored.security_profile, SecurityProfile.DEVELOPER)
+
+    def test_ephemeral_workspace_annotation_round_trips(self) -> None:
+        original = SandboxSpec(
+            ephemeral_workspace=EphemeralWorkspace(size_gib=7)
+        )
+        restored = self.platform._stored_spec(self.platform._annotations(original))
+        self.assertEqual(restored, original)
 
     def test_stored_spec_reads_pre_guaranteed_qos_sandboxes(self) -> None:
         # Sandboxes created before the Guaranteed-QoS change persisted

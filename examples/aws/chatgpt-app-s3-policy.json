@@ -19,7 +19,9 @@
       "Sid": "ManageTenantArtifacts",
       "Effect": "Allow",
       "Action": [
+        "s3:AbortMultipartUpload",
         "s3:GetObject",
+        "s3:ListMultipartUploadParts",
         "s3:PutObject"
       ],
       "Resource": "arn:aws:s3:::gvisor-chatgpt-artifacts-045064753427-us-east-1/users/*"

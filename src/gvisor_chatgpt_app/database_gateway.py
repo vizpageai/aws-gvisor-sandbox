@@ -44,12 +44,19 @@ class GatewayAccess:
             "PGSSLMODE": "disable",
         }
 
-    def proxy(self) -> DatabaseProxy:
+    def proxy(
+        self,
+        *,
+        dynamic: bool = False,
+        tls_secret_namespace: str | None = None,
+    ) -> DatabaseProxy:
         return DatabaseProxy(
             image=self.proxy_image,
             upstream_host=self.host,
             upstream_port=self.port,
             tls_secret_name=self.client_tls_secret,
+            dynamic=dynamic,
+            tls_secret_namespace=tls_secret_namespace,
         )
 
 
@@ -453,7 +460,24 @@ def reconcile_database_gateway(
                             pod_selector=client.V1LabelSelector(
                                 match_labels={"sandbox.platform/managed": "true"}
                             ),
-                        )
+                        ),
+                        client.V1NetworkPolicyPeer(
+                            namespace_selector=client.V1LabelSelector(
+                                match_labels={
+                                    "kubernetes.io/metadata.name": os.getenv(
+                                        "GVISOR_APP_NEUTRAL_POOL_NAMESPACE",
+                                        "gvisor-instant-pool",
+                                    )
+                                }
+                            ),
+                            pod_selector=client.V1LabelSelector(
+                                match_labels={
+                                    "sandbox.platform/managed": "true",
+                                    "sandbox.platform/claimed": "true",
+                                    TENANT_LABEL: database.tenant_id,
+                                }
+                            ),
+                        ),
                     ],
                     ports=[client.V1NetworkPolicyPort(port=5432, protocol="TCP")],
                 )

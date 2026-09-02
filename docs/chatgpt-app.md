@@ -24,9 +24,10 @@ AWS gVisor tools for code execution and persistent artifacts.
   cannot supply another tenant's identifiers.
 - CPU execution uses `RuntimeClass/gvisor`. The separate GPU creation tool
   requests exactly one NVIDIA device and uses `RuntimeClass/gvisor-nvproxy`.
-- A user's sandboxes attach their default EBS claim at `/workspace` unless a
+- Durable sandboxes attach their default EBS claim at `/workspace` unless a
   named user volume is selected. `ReadWriteOncePod` intentionally permits only
-  one running sandbox per volume; use named volumes for concurrent sandboxes.
+  one running sandbox per volume; use named volumes for concurrent durable
+  sandboxes. Instant sandboxes use no PVC.
 - Every user also gets `s3://<bucket>/users/<tenant>/home`. S3 credentials stay
   out of untrusted workloads. A per-sandbox HMAC token grants gateway access to
   that user home and the sandbox artifact prefix only.
@@ -47,12 +48,74 @@ AWS gVisor tools for code execution and persistent artifacts.
   sandboxes default to a two-hour compute TTL and still require explicit stop
   or deletion to release their GPU allocation immediately.
 - Every synchronous SDK operation runs outside the MCP event loop, so a long
-  command cannot prevent health checks or other users' tool calls. Create,
-  start, and stop are asynchronous lifecycle requests: poll `get_sandbox`
-  until the returned state reaches the requested condition.
+  command cannot prevent health checks or other users' tool calls. Create and
+  start return promptly; poll `get_sandbox` until ready. Durable stop is
+  asynchronous when process checkpointing is enabled. Instant stop simply
+  deletes the disposable Pod.
 
 For mutually hostile tenants, deploy separate AWS accounts or clusters. gVisor
 reduces kernel attack surface but is not an absolute security boundary.
+
+### Instant CPU workspaces
+
+`create_sandbox` accepts `startup_class="instant"`. This path does not create
+or attach a PVC: `/workspace` is a size-limited Kubernetes `emptyDir` on
+storage already attached to the warm gVisor node. The existing `durable` class
+remains the default and retains encrypted EBS behavior.
+
+Instant Pods are deliberately ownerless and use `restartPolicy: Never` rather
+than a one-replica Deployment. Kubernetes therefore cannot recreate one after
+a Spot interruption, eviction, or node failure. Stopping and explicitly
+starting a tenant-local instant sandbox creates a new empty Pod. A stopped
+tenant-neutral sandbox must be deleted and created again so it receives a
+fresh one-time-use pool slot. In both cases `/workspace`, processes, installed
+packages, and open connections are discarded.
+
+The normal credential-free S3 gateway variables are still injected with a
+signed, expiring, sandbox-prefix-scoped capability. Code can
+explicitly persist selected files through `SANDBOX_STORAGE_ENDPOINT` and
+`SANDBOX_STORAGE_TOKEN`. Nothing automatically copies `/workspace` to S3.
+Choose `durable` when automatic disk persistence, EBS, or process checkpointing
+is required.
+
+### Hybrid instant warm pool
+
+Reviewed common profiles (`python` and `node`, restricted, 2 GiB memory and a
+4 GiB workspace) use a shared tenant-neutral pool in the dedicated
+`gvisor-instant-pool` namespace. Other profiles retain the tenant-local pool
+fallback. Each exact profile has its own slots; GPU, durable EBS, Codex and
+checkpointable sandboxes never use the neutral pool.
+
+Before claim, a neutral Pod has default-deny networking and contains no tenant
+label, S3 capability, environment, database certificate, AWS credential, EBS
+volume, or Kubernetes credential. The supervisor accepts no user command
+because no logical Deployment exists. Claim uses the Pod resource version for
+optimistic concurrency, attaches the authenticated tenant labels, acquires an
+expiring DynamoDB quota lease, and then loads the tenant database client
+certificate over exec stdin into sidecar-only tmpfs. Certificate bytes never
+appear in exec command arguments or the sandbox container. Only after that
+does activation install the expiring S3 capability and create the logical
+Deployment record. A claimed Pod is destroyed after use and is never assigned
+to another tenant.
+
+The claimed-Pod NetworkPolicy permits DNS, the storage gateway, the internet
+excluding private/link-local networks, and the database-gateway namespace.
+The selected tenant PgBouncer additionally requires the matching tenant label
+and mTLS certificate, so a label alone cannot select another database.
+
+`GVISOR_APP_NEUTRAL_POOL_SIZE` controls ready slots per enabled exact profile;
+the production manifest uses two. The control plane continuously reconciles
+missing slots, including after forceful Spot interruption, and marks idle pool
+Pods `karpenter.sh/do-not-disrupt` so voluntary Karpenter consolidation does
+not drain ready capacity. Unclaimed slots rotate after 15 minutes. Set
+`GVISOR_APP_NEUTRAL_POOL_ENABLED=false` to return entirely to tenant-local
+pooling. Nonmatching profiles use `GVISOR_APP_INSTANT_WARM_POOL_PER_TENANT`.
+
+The Karpenter warm-cache Pod has a negative priority and reserves real CPU and
+memory on on-demand capacity. A sandbox preempts it immediately; its Pending
+replacement causes Karpenter to restore headroom in the background. Its small
+image-cache containers remain alongside the reservation so reviewed images are
+already present on the warm node.
 
 ## Install and run locally
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import base64
 import builtins
+import hashlib
 import json
 import re
 import shlex
@@ -12,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, fields, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
+from typing import Any, cast
 
 from kubernetes.stream import stream
 
@@ -21,6 +23,7 @@ from .types import (
     ComputeResources,
     DatabaseProxy,
     EBSBlockStorage,
+    EphemeralWorkspace,
     RunResult,
     RuntimeMode,
     S3ObjectStorage,
@@ -53,6 +56,10 @@ PRESERVE_EXEC_PROCESSES_ANNOTATION = "dev.gvisor.internal.restore.preserve-exec-
 PROCESS_SUPERVISOR_ANNOTATION = "sandbox.platform/process-supervisor"
 PROCESS_SUPERVISOR_VERSION = "v1"
 PROCESS_SUPERVISOR_ROOT = "/tmp/.gvisor-process-supervisor"
+WARM_POOL_LABEL = "sandbox.platform/warm-pool"
+WARM_POOL_KEY_LABEL = "sandbox.platform/warm-key"
+NEUTRAL_POOL_LABEL = "sandbox.platform/neutral-pool"
+CLAIMED_LABEL = "sandbox.platform/claimed"
 WARM_CACHE_LABEL = "gvisor-warm-cache"
 WARM_CACHE_NAMESPACE = "gvisor-warm-system"
 PROCESS_SUPERVISOR_SCRIPT = f"""
@@ -60,11 +67,19 @@ set -eu
 root={PROCESS_SUPERVISOR_ROOT}
 requests="$root/requests"
 queue="$root/queue"
+session_env="$root/session-env"
 umask 077
 mkdir -p "$requests"
 rm -f "$queue"
 mkfifo "$queue"
 trap 'exit 0' TERM INT
+case "${{SANDBOX_WARM_POOL_IDLE_SECONDS:-0}}" in
+  ''|*[!0-9]*) exit 64 ;;
+  0) ;;
+  *)
+    (sleep "$SANDBOX_WARM_POOL_IDLE_SECONDS"; [ -f "$root/activated" ] || kill "$$") &
+    ;;
+esac
 while :; do
   request_id=''
   IFS= read -r request_id < "$queue" || continue
@@ -75,6 +90,11 @@ while :; do
   [ -f "$request/command" ] || continue
   (
     set +e
+    if [ -f "$session_env" ]; then
+      set -a
+      . "$session_env"
+      set +a
+    fi
     sh "$request/command" > "$request/output.pending" 2>&1
     code=$?
     mv "$request/output.pending" "$request/output"
@@ -148,18 +168,25 @@ class SandboxPlatform:
 
         spec = spec or SandboxSpec()
         name = self._validate_name(name)
-        core, apps, _ = self._apis()
+        _, apps, _ = self._apis()
         self._validate_service_account(spec)
         if spec.ebs is not None:
             self._ensure_pvc(name, spec.ebs)
 
-        deployment = self._deployment(name, spec, replicas=1 if start else 0)
+        disposable = spec.ephemeral_workspace is not None
+        deployment = self._deployment(name, spec, replicas=0 if disposable else (1 if start else 0))
         try:
             apps.create_namespaced_deployment(namespace=self.namespace, body=deployment)
         except Exception as exc:
             if self._status_code(exc) == 409:
                 raise ValueError(f"Sandbox {name!r} already exists") from exc
             raise
+        if disposable and start:
+            try:
+                self._create_disposable_pod(name, spec)
+            except Exception:
+                apps.delete_namespaced_deployment(name, self.namespace)
+                raise
 
         handle = SandboxHandle(self, name)
         if start and wait:
@@ -172,6 +199,246 @@ class SandboxPlatform:
         self._apps_api().read_namespaced_deployment(self._validate_name(name), self.namespace)
         return SandboxHandle(self, name)
 
+    def disposable_pool_key(self, spec: SandboxSpec, *, tenant_neutral: bool = False) -> str:
+        """Hash immutable Pod characteristics while excluding per-session state."""
+
+        if spec.ephemeral_workspace is None:
+            raise ValueError("only disposable sandboxes can use the warm pool")
+        proxy = spec.database_proxy
+        if tenant_neutral and proxy is not None:
+            proxy = DatabaseProxy(image=proxy.image, dynamic=True)
+        template = replace(
+            spec,
+            env={},
+            labels={},
+            database_proxy=proxy,
+            ttl_seconds=None,
+        )
+        payload = json.dumps(
+            self._spec_payload(template), sort_keys=True, separators=(",", ":")
+        ).encode()
+        return hashlib.sha256(payload).hexdigest()[:20]
+
+    def ensure_disposable_pool(
+        self,
+        spec: SandboxSpec,
+        *,
+        count: int = 1,
+        idle_seconds: int = 900,
+        tenant_neutral: bool = False,
+    ) -> builtins.list[str]:
+        """Maintain ready-or-starting pristine Pods for one exact tenant profile."""
+
+        if spec.ephemeral_workspace is None:
+            raise ValueError("warm pool entries require an ephemeral workspace")
+        if not 0 <= count <= 10:
+            raise ValueError("warm pool count must be between 0 and 10")
+        if not 60 <= idle_seconds <= 3600:
+            raise ValueError("warm pool idle timeout must be between 60 and 3600 seconds")
+        key = self.disposable_pool_key(spec, tenant_neutral=tenant_neutral)
+        selector = f"{WARM_POOL_LABEL}=true,{WARM_POOL_KEY_LABEL}={key}"
+        core = self._core_api()
+        pods = core.list_namespaced_pod(self.namespace, label_selector=selector).items
+        active = [
+            pod
+            for pod in pods
+            if pod.metadata.deletion_timestamp is None
+            and pod.status.phase in {"Pending", "Running"}
+        ]
+        for pod in pods:
+            if pod not in active and pod.metadata.deletion_timestamp is None:
+                core.delete_namespaced_pod(
+                    pod.metadata.name, self.namespace, grace_period_seconds=0
+                )
+        created = [pod.metadata.name for pod in active]
+        proxy = spec.database_proxy
+        if tenant_neutral and proxy is not None:
+            proxy = DatabaseProxy(image=proxy.image, dynamic=True)
+        pool_spec = replace(
+            spec,
+            env={"SANDBOX_WARM_POOL_IDLE_SECONDS": str(idle_seconds)},
+            labels=(
+                {
+                    "gvisor-sandbox/source": "neutral-warm-pool",
+                    NEUTRAL_POOL_LABEL: "true",
+                }
+                if tenant_neutral
+                else {
+                    **spec.labels,
+                    "gvisor-sandbox/source": "tenant-warm-pool",
+                }
+            ),
+            database_proxy=proxy,
+            ttl_seconds=None,
+        )
+        for _ in range(max(0, count - len(active))):
+            slot = f"warm-{key[:8]}-{uuid.uuid4().hex[:8]}"
+            pod = self._disposable_pod(slot, pool_spec)
+            pod.metadata.labels[KIND_LABEL] = "warm"
+            pod.metadata.labels[WARM_POOL_LABEL] = "true"
+            pod.metadata.labels[WARM_POOL_KEY_LABEL] = key
+            if tenant_neutral:
+                # Idle capacity must not disappear during voluntary Karpenter
+                # consolidation. Forceful disruptions (including Spot
+                # interruption) still proceed and are repaired by the pool
+                # reconciler.
+                pod.metadata.annotations = {
+                    **(pod.metadata.annotations or {}),
+                    "karpenter.sh/do-not-disrupt": "true",
+                }
+            core.create_namespaced_pod(self.namespace, pod)
+            created.append(slot)
+        return created
+
+    def claim_disposable(
+        self,
+        name: str,
+        spec: SandboxSpec,
+        *,
+        tenant_neutral: bool = False,
+    ) -> SandboxHandle | None:
+        """Atomically claim and activate one ready tenant-local warm Pod."""
+
+        name = self._validate_name(name)
+        if spec.ephemeral_workspace is None:
+            raise ValueError("only disposable sandboxes can claim a warm Pod")
+        key = self.disposable_pool_key(spec, tenant_neutral=tenant_neutral)
+        selector = f"{WARM_POOL_LABEL}=true,{WARM_POOL_KEY_LABEL}={key}"
+        core = self._core_api()
+        candidates = core.list_namespaced_pod(
+            self.namespace, label_selector=selector
+        ).items
+        candidates = sorted(
+            (
+                pod
+                for pod in candidates
+                if pod.metadata.deletion_timestamp is None and self._pod_ready(pod)
+            ),
+            key=lambda pod: pod.metadata.creation_timestamp,
+        )
+        for pod in candidates:
+            labels: dict[str, str | None] = {
+                WARM_POOL_LABEL: None,
+                WARM_POOL_KEY_LABEL: None,
+                NEUTRAL_POOL_LABEL: None,
+                CLAIMED_LABEL: "true",
+                **self._labels(name, "sandbox", spec.labels),
+            }
+            try:
+                core.patch_namespaced_pod(
+                    pod.metadata.name,
+                    self.namespace,
+                    {
+                        "metadata": {
+                            "resourceVersion": pod.metadata.resource_version,
+                            "labels": labels,
+                        }
+                    },
+                )
+            except Exception as exc:
+                if self._status_code(exc) == 409:
+                    continue
+                raise
+            try:
+                if tenant_neutral and spec.database_proxy is not None:
+                    self._activate_database_proxy(pod.metadata.name, spec.database_proxy)
+                self._activate_disposable_pod(pod.metadata.name, spec.env)
+                deployment = self._deployment(name, spec, replicas=0)
+                self._apps_api().create_namespaced_deployment(
+                    self.namespace, deployment
+                )
+            except Exception:
+                core.delete_namespaced_pod(
+                    pod.metadata.name, self.namespace, grace_period_seconds=0
+                )
+                raise
+            return SandboxHandle(self, name)
+        return None
+
+    def _activate_database_proxy(self, pod_name: str, proxy: DatabaseProxy) -> None:
+        """Load one tenant mTLS identity into a dormant sidecar after claim."""
+
+        if not proxy.dynamic:
+            raise ValueError("tenant-neutral claims require a dynamic database proxy")
+        if not proxy.upstream_host or not proxy.tls_secret_name or not proxy.tls_secret_namespace:
+            raise ValueError("dynamic database proxy activation requires a tenant TLS source")
+        if not re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", proxy.upstream_host):
+            raise ValueError("database proxy upstream host is invalid")
+        secret = self._core_api().read_namespaced_secret(
+            proxy.tls_secret_name, proxy.tls_secret_namespace
+        )
+        encoded = dict(secret.data or {})
+        required = {"ca.crt", "client.crt", "client.key"}
+        if not required.issubset(encoded):
+            raise RuntimeError("tenant database client identity is incomplete")
+        ordered = [
+            ("ca.crt", encoded["ca.crt"]),
+            ("client.crt", encoded["client.crt"]),
+            ("client.key", encoded["client.key"]),
+            ("upstream-host", base64.b64encode(proxy.upstream_host.encode()).decode()),
+            ("upstream-port", base64.b64encode(str(proxy.upstream_port).encode()).decode()),
+        ]
+        payload = "\n".join(value for _, value in ordered) + "\n"
+        names = " ".join(shlex.quote(name) for name, _ in ordered)
+        command = (
+            "set -eu; umask 077; mkdir -p /run/database-proxy; "
+            f"for name in {names}; do IFS= read -r value; "
+            "printf '%s' \"$value\" | base64 -d > \"/run/database-proxy/$name\"; "
+            "done; touch /run/database-proxy/ready"
+        )
+        # Secret bytes travel on the exec stdin channel. They never appear in
+        # the command query string where Kubernetes audit logs could retain
+        # them as request metadata.
+        websocket = stream(
+            self._core_api().connect_get_namespaced_pod_exec,
+            pod_name,
+            self.namespace,
+            container="database-sidecar",
+            command=["/bin/sh", "-c", command],
+            stderr=True,
+            stdin=True,
+            stdout=True,
+            tty=False,
+            _request_timeout=10,
+            _preload_content=False,
+        )
+        try:
+            websocket.write_stdin(payload)
+            websocket.run_forever(timeout=10)
+            return_code = websocket.returncode
+            if isinstance(return_code, int) and return_code != 0:
+                raise RuntimeError("database sidecar identity activation failed")
+        finally:
+            websocket.close()
+
+    def _activate_disposable_pod(
+        self, pod_name: str, environment: Mapping[str, str]
+    ) -> None:
+        for key in environment:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                raise ValueError(f"invalid environment variable name {key!r}")
+        lines = [f"{key}={shlex.quote(value)}" for key, value in sorted(environment.items())]
+        content = "\n".join(lines) + "\n"
+        command = (
+            f"set -eu; root={shlex.quote(PROCESS_SUPERVISOR_ROOT)}; "
+            "umask 077; "
+            f"printf '%s' {shlex.quote(content)} > \"$root/session-env.pending\"; "
+            "mv \"$root/session-env.pending\" \"$root/session-env\"; "
+            "touch \"$root/activated\""
+        )
+        stream(
+            self._core_api().connect_get_namespaced_pod_exec,
+            pod_name,
+            self.namespace,
+            container="sandbox",
+            command=["sh", "-c", command],
+            stderr=True,
+            stdin=False,
+            stdout=True,
+            tty=False,
+            _request_timeout=10,
+        )
+
     def update_env(self, name: str, values: Mapping[str, str]) -> SandboxHandle:
         """Update a reusable sandbox's durable environment and pod template."""
 
@@ -180,6 +447,10 @@ class SandboxPlatform:
         deployment = apps.read_namespaced_deployment(name, self.namespace)
         annotations = dict(deployment.metadata.annotations or {})
         spec = self._stored_spec(annotations)
+        restart_disposable = (
+            spec.ephemeral_workspace is not None
+            and self._sandbox_pod(name, require=False) is not None
+        )
         spec.env.update(values)
         annotations[SPEC_ANNOTATION] = json.dumps(self._spec_payload(spec), separators=(",", ":"))
         current_env = {
@@ -206,6 +477,9 @@ class SandboxPlatform:
             },
         }
         apps.patch_namespaced_deployment(name, self.namespace, body)
+        if restart_disposable:
+            self.stop(name, wait=True)
+            self.start(name, wait=False)
         return SandboxHandle(self, name)
 
     def update_secret_env(self, name: str, values: Mapping[str, SecretEnvVar]) -> SandboxHandle:
@@ -350,7 +624,7 @@ class SandboxPlatform:
         deployment = self._apps_api().read_namespaced_deployment(name, self.namespace)
         pod = self._sandbox_pod(name, require=False)
         stored_spec = self._stored_spec(deployment.metadata.annotations or {})
-        stopped = (deployment.spec.replicas or 0) == 0
+        stopped = pod is None if stored_spec.ephemeral_workspace is not None else (deployment.spec.replicas or 0) == 0
         return SandboxStatus(
             name=name,
             namespace=self.namespace,
@@ -362,6 +636,17 @@ class SandboxPlatform:
             security_profile=SecurityProfile(stored_spec.security_profile),
             s3=stored_spec.s3,
             ebs=stored_spec.ebs,
+            workspace_type=(
+                "ephemeral" if stored_spec.ephemeral_workspace is not None
+                else "ebs" if stored_spec.ebs is not None
+                else None
+            ),
+            workspace_size_gib=(
+                stored_spec.ephemeral_workspace.size_gib
+                if stored_spec.ephemeral_workspace is not None
+                else stored_spec.ebs.size_gib if stored_spec.ebs is not None
+                else None
+            ),
             gpu=stored_spec.gpu,
             stopped=stopped,
         )
@@ -371,13 +656,26 @@ class SandboxPlatform:
         return self._stored_spec(deployment.metadata.annotations or {})
 
     def start(self, name: str, *, wait: bool = True, timeout_seconds: int = 600) -> SandboxStatus:
-        self._scale(name, 1)
+        name = self._validate_name(name)
+        spec = self.sandbox_spec(name)
+        if spec.ephemeral_workspace is not None:
+            if self._sandbox_pod(name, require=False) is None:
+                self._create_disposable_pod(name, spec)
+        else:
+            self._scale(name, 1)
         if wait:
             self._wait_for_sandbox(name, timeout_seconds)
         return self.status(name)
 
     def stop(self, name: str, *, wait: bool = True, timeout_seconds: int = 300) -> SandboxStatus:
-        self._scale(name, 0)
+        name = self._validate_name(name)
+        spec = self.sandbox_spec(name)
+        if spec.ephemeral_workspace is not None:
+            pod = self._sandbox_pod(name, require=False)
+            if pod is not None:
+                self._core_api().delete_namespaced_pod(pod.metadata.name, self.namespace)
+        else:
+            self._scale(name, 0)
         if wait:
             deadline = time.monotonic() + timeout_seconds
             while time.monotonic() < deadline:
@@ -454,14 +752,25 @@ class SandboxPlatform:
         try:
             deployment = apps.read_namespaced_deployment(name, self.namespace)
             annotations = deployment.metadata.annotations or {}
+            spec = self._stored_spec(annotations)
+            if spec.ephemeral_workspace is not None:
+                pod = self._sandbox_pod(name, require=False)
+                if pod is not None:
+                    self._core_api().delete_namespaced_pod(
+                        pod.metadata.name, self.namespace, grace_period_seconds=0
+                    )
             apps.delete_namespaced_deployment(name, self.namespace)
         except Exception as exc:
             if self._status_code(exc) != 404:
                 raise
 
         if delete_storage:
-            spec = self._stored_spec(annotations) if annotations else None
-            pvc_name = self._pvc_name(name, spec.ebs) if spec and spec.ebs else f"{name}-workspace"
+            storage_spec = self._stored_spec(annotations) if annotations else None
+            pvc_name = (
+                self._pvc_name(name, storage_spec.ebs)
+                if storage_spec and storage_spec.ebs
+                else f"{name}-workspace"
+            )
             try:
                 self._core_api().delete_namespaced_persistent_volume_claim(pvc_name, self.namespace)
             except Exception as exc:
@@ -562,7 +871,7 @@ class SandboxPlatform:
 
         labels = self._labels(name, "sandbox", spec.labels)
         annotations = self._annotations(spec)
-        if self.checkpoint_restore_enabled:
+        if self.checkpoint_restore_enabled and spec.ephemeral_workspace is None:
             annotations[KARPENTER_PROTECTION_ANNOTATION] = "true"
             annotations[CPU_FEATURES_ANNOTATION] = PORTABLE_AMD64_CPU_FEATURES
             # Managed terminals and background commands are detached from the
@@ -594,6 +903,50 @@ class SandboxPlatform:
                 template=template,
             ),
         )
+
+    def _disposable_pod(self, name: str, spec: SandboxSpec):
+        """Render one ownerless Pod that Kubernetes will never recreate."""
+
+        from kubernetes import client
+
+        deployment = self._deployment(name, spec, replicas=0)
+        template = deployment.spec.template
+        return client.V1Pod(
+            api_version="v1",
+            kind="Pod",
+            metadata=client.V1ObjectMeta(
+                name=name,
+                namespace=self.namespace,
+                labels=template.metadata.labels,
+                annotations=template.metadata.annotations,
+            ),
+            spec=self._pod_spec(name, spec, restart_policy="Never"),
+        )
+
+    def _create_disposable_pod(
+        self, name: str, spec: SandboxSpec, *, timeout_seconds: int = 30
+    ) -> None:
+        """Create one fixed-name Pod, waiting out a preceding Pod's deletion."""
+
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            try:
+                self._core_api().create_namespaced_pod(
+                    self.namespace, self._disposable_pod(name, spec)
+                )
+                return
+            except Exception as exc:
+                if self._status_code(exc) != 409:
+                    raise
+                existing = self._sandbox_pod(name, require=False)
+                if existing is not None:
+                    # A concurrent idempotent start already created it.
+                    return
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Previous disposable Pod {name!r} did not finish deleting"
+                    ) from exc
+                time.sleep(0.1)
 
     def _job(
         self,
@@ -643,6 +996,8 @@ class SandboxPlatform:
                 env.setdefault("AWS_DEFAULT_REGION", spec.s3.region)
         if spec.ebs is not None:
             env.setdefault("SANDBOX_WORKSPACE", spec.ebs.mount_path)
+        if spec.ephemeral_workspace is not None:
+            env.setdefault("SANDBOX_WORKSPACE", spec.ephemeral_workspace.mount_path)
 
         # Requests and limits must stay identical: a Guaranteed pod's
         # oom_score_adj is a constant, so a checkpoint stays restorable on a
@@ -678,6 +1033,15 @@ class SandboxPlatform:
                     persistent_volume_claim=client.V1PersistentVolumeClaimVolumeSource(
                         claim_name=self._pvc_name(name, spec.ebs)
                     ),
+                )
+            )
+        if spec.ephemeral_workspace is not None:
+            workspace = spec.ephemeral_workspace
+            mounts.append(client.V1VolumeMount(name="workspace", mount_path=workspace.mount_path))
+            volumes.append(
+                client.V1Volume(
+                    name="workspace",
+                    empty_dir=client.V1EmptyDirVolumeSource(size_limit=f"{workspace.size_gib}Gi"),
                 )
             )
 
@@ -728,7 +1092,9 @@ class SandboxPlatform:
             ],
             resources=client.V1ResourceRequirements(requests=requests, limits=limits or None),
             volume_mounts=mounts or None,
-            working_dir=spec.working_dir or (spec.ebs.mount_path if spec.ebs else None),
+            working_dir=spec.working_dir
+            or (spec.ebs.mount_path if spec.ebs else None)
+            or (spec.ephemeral_workspace.mount_path if spec.ephemeral_workspace else None),
             security_context=client.V1SecurityContext(
                 allow_privilege_escalation=False,
                 capabilities=client.V1Capabilities(
@@ -741,32 +1107,67 @@ class SandboxPlatform:
         if spec.database_proxy is not None:
             proxy = spec.database_proxy
             proxy_mount = "/var/run/gvisor-database-tls"
-            volumes.append(
-                client.V1Volume(
-                    name="database-proxy-tls",
-                    secret=client.V1SecretVolumeSource(
-                        secret_name=proxy.tls_secret_name,
-                        # This volume is mounted only in the sidecar's mount namespace.
-                        # World-readable mode lets the fixed non-root UID read it without
-                        # changing the sandbox container's filesystem group.
-                        default_mode=0o444,
-                    ),
+            if proxy.dynamic:
+                proxy_mount = "/run/database-proxy"
+                volumes.append(
+                    client.V1Volume(
+                        name="database-proxy-runtime",
+                        empty_dir=client.V1EmptyDirVolumeSource(
+                            medium="Memory", size_limit="1Mi"
+                        ),
+                    )
                 )
-            )
+                proxy_command = ["/bin/sh", "-c"]
+                proxy_args = [
+                    "set -eu; root=/run/database-proxy; mkdir -p \"$root\"; "
+                    "while [ ! -f \"$root/ready\" ]; do sleep 0.05; done; "
+                    "host=$(cat \"$root/upstream-host\"); port=$(cat \"$root/upstream-port\"); "
+                    "exec /usr/bin/socat TCP4-LISTEN:5432,bind=127.0.0.1,fork,reuseaddr "
+                    "OPENSSL:${host}:${port},verify=1,cafile=$root/ca.crt,cert=$root/client.crt,"
+                    "key=$root/client.key,snihost=${host},cn=${host},min-version=TLS1.3"
+                ]
+                proxy_volume_mounts = [
+                    client.V1VolumeMount(
+                        name="database-proxy-runtime",
+                        mount_path=proxy_mount,
+                    )
+                ]
+            else:
+                volumes.append(
+                    client.V1Volume(
+                        name="database-proxy-tls",
+                        secret=client.V1SecretVolumeSource(
+                            secret_name=proxy.tls_secret_name,
+                            # This volume is mounted only in the sidecar's mount namespace.
+                            # World-readable mode lets the fixed non-root UID read it without
+                            # changing the sandbox container's filesystem group.
+                            default_mode=0o444,
+                        ),
+                    )
+                )
+                proxy_command = ["/usr/bin/socat"]
+                proxy_args = [
+                    "TCP4-LISTEN:5432,bind=127.0.0.1,fork,reuseaddr",
+                    (
+                        f"OPENSSL:{proxy.upstream_host}:{proxy.upstream_port},verify=1,"
+                        f"cafile={proxy_mount}/ca.crt,cert={proxy_mount}/client.crt,"
+                        f"key={proxy_mount}/client.key,snihost={proxy.upstream_host},"
+                        f"cn={proxy.upstream_host},min-version=TLS1.3"
+                    ),
+                ]
+                proxy_volume_mounts = [
+                    client.V1VolumeMount(
+                        name="database-proxy-tls",
+                        mount_path=proxy_mount,
+                        read_only=True,
+                    )
+                ]
             containers.append(
                 client.V1Container(
                     name="database-sidecar",
                     image=proxy.image,
-                    command=["/usr/bin/socat"],
-                    args=[
-                        "TCP4-LISTEN:5432,bind=127.0.0.1,fork,reuseaddr",
-                        (
-                            f"OPENSSL:{proxy.upstream_host}:{proxy.upstream_port},verify=1,"
-                            f"cafile={proxy_mount}/ca.crt,cert={proxy_mount}/client.crt,"
-                            f"key={proxy_mount}/client.key,snihost={proxy.upstream_host},"
-                            f"cn={proxy.upstream_host},min-version=TLS1.3"
-                        ),
-                    ],
+                    command=proxy_command,
+                    args=proxy_args,
                     # Identical to the requests: one Burstable container would
                     # put the whole pod in the Burstable QoS class and make the
                     # sandbox's oom_score_adj node-dependent again.
@@ -774,13 +1175,7 @@ class SandboxPlatform:
                         requests={"cpu": "100m", "memory": "128Mi"},
                         limits={"cpu": "100m", "memory": "128Mi"},
                     ),
-                    volume_mounts=[
-                        client.V1VolumeMount(
-                            name="database-proxy-tls",
-                            mount_path=proxy_mount,
-                            read_only=True,
-                        )
-                    ],
+                    volume_mounts=proxy_volume_mounts,
                     security_context=client.V1SecurityContext(
                         allow_privilege_escalation=False,
                         capabilities=client.V1Capabilities(drop=["ALL"]),
@@ -821,7 +1216,11 @@ class SandboxPlatform:
             affinity=affinity,
             tolerations=tolerations,
             volumes=volumes or None,
-            security_context=client.V1PodSecurityContext(seccomp_profile=client.V1SeccompProfile(type="RuntimeDefault")),
+            security_context=client.V1PodSecurityContext(
+                fs_group=65532,
+                fs_group_change_policy="OnRootMismatch",
+                seccomp_profile=client.V1SeccompProfile(type="RuntimeDefault"),
+            ),
             termination_grace_period_seconds=10,
         )
 
@@ -953,7 +1352,8 @@ class SandboxPlatform:
             if pod is not None and self._pod_ready(pod):
                 return pod
             deployment = self._apps_api().read_namespaced_deployment(name, self.namespace)
-            if (deployment.spec.replicas or 0) == 0:
+            stored_spec = self._stored_spec(deployment.metadata.annotations or {})
+            if stored_spec.ephemeral_workspace is None and (deployment.spec.replicas or 0) == 0:
                 raise RuntimeError(f"Sandbox {name!r} is stopped")
             time.sleep(1)
         raise TimeoutError(f"Sandbox {name!r} did not become ready before command dispatch")
@@ -1052,6 +1452,8 @@ class SandboxPlatform:
             raw["s3"] = S3ObjectStorage(**raw["s3"])
         if raw.get("ebs"):
             raw["ebs"] = EBSBlockStorage(**raw["ebs"])
+        if raw.get("ephemeral_workspace"):
+            raw["ephemeral_workspace"] = EphemeralWorkspace(**raw["ephemeral_workspace"])
         if raw.get("database_proxy"):
             raw["database_proxy"] = DatabaseProxy(**raw["database_proxy"])
         raw["secret_env"] = {
@@ -1165,7 +1567,7 @@ class SandboxHandle:
     def _exec_in_pod(self, pod: object, command: Sequence[str], *, timeout_seconds: int) -> str:
         return stream(
             self.platform._core_api().connect_get_namespaced_pod_exec,
-            pod.metadata.name,
+            cast(Any, pod).metadata.name,
             self.platform.namespace,
             container="sandbox",
             command=list(command),

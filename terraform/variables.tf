@@ -92,6 +92,28 @@ variable "gvisor_warm_pool_zone" {
   }
 }
 
+variable "gvisor_warm_pool_reserve_cpu" {
+  description = "Low-priority CPU headroom kept ready for latency-sensitive gVisor sandboxes."
+  type        = string
+  default     = "1500m"
+
+  validation {
+    condition     = can(regex("^[1-9][0-9]*(m)?$", var.gvisor_warm_pool_reserve_cpu))
+    error_message = "Use a positive Kubernetes CPU quantity such as 1500m."
+  }
+}
+
+variable "gvisor_warm_pool_reserve_memory" {
+  description = "Low-priority memory headroom kept ready for latency-sensitive gVisor sandboxes."
+  type        = string
+  default     = "6Gi"
+
+  validation {
+    condition     = can(regex("^[1-9][0-9]*Gi$", var.gvisor_warm_pool_reserve_memory))
+    error_message = "Use a positive whole-Gi Kubernetes memory quantity such as 6Gi."
+  }
+}
+
 variable "gvisor_warm_pool_images" {
   description = "Immutable CPU sandbox images kept resident by each warm-pool pod."
   type        = list(string)
