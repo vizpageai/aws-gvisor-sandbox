@@ -92,6 +92,7 @@ DEFAULT_CODEX_IMAGE = (
 )
 TENANT_RESOURCES_VERSION = "20260901.1"
 NEUTRAL_POOL_NAMESPACE_DEFAULT = "gvisor-instant-pool"
+INSTANT_NODE_SELECTOR = {"karpenter.sh/capacity-type": "on-demand"}
 _TENANT_RECORD_CACHE: ContextVar[tuple[str, str, float, dict[str, str]] | None] = ContextVar(
     "gvisor_tenant_record_cache", default=None
 )
@@ -803,6 +804,7 @@ def _instant_sandbox_spec(
         env={**_sandbox_s3_env(alias), **_database_environment(record)},
         database_proxy=_database_proxy(record, dynamic=dynamic_database_proxy),
         ephemeral_workspace=_instant_workspace(workspace_size_gib),
+        node_selector=dict(INSTANT_NODE_SELECTOR),
         labels={
             **_sandbox_labels(),
             "gvisor-sandbox/startup-class": "instant",
@@ -937,6 +939,7 @@ def _bootstrap_neutral_pool() -> None:
             resources=ComputeResources(memory="2Gi", ephemeral_storage="5Gi"),
             database_proxy=proxy,
             ephemeral_workspace=EphemeralWorkspace(size_gib=4),
+            node_selector=dict(INSTANT_NODE_SELECTOR),
             labels={
                 "gvisor-sandbox/startup-class": "instant",
                 "gvisor-sandbox/storage": "disposable",
@@ -2350,9 +2353,9 @@ def create_app() -> FastMCP:
         Set image to python (default), node, cpp, or rust. Use restricted by default, or developer to permit apt-get
         with a limited capability set. Runtime system-package installs are ephemeral. Set memory_gib to reserve more
         memory; it is a fixed reservation, not a burst ceiling. startup_class=durable keeps the current encrypted
-        EBS workspace. startup_class=instant uses a disposable emptyDir workspace with no EBS attachment,
-        checkpoint, automatic S3 save, or automatic restart after node loss. Use the provided tenant-scoped S3
-        gateway explicitly for any files that must survive.
+        EBS workspace. startup_class=instant runs on on-demand capacity and uses a disposable emptyDir workspace
+        with no EBS attachment, checkpoint, automatic S3 save, or automatic restart after node loss. Use the
+        provided tenant-scoped S3 gateway explicitly for any files that must survive.
         Creation returns promptly; poll get_sandbox until ready is true.
         """
         _require_scope(_write_scope())

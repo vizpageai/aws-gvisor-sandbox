@@ -279,9 +279,8 @@ class SandboxPlatform:
             pod.metadata.labels[WARM_POOL_KEY_LABEL] = key
             if tenant_neutral:
                 # Idle capacity must not disappear during voluntary Karpenter
-                # consolidation. Forceful disruptions (including Spot
-                # interruption) still proceed and are repaired by the pool
-                # reconciler.
+                # consolidation. Forceful node disruptions still proceed and
+                # are repaired by the pool reconciler.
                 pod.metadata.annotations = {
                     **(pod.metadata.annotations or {}),
                     "karpenter.sh/do-not-disrupt": "true",

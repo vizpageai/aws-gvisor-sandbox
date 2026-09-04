@@ -965,6 +965,10 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spec.ephemeral_workspace.size_gib, 3)
         self.assertEqual(spec.resources.ephemeral_storage, "4Gi")
         self.assertEqual(spec.labels["gvisor-sandbox/storage"], "disposable")
+        self.assertEqual(
+            spec.node_selector,
+            {"karpenter.sh/capacity-type": "on-demand"},
+        )
         self.assertNotIn("SANDBOX_WORKSPACE_STORAGE_ENDPOINT", spec.env)
         ensure_storage.assert_not_called()
         self.assertFalse(platform.create.call_args.kwargs["wait"])
@@ -1011,6 +1015,11 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         ensure_resources.assert_not_called()
         platform.create.assert_not_called()
         platform.claim_disposable.assert_called_once()
+        claimed_spec = platform.claim_disposable.call_args.args[1]
+        self.assertEqual(
+            claimed_spec.node_selector,
+            {"karpenter.sh/capacity-type": "on-demand"},
+        )
         replenish.assert_called_once()
 
     async def test_neutral_warm_claim_is_one_time_and_skips_tenant_reconciliation(self) -> None:
@@ -1063,6 +1072,10 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         )
         claimed_spec = neutral_platform.claim_disposable.call_args.args[1]
         self.assertEqual(claimed_spec.labels["gvisor-sandbox/owner"], "2" * 24)
+        self.assertEqual(
+            claimed_spec.node_selector,
+            {"karpenter.sh/capacity-type": "on-demand"},
+        )
         replenish.assert_called_once_with(neutral_platform, claimed_spec)
 
     async def test_stopping_instant_sandbox_discards_without_snapshot(self) -> None:

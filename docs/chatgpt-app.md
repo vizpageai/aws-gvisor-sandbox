@@ -64,12 +64,13 @@ storage already attached to the warm gVisor node. The existing `durable` class
 remains the default and retains encrypted EBS behavior.
 
 Instant Pods are deliberately ownerless and use `restartPolicy: Never` rather
-than a one-replica Deployment. Kubernetes therefore cannot recreate one after
-a Spot interruption, eviction, or node failure. Stopping and explicitly
-starting a tenant-local instant sandbox creates a new empty Pod. A stopped
-tenant-neutral sandbox must be deleted and created again so it receives a
-fresh one-time-use pool slot. In both cases `/workspace`, processes, installed
-packages, and open connections are discarded.
+than a one-replica Deployment. Every instant Pod is pinned to Karpenter
+on-demand capacity, so the scheduler cannot place it on a Spot node. Kubernetes
+still cannot recreate one after eviction or node failure. Stopping and
+explicitly starting a tenant-local instant sandbox creates a new empty Pod. A
+stopped tenant-neutral sandbox must be deleted and created again so it receives
+a fresh one-time-use pool slot. In both cases `/workspace`, processes,
+installed packages, and open connections are discarded.
 
 The normal credential-free S3 gateway variables are still injected with a
 signed, expiring, sandbox-prefix-scoped capability. Code can
@@ -105,9 +106,9 @@ and mTLS certificate, so a label alone cannot select another database.
 
 `GVISOR_APP_NEUTRAL_POOL_SIZE` controls ready slots per enabled exact profile;
 the production manifest uses two. The control plane continuously reconciles
-missing slots, including after forceful Spot interruption, and marks idle pool
-Pods `karpenter.sh/do-not-disrupt` so voluntary Karpenter consolidation does
-not drain ready capacity. Unclaimed slots rotate after 15 minutes. Set
+missing slots after node failure and marks idle pool Pods
+`karpenter.sh/do-not-disrupt` so voluntary Karpenter consolidation does not
+drain ready capacity. Unclaimed slots rotate after 15 minutes. Set
 `GVISOR_APP_NEUTRAL_POOL_ENABLED=false` to return entirely to tenant-local
 pooling. Nonmatching profiles use `GVISOR_APP_INSTANT_WARM_POOL_PER_TENANT`.
 
