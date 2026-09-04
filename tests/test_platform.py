@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import unittest
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -560,6 +561,43 @@ class PlatformResourceTests(unittest.TestCase):
         self.assertEqual(rendered.metadata.resource_version, "42")
         stored = self.platform._stored_spec(rendered.metadata.annotations)
         self.assertEqual(stored.database_proxy, proxy)
+
+    def test_database_proxy_retries_optimistic_concurrency_conflict(self) -> None:
+        first = self.platform._deployment(
+            "database-agent", SandboxSpec(env={"PGHOST": "127.0.0.1"}), replicas=0
+        )
+        first.metadata.resource_version = "42"
+        second = deepcopy(first)
+        second.metadata.resource_version = "43"
+        second.metadata.annotations["sandbox.gvisor.dev/checkpoint-sourceNode"] = "worker-new"
+        conflict = Exception("the object has been modified")
+        conflict.status = 409  # type: ignore[attr-defined]
+        apps = MagicMock()
+        apps.read_namespaced_deployment.side_effect = [first, second]
+        apps.replace_namespaced_deployment.side_effect = [conflict, None]
+        proxy = DatabaseProxy(
+            image="gateway@sha256:test",
+            upstream_host="tenant.gateway.svc.cluster.local",
+            tls_secret_name="gateway-client-tls",
+        )
+
+        with (
+            patch.object(self.platform, "_apps_api", return_value=apps),
+            patch("gvisor_sandbox.platform.time.sleep") as sleep,
+        ):
+            self.platform.configure_database_proxy(
+                "database-agent", proxy, {"PGHOST": "127.0.0.1", "PGUSER": "sandbox"}
+            )
+
+        self.assertEqual(apps.read_namespaced_deployment.call_count, 2)
+        self.assertEqual(apps.replace_namespaced_deployment.call_count, 2)
+        replacement = apps.replace_namespaced_deployment.call_args.args[2]
+        self.assertEqual(replacement.metadata.resource_version, "43")
+        self.assertEqual(
+            replacement.metadata.annotations["sandbox.gvisor.dev/checkpoint-sourceNode"],
+            "worker-new",
+        )
+        sleep.assert_called_once_with(0.02)
 
     def test_checkpointed_sandbox_opts_in_to_preserving_detached_exec_processes(self) -> None:
         self.platform.checkpoint_restore_enabled = True

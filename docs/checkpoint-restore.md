@@ -251,11 +251,27 @@ after the sandbox becomes Ready.
 GPU process restore uses the gVisor release's NVIDIA `cuda-checkpoint`
 integration. The helper binary and application image are commit- and
 SHA-256-pinned, and the node's runsc, shim, architecture, GPU class, and NVIDIA
-driver must remain compatible. CUDA workloads using Unified Virtual Memory or
+driver must remain compatible. New GPU recovery points record the extended GPU
+resource, Karpenter GPU-family selector, GPU product label, and exact NVIDIA
+driver version. Restore stages only after the destination device plugin
+advertises that GPU resource and rejects a mismatch before starting runsc.
+CUDA processes are checkpointed sequentially to avoid concurrent VRAM-to-host
+copies exhausting node memory and to support NVIDIA's multi-process job flow.
+CUDA workloads using Unified Virtual Memory or
 CUDA IPC shareable memory cannot be checkpointed by NVIDIA's current helper;
 those workloads take the safe cold-restart path. Maintain enough host RAM to
 hold GPU state during checkpointing, which is why very small full-GPU instance
 shapes are excluded from the internal allowlist.
+
+`CHECKPOINT_CPU_TIMEOUT_SECONDS` defaults to 180 seconds and
+`CHECKPOINT_GPU_TIMEOUT_SECONDS` defaults to 900 seconds. The controller keeps
+its liveness heartbeat fresh while the kubelet/runsc request is blocked. A final
+Spot-warning attempt uses `CHECKPOINT_SPOT_TIMEOUT_SECONDS` (75 seconds by
+default), leaving time to fall back to the latest periodic recovery point.
+Periodic requests revalidate Deployment scale, Pod UID, node assignment,
+readiness, and the running sandbox container immediately before calling the
+kubelet; a stale request for a stopped/replaced Pod is completed as skipped
+instead of invoking runsc against a stopped container.
 
 The implementation follows gVisor's documented lifecycle: checkpoint the
 running sandbox with `runsc checkpoint`, create a new container with the same

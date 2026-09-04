@@ -51,6 +51,76 @@ class CheckpointPlatformTests(unittest.TestCase):
         with patch.object(platform, "_apps_api", return_value=apps):
             self.assertEqual(platform.latest_checkpoint("demo"), {"s3Key": "checkpoints/a"})
 
+    def test_concurrent_restore_request_returns_existing_inflight_operation(self) -> None:
+        platform = SandboxPlatform(namespace="tenant-a")
+        deployment = SimpleNamespace(
+            metadata=SimpleNamespace(
+                annotations={
+                    "sandbox.gvisor.dev/checkpoint-s3Key": "checkpoints/tenant-a/demo/id.tar",
+                    "sandbox.gvisor.dev/checkpoint-sha256": "a" * 64,
+                }
+            )
+        )
+        apps = MagicMock()
+        apps.read_namespaced_deployment.return_value = deployment
+        conflict = Exception("already exists")
+        conflict.status = 409  # type: ignore[attr-defined]
+        existing = {
+            "metadata": {"name": "existing", "uid": "request-uid"},
+            "spec": {"sandbox": "demo", "operation": "restore"},
+            "status": {"phase": "Running"},
+        }
+        custom = MagicMock()
+        custom.create_namespaced_custom_object.side_effect = conflict
+        custom.get_namespaced_custom_object.return_value = existing
+
+        with (
+            patch.object(platform, "_apps_api", return_value=apps),
+            patch.object(platform, "_custom_api", return_value=custom),
+        ):
+            result = platform.request_restore("demo")
+
+        self.assertIs(result, existing)
+        custom.create_namespaced_custom_object.assert_called_once()
+        custom.get_namespaced_custom_object.assert_called_once()
+
+    def test_terminal_restore_request_advances_deterministic_retry_chain(self) -> None:
+        platform = SandboxPlatform(namespace="tenant-a")
+        deployment = SimpleNamespace(
+            metadata=SimpleNamespace(
+                annotations={
+                    "sandbox.gvisor.dev/checkpoint-s3Key": "checkpoints/tenant-a/demo/id.tar",
+                    "sandbox.gvisor.dev/checkpoint-sha256": "a" * 64,
+                }
+            )
+        )
+        apps = MagicMock()
+        apps.read_namespaced_deployment.return_value = deployment
+        conflict = Exception("already exists")
+        conflict.status = 409  # type: ignore[attr-defined]
+        custom = MagicMock()
+        custom.create_namespaced_custom_object.side_effect = [
+            conflict,
+            {"metadata": {"name": "retry"}},
+        ]
+        custom.get_namespaced_custom_object.return_value = {
+            "metadata": {"name": "completed", "uid": "completed-uid"},
+            "spec": {"sandbox": "demo", "operation": "restore"},
+            "status": {"phase": "Failed"},
+        }
+
+        with (
+            patch.object(platform, "_apps_api", return_value=apps),
+            patch.object(platform, "_custom_api", return_value=custom),
+        ):
+            platform.request_restore("demo")
+
+        self.assertEqual(custom.create_namespaced_custom_object.call_count, 2)
+        first = custom.create_namespaced_custom_object.call_args_list[0].args[-1]
+        retry = custom.create_namespaced_custom_object.call_args_list[1].args[-1]
+        self.assertNotEqual(first["metadata"]["name"], retry["metadata"]["name"])
+        self.assertLessEqual(len(retry["metadata"]["name"]), 63)
+
     def test_gpu_sandbox_injects_pinned_cuda_checkpoint_helper(self) -> None:
         platform = SandboxPlatform(
             namespace="tenant-a",
@@ -74,6 +144,10 @@ class CheckpointPlatformTests(unittest.TestCase):
         self.assertEqual(
             annotations["dev.gvisor.internal.checkpoint.cuda-checkpoint-path"],
             "/opt/gvisor-checkpoint/cuda-checkpoint",
+        )
+        self.assertEqual(
+            annotations["dev.gvisor.internal.checkpoint.cuda-checkpoint-sequential"],
+            "true",
         )
         self.assertFalse(deployment.spec.template.spec.init_containers)
         helper_volume = next(
@@ -106,6 +180,18 @@ class CheckpointPlatformTests(unittest.TestCase):
 
 
 class CheckpointHelperTests(unittest.TestCase):
+    def test_nvidia_driver_version_is_read_from_host_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            version = root / "proc" / "driver" / "nvidia" / "version"
+            version.parent.mkdir(parents=True)
+            version.write_text(
+                "NVRM version: NVIDIA UNIX Open Kernel Module 590.48.01 Release Build",
+                encoding="utf-8",
+            )
+            with patch.object(helper, "NVIDIA_DRIVER_ROOT", root):
+                self.assertEqual(helper._nvidia_driver_version(), "590.48.01")
+
     def test_safe_extract_rejects_path_traversal(self) -> None:
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode="w") as archive:
@@ -152,6 +238,62 @@ class CheckpointHelperTests(unittest.TestCase):
 
 
 class CheckpointControllerTests(unittest.TestCase):
+    @staticmethod
+    def _gpu_deployment() -> SimpleNamespace:
+        return SimpleNamespace(
+            spec=SimpleNamespace(
+                template=SimpleNamespace(
+                    spec=SimpleNamespace(
+                        node_selector={
+                            "accelerator": "nvidia-gpu",
+                            "karpenter.k8s.aws/instance-family": "g6",
+                        },
+                        containers=[
+                            SimpleNamespace(
+                                resources=SimpleNamespace(limits={"nvidia.com/gpu": "1"})
+                            )
+                        ],
+                    )
+                )
+            )
+        )
+
+    def test_gpu_compatibility_requires_same_driver_and_type(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        deployment = self._gpu_deployment()
+        expected = controller._gpu_compatibility(
+            deployment,
+            {"nvidia.com/gpu.product": "NVIDIA L4"},
+            "590.48.01",
+        )
+        destination = SimpleNamespace(
+            metadata=SimpleNamespace(labels={"nvidia.com/gpu.product": "NVIDIA L4"})
+        )
+
+        controller._verify_gpu_compatibility(
+            deployment,
+            expected,
+            destination,
+            {"nvidiaDriverVersion": "590.48.01"},
+        )
+        with self.assertRaisesRegex(RuntimeError, "driver"):
+            controller._verify_gpu_compatibility(
+                deployment,
+                expected,
+                destination,
+                {"nvidiaDriverVersion": "580.95.05"},
+            )
+        deployment.spec.template.spec.node_selector[
+            "karpenter.k8s.aws/instance-family"
+        ] = "g5"
+        with self.assertRaisesRegex(RuntimeError, "GPU type changed"):
+            controller._verify_gpu_compatibility(
+                deployment,
+                expected,
+                destination,
+                {"nvidiaDriverVersion": "590.48.01"},
+            )
+
     def test_restore_wait_requires_stable_ready_pod(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
         controller.settings = SimpleNamespace(restore_stabilization_seconds=10)
@@ -224,22 +366,44 @@ class CheckpointControllerTests(unittest.TestCase):
 
     def test_stopping_checkpoint_freezes_compute_before_artifact_upload(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
-        controller.settings = SimpleNamespace(bucket="checkpoint-bucket")
+        controller.settings = SimpleNamespace(
+            bucket="checkpoint-bucket",
+            checkpoint_cpu_timeout_seconds=180,
+            checkpoint_gpu_timeout_seconds=900,
+            spot_checkpoint_timeout_seconds=75,
+        )
         events: list[str] = []
         deployment = SimpleNamespace(
             metadata=SimpleNamespace(annotations={}),
-            spec=SimpleNamespace(),
+            spec=SimpleNamespace(replicas=1),
         )
         pod = SimpleNamespace(
-            metadata=SimpleNamespace(name="demo-pod", deletion_timestamp=None),
+            metadata=SimpleNamespace(
+                name="demo-pod",
+                uid="pod-uid",
+                annotations={},
+                deletion_timestamp=None,
+            ),
             spec=SimpleNamespace(
                 node_name="node-a",
                 runtime_class_name="gvisor",
-                containers=[SimpleNamespace(image="python@sha256:test")],
+                containers=[SimpleNamespace(image="python@sha256:test", resources=None)],
+            ),
+            status=SimpleNamespace(
+                phase="Running",
+                conditions=[SimpleNamespace(type="Ready", status="True")],
+                container_statuses=[
+                    SimpleNamespace(
+                        name="sandbox",
+                        ready=True,
+                        state=SimpleNamespace(running=SimpleNamespace()),
+                    )
+                ],
             ),
         )
         controller.core = MagicMock()
         controller.core.list_namespaced_pod.return_value.items = [pod]
+        controller.core.read_namespaced_pod.return_value = pod
         controller.core.read_node.return_value = SimpleNamespace(
             metadata=SimpleNamespace(
                 labels={
@@ -253,7 +417,7 @@ class CheckpointControllerTests(unittest.TestCase):
             side_effect=lambda _node: events.append("reserve") or "reservation"
         )
         controller._kubelet_checkpoint = MagicMock(
-            side_effect=lambda *_args: events.append("checkpoint")
+            side_effect=lambda *_args, **_kwargs: events.append("checkpoint")
         )
         controller._stop_sandbox = MagicMock(
             side_effect=lambda *_args: events.append("stop")
@@ -290,6 +454,35 @@ class CheckpointControllerTests(unittest.TestCase):
             events,
             ["reserve", "checkpoint", "stop", "upload", "release", "snapshot"],
         )
+        self.assertEqual(
+            controller._kubelet_checkpoint.call_args.kwargs["timeout_seconds"],
+            180,
+        )
+
+    def test_stale_periodic_checkpoint_is_completed_without_calling_kubelet(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller._managed_deployment = MagicMock(
+            return_value=SimpleNamespace(
+                metadata=SimpleNamespace(labels={}, annotations={}),
+                spec=SimpleNamespace(replicas=0),
+            )
+        )
+        controller._kubelet_checkpoint = MagicMock()
+
+        result = controller._checkpoint(
+            {
+                "metadata": {"namespace": "tenant-a", "uid": "periodic-a"},
+                "spec": {
+                    "sandbox": "demo",
+                    "operation": "checkpoint",
+                    "stopAfterCheckpoint": False,
+                    "reason": "periodic-spot-recovery-point",
+                },
+            }
+        )
+
+        self.assertTrue(result["skipped"])
+        controller._kubelet_checkpoint.assert_not_called()
 
     def test_periodic_checkpoint_skips_pod_whose_spot_node_disappeared(self) -> None:
         class NotFound(Exception):
@@ -303,6 +496,17 @@ class CheckpointControllerTests(unittest.TestCase):
         pod = SimpleNamespace(
             metadata=SimpleNamespace(deletion_timestamp=None),
             spec=SimpleNamespace(node_name="deleted-spot-node"),
+            status=SimpleNamespace(
+                phase="Running",
+                conditions=[SimpleNamespace(type="Ready", status="True")],
+                container_statuses=[
+                    SimpleNamespace(
+                        name="sandbox",
+                        ready=True,
+                        state=SimpleNamespace(running=SimpleNamespace()),
+                    )
+                ],
+            ),
         )
         controller.apps = MagicMock()
         controller.apps.list_deployment_for_all_namespaces.return_value.items = [deployment]
@@ -975,6 +1179,57 @@ class CheckpointControllerTests(unittest.TestCase):
         self.assertEqual(helper.spec.node_selector["karpenter.sh/capacity-type"], "on-demand")
         controller._wait_helper.assert_called_once_with(helper.metadata.name, 17)
         self.assertEqual(result["nodeName"], "node-c")
+
+    def test_gpu_restore_helper_is_pinned_to_gpu_type_and_reads_driver(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(
+            bucket="checkpoint-bucket",
+            helper_namespace="gvisor-checkpoint-system",
+            service_account="checkpoint-controller",
+            image="registry.example/checkpoint@sha256:abc",
+        )
+        controller.core = MagicMock()
+        controller._wait_helper = MagicMock(
+            return_value=SimpleNamespace(
+                status=SimpleNamespace(phase="Succeeded"),
+                spec=SimpleNamespace(node_name="gpu-node"),
+            )
+        )
+        controller.core.read_namespaced_pod_log.return_value = json.dumps(
+            {
+                "hostPath": "/var/lib/criu-dumps/checkpoint-gpu",
+                "sha256": "a" * 64,
+                "runtimeDigest": "ac74b767c774",
+                "nvidiaDriverVersion": "590.48.01",
+            }
+        )
+        deployment = self._gpu_deployment()
+
+        controller._run_helper(
+            "download",
+            None,
+            "tenant-a",
+            "gpu-demo",
+            key="checkpoints/gpu.tar",
+            sha256="a" * 64,
+            deployment=deployment,
+            runtime_release="20260817.0-restore-ac74b767c774",
+        )
+
+        pod = controller.core.create_namespaced_pod.call_args.args[1]
+        self.assertEqual(
+            pod.spec.node_selector["karpenter.k8s.aws/instance-family"],
+            "g6",
+        )
+        self.assertTrue(any(item.key == "nvidia.com/gpu" for item in pod.spec.tolerations))
+        self.assertEqual(pod.spec.containers[0].resources.requests["nvidia.com/gpu"], "1")
+        self.assertEqual(pod.spec.containers[0].resources.limits["nvidia.com/gpu"], "1")
+        driver_volume = next(item for item in pod.spec.volumes if item.name == "nvidia-driver")
+        self.assertEqual(driver_volume.host_path.path, "/run/nvidia/driver")
+        driver_mount = next(
+            item for item in pod.spec.containers[0].volume_mounts if item.name == "nvidia-driver"
+        )
+        self.assertTrue(driver_mount.read_only)
 
     def test_restore_allows_karpenter_spot_with_on_demand_fallback(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)

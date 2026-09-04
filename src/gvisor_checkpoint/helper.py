@@ -15,6 +15,7 @@ import boto3
 
 HOST_ROOT = Path("/checkpoint-host")
 RUNTIME_BIN_ROOT = Path("/runtime-bin")
+NVIDIA_DRIVER_ROOT = Path("/nvidia-driver")
 DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
 
 
@@ -73,19 +74,18 @@ def upload(bucket: str, key: str, pod: str, namespace: str, max_bytes: int) -> N
         },
     )
     head = s3.head_object(Bucket=bucket, Key=key)
-    print(
-        json.dumps(
-            {
-                "bucket": bucket,
-                "key": key,
-                "sha256": sha256,
-                "size": size,
-                "sourceFile": source.name,
-                "versionId": head.get("VersionId", ""),
-            }
-        ),
-        flush=True,
-    )
+    result = {
+        "bucket": bucket,
+        "key": key,
+        "sha256": sha256,
+        "size": size,
+        "sourceFile": source.name,
+        "versionId": head.get("VersionId", ""),
+    }
+    driver_version = _nvidia_driver_version()
+    if driver_version:
+        result["nvidiaDriverVersion"] = driver_version
+    print(json.dumps(result), flush=True)
 
 
 def _extract_kubelet_checkpoint(archive: tarfile.TarFile, destination: Path) -> str:
@@ -143,6 +143,24 @@ def _runtime_release_digest() -> str:
     return hashlib.sha256(f"{shim}:{runsc}".encode()).hexdigest()[:12]
 
 
+def _nvidia_driver_version() -> str:
+    """Read the exact host NVIDIA driver ABI without executing host binaries."""
+
+    candidates = (
+        NVIDIA_DRIVER_ROOT / "proc/driver/nvidia/version",
+        NVIDIA_DRIVER_ROOT / "version",
+    )
+    for candidate in candidates:
+        try:
+            value = candidate.read_text(encoding="utf-8", errors="replace")
+        except (FileNotFoundError, IsADirectoryError, PermissionError):
+            continue
+        match = re.search(r"\b(\d{3}\.\d+\.\d+)\b", value)
+        if match:
+            return match.group(1)
+    return ""
+
+
 def download(bucket: str, key: str, expected_sha256: str) -> None:
     with tempfile.NamedTemporaryFile(suffix=".tar") as archive_file:
         boto3.client("s3").download_file(bucket, key, archive_file.name)
@@ -151,14 +169,16 @@ def download(bucket: str, key: str, expected_sha256: str) -> None:
             raise ValueError(f"checkpoint digest mismatch: got {actual}, expected {expected_sha256}")
         with tarfile.open(archive_file.name, mode="r:*") as archive:
             directory = _extract_kubelet_checkpoint(archive, HOST_ROOT)
+    result = {
+        "hostPath": f"/var/lib/criu-dumps/{directory}",
+        "sha256": actual,
+        "runtimeDigest": _runtime_release_digest(),
+    }
+    driver_version = _nvidia_driver_version()
+    if driver_version:
+        result["nvidiaDriverVersion"] = driver_version
     print(
-        json.dumps(
-            {
-                "hostPath": f"/var/lib/criu-dumps/{directory}",
-                "sha256": actual,
-                "runtimeDigest": _runtime_release_digest(),
-            }
-        ),
+        json.dumps(result),
         flush=True,
     )
 

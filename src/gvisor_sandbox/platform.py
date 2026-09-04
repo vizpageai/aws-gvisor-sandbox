@@ -525,10 +525,6 @@ class SandboxPlatform:
 
         name = self._validate_name(name)
         apps = self._apps_api()
-        deployment = apps.read_namespaced_deployment(name, self.namespace)
-        stored = self._stored_spec(dict(deployment.metadata.annotations or {}))
-        updated_env = dict(stored.env)
-        updated_env.update(env)
         blocked = legacy_secret_names or {
             "DATABASE_URL",
             "PGHOST",
@@ -538,58 +534,70 @@ class SandboxPlatform:
             "PGPASSWORD",
             "PGSSLMODE",
         }
-        updated_secrets = {key: value for key, value in stored.secret_env.items() if key not in blocked}
-        spec = replace(
-            stored,
-            env=updated_env,
-            secret_env=updated_secrets,
-            database_proxy=proxy,
-        )
-        rendered = self._deployment(name, spec, replicas=deployment.spec.replicas or 0)
-        # Checkpoint and restore state is owned by the trusted controller and
-        # lives outside SandboxSpec. Re-rendering a Deployment must not erase
-        # that state, otherwise start_sandbox silently falls back to a cold
-        # scale-up after a successful checkpoint. Preserve all existing
-        # metadata while replacing only the durable platform spec annotation.
-        rendered_annotations = dict(rendered.metadata.annotations or {})
-        spec_annotation = rendered_annotations[SPEC_ANNOTATION]
-        rendered_annotations.update(deployment.metadata.annotations or {})
-        rendered_annotations[SPEC_ANNOTATION] = spec_annotation
-        rendered.metadata.annotations = rendered_annotations
+        # A full replacement is intentional: strategic-merge patch can retain a
+        # legacy valueFrom next to a new literal environment value. Deployment
+        # status updates also advance resourceVersion, though, so re-read and
+        # rebuild the complete object after bounded optimistic conflicts.
+        for attempt in range(7):
+            deployment = apps.read_namespaced_deployment(name, self.namespace)
+            stored = self._stored_spec(dict(deployment.metadata.annotations or {}))
+            updated_env = dict(stored.env)
+            updated_env.update(env)
+            updated_secrets = {
+                key: value for key, value in stored.secret_env.items() if key not in blocked
+            }
+            spec = replace(
+                stored,
+                env=updated_env,
+                secret_env=updated_secrets,
+                database_proxy=proxy,
+            )
+            rendered = self._deployment(name, spec, replicas=deployment.spec.replicas or 0)
+            # Checkpoint and restore state is owned by the trusted controller and
+            # lives outside SandboxSpec. Re-rendering a Deployment must not erase
+            # that state, otherwise start_sandbox silently falls back to a cold
+            # scale-up after a successful checkpoint. Preserve all existing
+            # metadata while replacing only the durable platform spec annotation.
+            rendered_annotations = dict(rendered.metadata.annotations or {})
+            spec_annotation = rendered_annotations[SPEC_ANNOTATION]
+            rendered_annotations.update(deployment.metadata.annotations or {})
+            rendered_annotations[SPEC_ANNOTATION] = spec_annotation
+            rendered.metadata.annotations = rendered_annotations
 
-        # A restore in progress pins the replacement pod to the node where the
-        # verified image was staged and passes its trusted host path through a
-        # pod annotation. Database credential reconciliation must preserve both
-        # fields or it can roll the sandbox into an ordinary cold pod.
-        rendered_template_annotations = dict(rendered.spec.template.metadata.annotations or {})
-        rendered_template_annotations.update(deployment.spec.template.metadata.annotations or {})
-        rendered.spec.template.metadata.annotations = rendered_template_annotations
-        rendered.spec.template.spec.node_name = deployment.spec.template.spec.node_name
+            # A restore in progress pins the replacement pod to the node where the
+            # verified image was staged and passes its trusted host path through a
+            # pod annotation. Database credential reconciliation must preserve both
+            # fields or it can roll the sandbox into an ordinary cold pod.
+            rendered_template_annotations = dict(rendered.spec.template.metadata.annotations or {})
+            rendered_template_annotations.update(deployment.spec.template.metadata.annotations or {})
+            rendered.spec.template.metadata.annotations = rendered_template_annotations
+            rendered.spec.template.spec.node_name = deployment.spec.template.spec.node_name
 
-        # Cross-AZ recovery can replace the workspace PVC while leaving the
-        # durable SandboxSpec pointed at its original claim. Keep the live PVC
-        # bindings by volume name so an unrelated database reconciliation
-        # cannot roll a restored sandbox back to an unavailable AZ-local EBS
-        # volume. Non-PVC volumes still come from the newly rendered spec.
-        existing_pvc_volumes = {
-            volume.name: volume
-            for volume in (deployment.spec.template.spec.volumes or [])
-            if volume.persistent_volume_claim is not None
-        }
-        rendered.spec.template.spec.volumes = [
-            existing_pvc_volumes.get(volume.name, volume)
-            if volume.persistent_volume_claim is not None
-            else volume
-            for volume in (rendered.spec.template.spec.volumes or [])
-        ] or None
-        # A strategic-merge patch merges container environment entries by name.
-        # That can retain a legacy valueFrom next to the new passwordless value,
-        # producing either an invalid pod template or an accidental secret mount.
-        # Replace the complete managed Deployment with optimistic concurrency so
-        # removed credential references are guaranteed to be absent atomically.
-        rendered.metadata.resource_version = deployment.metadata.resource_version
-        apps.replace_namespaced_deployment(name, self.namespace, rendered)
-        return SandboxHandle(self, name)
+            # Cross-AZ recovery can replace the workspace PVC while leaving the
+            # durable SandboxSpec pointed at its original claim. Keep the live PVC
+            # bindings by volume name so an unrelated database reconciliation
+            # cannot roll a restored sandbox back to an unavailable AZ-local EBS
+            # volume. Non-PVC volumes still come from the newly rendered spec.
+            existing_pvc_volumes = {
+                volume.name: volume
+                for volume in (deployment.spec.template.spec.volumes or [])
+                if volume.persistent_volume_claim is not None
+            }
+            rendered.spec.template.spec.volumes = [
+                existing_pvc_volumes.get(volume.name, volume)
+                if volume.persistent_volume_claim is not None
+                else volume
+                for volume in (rendered.spec.template.spec.volumes or [])
+            ] or None
+            rendered.metadata.resource_version = deployment.metadata.resource_version
+            try:
+                apps.replace_namespaced_deployment(name, self.namespace, rendered)
+                return SandboxHandle(self, name)
+            except Exception as exc:
+                if self._status_code(exc) != 409 or attempt == 6:
+                    raise
+                time.sleep(min(0.02 * (2**attempt), 0.5))
+        raise AssertionError("unreachable optimistic-concurrency retry state")
 
     def storage_consumers(
         self, pvc_name: str, *, exclude: str | None = None, active_only: bool = True
@@ -710,17 +718,57 @@ class SandboxPlatform:
         """Request restoration of the latest verified checkpoint for a sandbox."""
 
         name = self._validate_name(name)
-        self._apps_api().read_namespaced_deployment(name, self.namespace)
-        request_name = f"{name}-{uuid.uuid4().hex[:10]}"
-        body = {
-            "apiVersion": f"{CHECKPOINT_GROUP}/{CHECKPOINT_VERSION}",
-            "kind": "SandboxCheckpoint",
-            "metadata": {"name": request_name, "namespace": self.namespace},
-            "spec": {"sandbox": name, "operation": "restore"},
-        }
-        return self._custom_api().create_namespaced_custom_object(
-            CHECKPOINT_GROUP, CHECKPOINT_VERSION, self.namespace, CHECKPOINT_PLURAL, body
-        )
+        deployment = self._apps_api().read_namespaced_deployment(name, self.namespace)
+        annotations = deployment.metadata.annotations or {}
+        checkpoint_key = annotations.get("sandbox.gvisor.dev/checkpoint-s3Key", "")
+        checkpoint_sha = annotations.get("sandbox.gvisor.dev/checkpoint-sha256", "")
+        if not checkpoint_key or not re.fullmatch(r"[0-9a-f]{64}", checkpoint_sha):
+            raise ValueError("sandbox has no verified checkpoint to restore")
+
+        # All callers restoring the same checkpoint walk the same deterministic
+        # request-name chain. A concurrent call therefore receives the existing
+        # in-flight request instead of creating a competing restore. A terminal
+        # request contributes its UID to the next link, allowing an explicit
+        # retry without deleting audit history or needing broader RBAC.
+        custom = self._custom_api()
+        seed = f"{self.namespace}:{name}:{checkpoint_key}:{checkpoint_sha}"
+        for _attempt in range(16):
+            token = hashlib.sha256(seed.encode()).hexdigest()[:10]
+            request_name = f"{name[:44].rstrip('-')}-restore-{token}"
+            body = {
+                "apiVersion": f"{CHECKPOINT_GROUP}/{CHECKPOINT_VERSION}",
+                "kind": "SandboxCheckpoint",
+                "metadata": {"name": request_name, "namespace": self.namespace},
+                "spec": {"sandbox": name, "operation": "restore"},
+            }
+            try:
+                return custom.create_namespaced_custom_object(
+                    CHECKPOINT_GROUP,
+                    CHECKPOINT_VERSION,
+                    self.namespace,
+                    CHECKPOINT_PLURAL,
+                    body,
+                )
+            except Exception as exc:
+                if self._status_code(exc) != 409:
+                    raise
+            existing = custom.get_namespaced_custom_object(
+                CHECKPOINT_GROUP,
+                CHECKPOINT_VERSION,
+                self.namespace,
+                CHECKPOINT_PLURAL,
+                request_name,
+            )
+            spec = existing.get("spec", {})
+            if spec.get("sandbox") != name or spec.get("operation") != "restore":
+                raise RuntimeError("deterministic restore request name collision")
+            if existing.get("status", {}).get("phase", "Pending") not in {"Completed", "Failed"}:
+                return existing
+            uid = existing.get("metadata", {}).get("uid")
+            if not uid:
+                raise RuntimeError("terminal restore request has no UID")
+            seed = f"{seed}:{uid}"
+        raise RuntimeError("too many restore attempts exist for this checkpoint")
 
     def checkpoint_status(self, request_name: str) -> dict:
         """Read one tenant-scoped checkpoint request."""
@@ -887,7 +935,11 @@ class SandboxPlatform:
             if not re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", self.checkpoint_helper_config_map):
                 raise ValueError("GPU checkpointing requires a valid immutable helper ConfigMap name")
             annotations[CUDA_CHECKPOINT_PATH_ANNOTATION] = f"{CUDA_CHECKPOINT_MOUNT}/cuda-checkpoint"
-            annotations[CUDA_CHECKPOINT_SEQUENTIAL_ANNOTATION] = "false"
+            # Serialize cuda-checkpoint operations. This is a little slower for
+            # workloads with several CUDA processes, but avoids concurrent GPU
+            # state copies exhausting host memory and is required by NVIDIA's
+            # CUDA IPC/job checkpoint flow.
+            annotations[CUDA_CHECKPOINT_SEQUENTIAL_ANNOTATION] = "true"
         template = client.V1PodTemplateSpec(
             metadata=client.V1ObjectMeta(labels=labels, annotations=annotations),
             spec=self._pod_spec(name, spec, restart_policy="Always"),

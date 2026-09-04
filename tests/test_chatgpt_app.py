@@ -728,6 +728,83 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(platform.start.call_args.kwargs["wait"])
         self.assertFalse(platform.stop.call_args.kwargs["wait"])
 
+    async def test_checkpoint_operation_hides_internal_gpu_placement(self) -> None:
+        platform = MagicMock()
+        platform.checkpoint_status.return_value = {
+            "metadata": {"name": "checkpoint-request"},
+            "spec": {
+                "sandbox": "u-0123456789abcdef-demo",
+                "operation": "checkpoint",
+            },
+            "status": {
+                "phase": "Completed",
+                "result": {
+                    "size": 1234,
+                    "gpuCompatibility": (
+                        '{"driverVersion":"590.48.01",'
+                        '"nodeSelector":{"karpenter.k8s.aws/instance-family":"g4dn"}}'
+                    ),
+                },
+            },
+        }
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+
+        with (
+            patch.dict(
+                os.environ,
+                {"GVISOR_APP_RESOURCE_URL": "https://sandbox.example", "GVISOR_APP_DEV_TOKEN": "secret"},
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_tenant_id", return_value="0123456789abcdef"),
+            patch.object(server, "_platform", return_value=platform),
+        ):
+            app = server.create_app()
+            response = await app.call_tool(
+                "get_checkpoint_operation", {"request": "checkpoint-request"}
+            )
+
+        self.assertEqual(response[1]["result"], {"size": 1234})
+
+    async def test_start_running_sandbox_is_idempotent(self) -> None:
+        platform = MagicMock()
+        platform.namespace = "tenant-0123456789abcdef"
+        platform.sandbox_spec.return_value = SandboxSpec()
+        platform.status.return_value = self._status(phase="Running", ready=True)
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+
+        with (
+            patch.dict(
+                os.environ,
+                {"GVISOR_APP_RESOURCE_URL": "https://sandbox.example", "GVISOR_APP_DEV_TOKEN": "secret"},
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_tenant_id", return_value="0123456789abcdef"),
+            patch.object(server, "_sandbox_platform", return_value=platform),
+        ):
+            app = server.create_app()
+            response = await app.call_tool("start_sandbox", {"sandbox": "demo"})
+
+        self.assertTrue(response[1]["ready"])
+        platform.latest_checkpoint.assert_not_called()
+        platform.update_env.assert_not_called()
+        platform.configure_database_proxy.assert_not_called()
+        platform.request_restore.assert_not_called()
+        platform.start.assert_not_called()
+
     async def test_start_sandbox_preserves_checkpoint_and_requests_restore(self) -> None:
         platform = MagicMock()
         platform.sandbox_spec.return_value = SandboxSpec()

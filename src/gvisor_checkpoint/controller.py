@@ -67,6 +67,9 @@ class ControllerConfig:
     interruption_queue_url: str | None = None
     periodic_cpu_seconds: int = 600
     periodic_gpu_seconds: int = 900
+    checkpoint_cpu_timeout_seconds: int = 180
+    checkpoint_gpu_timeout_seconds: int = 900
+    spot_checkpoint_timeout_seconds: int = 75
     restore_timeout_seconds: int = 900
     restore_stabilization_seconds: int = 10
     same_az_cpu_timeout_seconds: int = 180
@@ -94,6 +97,15 @@ class ControllerConfig:
             interruption_queue_url=os.getenv("CHECKPOINT_INTERRUPTION_QUEUE_URL") or None,
             periodic_cpu_seconds=int(os.getenv("CHECKPOINT_PERIODIC_CPU_SECONDS", "600")),
             periodic_gpu_seconds=int(os.getenv("CHECKPOINT_PERIODIC_GPU_SECONDS", "900")),
+            checkpoint_cpu_timeout_seconds=int(
+                os.getenv("CHECKPOINT_CPU_TIMEOUT_SECONDS", "180")
+            ),
+            checkpoint_gpu_timeout_seconds=int(
+                os.getenv("CHECKPOINT_GPU_TIMEOUT_SECONDS", "900")
+            ),
+            spot_checkpoint_timeout_seconds=int(
+                os.getenv("CHECKPOINT_SPOT_TIMEOUT_SECONDS", "75")
+            ),
             restore_timeout_seconds=int(os.getenv("CHECKPOINT_RESTORE_TIMEOUT_SECONDS", "900")),
             restore_stabilization_seconds=int(
                 os.getenv("CHECKPOINT_RESTORE_STABILIZATION_SECONDS", "10")
@@ -460,7 +472,11 @@ class CheckpointController:
                 namespace,
                 label_selector=f"sandbox.platform/name={sandbox},sandbox.platform/kind=sandbox",
             ).items
-            active = [pod for pod in pods if pod.metadata.deletion_timestamp is None and pod.spec.node_name]
+            active = [
+                pod
+                for pod in pods
+                if pod.spec.node_name and self._pod_ready_for_checkpoint(pod)
+            ]
             if len(active) != 1:
                 continue
             pod = active[0]
@@ -538,6 +554,119 @@ class CheckpointController:
         return False
 
     @staticmethod
+    def _pod_ready_for_checkpoint(pod: Any) -> bool:
+        if pod.metadata.deletion_timestamp is not None or pod.status.phase != "Running":
+            return False
+        if not any(
+            condition.type == "Ready" and condition.status == "True"
+            for condition in (pod.status.conditions or [])
+        ):
+            return False
+        sandbox_status = next(
+            (
+                status
+                for status in (pod.status.container_statuses or [])
+                if status.name == "sandbox"
+            ),
+            None,
+        )
+        return bool(
+            sandbox_status
+            and sandbox_status.ready
+            and sandbox_status.state
+            and sandbox_status.state.running is not None
+        )
+
+    @staticmethod
+    def _periodic_request(request: dict[str, Any]) -> bool:
+        return request.get("spec", {}).get("reason") == "periodic-spot-recovery-point"
+
+    def _unavailable_checkpoint(
+        self,
+        request: dict[str, Any],
+        message: str,
+    ) -> dict[str, Any]:
+        if not self._periodic_request(request):
+            raise RuntimeError(message)
+        LOGGER.info(
+            "skipping stale periodic checkpoint",
+            extra={
+                "namespace": request["metadata"]["namespace"],
+                "sandbox": request["spec"]["sandbox"],
+                "reason": message,
+            },
+        )
+        return {"skipped": True, "skipReason": message}
+
+    @staticmethod
+    def _gpu_resources(resource: Any) -> dict[str, str]:
+        result: dict[str, str] = {}
+        for container in resource.spec.template.spec.containers or []:
+            resources = container.resources
+            limits = resources.limits if resources else None
+            for key, value in (limits or {}).items():
+                if str(key).startswith("nvidia.com/"):
+                    result[str(key)] = str(value)
+        return result
+
+    @staticmethod
+    def _gpu_node_selector(resource: Any) -> dict[str, str]:
+        selector = resource.spec.template.spec.node_selector or {}
+        keys = {
+            "accelerator",
+            "karpenter.k8s.aws/instance-family",
+            "karpenter.k8s.aws/instance-gpu-manufacturer",
+            "karpenter.k8s.aws/instance-gpu-name",
+        }
+        return {str(key): str(value) for key, value in selector.items() if str(key) in keys}
+
+    def _gpu_compatibility(
+        self,
+        deployment: Any,
+        node_labels: dict[str, str],
+        driver_version: str,
+    ) -> str:
+        result: dict[str, Any] = {
+            "resources": self._gpu_resources(deployment),
+            "nodeSelector": self._gpu_node_selector(deployment),
+            "driverVersion": driver_version,
+        }
+        product = node_labels.get("nvidia.com/gpu.product")
+        if product:
+            result["product"] = product
+        return json.dumps(result, sort_keys=True, separators=(",", ":"))
+
+    def _verify_gpu_compatibility(
+        self,
+        deployment: Any,
+        expected_raw: str,
+        destination_node: Any,
+        staged: dict[str, Any],
+    ) -> None:
+        try:
+            expected = json.loads(expected_raw)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise RuntimeError("GPU checkpoint has invalid compatibility metadata") from exc
+        if not isinstance(expected, dict):
+            raise RuntimeError("GPU checkpoint has invalid compatibility metadata")
+        if expected.get("resources") != self._gpu_resources(deployment):
+            raise RuntimeError("GPU allocation changed after checkpoint; refusing incompatible restore")
+        if expected.get("nodeSelector") != self._gpu_node_selector(deployment):
+            raise RuntimeError("GPU type changed after checkpoint; refusing incompatible restore")
+        expected_driver = expected.get("driverVersion")
+        observed_driver = staged.get("nvidiaDriverVersion")
+        if not expected_driver or not observed_driver or expected_driver != observed_driver:
+            raise RuntimeError(
+                "restore GPU NVIDIA driver does not exactly match the checkpoint source"
+            )
+        expected_product = expected.get("product")
+        observed_product = (destination_node.metadata.labels or {}).get("nvidia.com/gpu.product")
+        if expected_product and observed_product and expected_product != observed_product:
+            raise RuntimeError(
+                f"restore GPU model {observed_product} does not match checkpoint source {expected_product}"
+            )
+
+    @staticmethod
     def _is_instant(resource: Any) -> bool:
         return (getattr(resource.metadata, "labels", None) or {}).get(STARTUP_CLASS_LABEL) == "instant"
 
@@ -569,24 +698,62 @@ class CheckpointController:
         deployment = self._managed_deployment(namespace, sandbox)
         if self._is_instant(deployment):
             raise ValueError("instant sandboxes are disposable and do not support runtime checkpoints")
+        if (deployment.spec.replicas or 0) != 1:
+            return self._unavailable_checkpoint(request, "sandbox is not running")
         previous = dict(deployment.metadata.annotations or {})
         pods = self.core.list_namespaced_pod(
             namespace, label_selector=f"sandbox.platform/name={sandbox},sandbox.platform/kind=sandbox"
         ).items
         pods = [pod for pod in pods if pod.metadata.deletion_timestamp is None]
         if len(pods) != 1 or not pods[0].spec.node_name:
-            raise RuntimeError("sandbox must have exactly one scheduled pod")
+            return self._unavailable_checkpoint(
+                request, "sandbox must have exactly one scheduled pod"
+            )
         pod = pods[0]
+        if not self._pod_ready_for_checkpoint(pod):
+            return self._unavailable_checkpoint(
+                request, "sandbox pod is not Running and Ready"
+            )
         source_node = self.core.read_node(pod.spec.node_name)
         node_labels = source_node.metadata.labels or {}
         stop_after = request["spec"].get("stopAfterCheckpoint", True)
+        gpu = self._pod_uses_gpu(pod)
+        if gpu and not (pod.metadata.annotations or {}).get(
+            "dev.gvisor.internal.checkpoint.cuda-checkpoint-path"
+        ):
+            raise RuntimeError("GPU sandbox lacks the pinned cuda-checkpoint helper")
+        reason = request.get("spec", {}).get("reason", "")
+        if reason.startswith("spot-"):
+            checkpoint_timeout = self.settings.spot_checkpoint_timeout_seconds
+        elif gpu:
+            checkpoint_timeout = self.settings.checkpoint_gpu_timeout_seconds
+        else:
+            checkpoint_timeout = self.settings.checkpoint_cpu_timeout_seconds
+        # Re-read immediately before crossing the kubelet boundary. Deployment
+        # scale-down and replacement races otherwise reach a stopped container
+        # after the earlier list operation succeeded.
+        current_pod = self.core.read_namespaced_pod(pod.metadata.name, namespace)
+        if (
+            current_pod.metadata.uid != pod.metadata.uid
+            or current_pod.spec.node_name != pod.spec.node_name
+            or not self._pod_ready_for_checkpoint(current_pod)
+        ):
+            return self._unavailable_checkpoint(
+                request, "sandbox pod changed or stopped before checkpoint"
+            )
+        pod = current_pod
         # A stopped sandbox leaves its worker empty and eligible for immediate
         # Karpenter disruption. Reserve the source node before checkpointing so
         # the trusted uploader can retrieve the host artifact after compute is
         # scaled to zero.
         reservation = self._reserve_restore_node(pod.spec.node_name) if stop_after else None
         try:
-            self._kubelet_checkpoint(pod.spec.node_name, namespace, pod.metadata.name)
+            self._kubelet_checkpoint(
+                pod.spec.node_name,
+                namespace,
+                pod.metadata.name,
+                timeout_seconds=checkpoint_timeout,
+            )
             # The patched shim uses --leave-running so periodic recovery points
             # do not interrupt live sandboxes. For an explicit stop or Spot
             # handoff, stop immediately after the state file is committed before
@@ -602,11 +769,11 @@ class CheckpointController:
                 sandbox,
                 pod_name=pod.metadata.name,
                 key=key,
+                deployment=deployment,
             )
         finally:
             if reservation:
                 self._release_restore_node(reservation)
-        reason = request.get("spec", {}).get("reason", "")
         spot_recovery = reason.startswith("spot-")
         # Persist the process artifact before stopping a Spot sandbox so a
         # controller restart can resume the deterministic request. The marker
@@ -627,6 +794,15 @@ class CheckpointController:
             "createdAt": datetime.now(timezone.utc).isoformat(),
             **snapshot,
         }
+        if gpu:
+            driver_version = artifact.get("nvidiaDriverVersion", "")
+            if not driver_version:
+                raise RuntimeError("checkpoint helper could not verify the source NVIDIA driver")
+            metadata["gpuCompatibility"] = self._gpu_compatibility(
+                deployment,
+                node_labels,
+                driver_version,
+            )
         if spot_recovery:
             metadata["workspaceSnapshotRequired"] = "true"
             self._patch_checkpoint_metadata(namespace, sandbox, metadata)
@@ -746,6 +922,11 @@ class CheckpointController:
         workspace = self._workspace_binding(deployment, namespace)
         source_zone = workspace["zone"] if workspace else None
         gpu = self._deployment_uses_gpu(deployment)
+        gpu_compatibility = annotations.get(f"{LATEST_PREFIX}gpuCompatibility", "")
+        if gpu and not gpu_compatibility:
+            raise RuntimeError(
+                "GPU checkpoint predates hardware compatibility metadata; use a fresh checkpoint"
+            )
         same_az_timeout = (
             self.settings.same_az_gpu_timeout_seconds
             if gpu
@@ -784,6 +965,13 @@ class CheckpointController:
                 timeout=self.settings.restore_timeout_seconds,
             )
         destination_node = self.core.read_node(staged["nodeName"])
+        if gpu:
+            self._verify_gpu_compatibility(
+                deployment,
+                gpu_compatibility,
+                destination_node,
+                staged,
+            )
         destination_zone = (destination_node.metadata.labels or {}).get("topology.kubernetes.io/zone")
         cross_az = bool(workspace and destination_zone and destination_zone != source_zone)
         # The download helper exits before the sandbox pod is scheduled, so the
@@ -910,7 +1098,14 @@ class CheckpointController:
             },
         )
 
-    def _kubelet_checkpoint(self, node: str, namespace: str, pod: str) -> str:
+    def _kubelet_checkpoint(
+        self,
+        node: str,
+        namespace: str,
+        pod: str,
+        *,
+        timeout_seconds: int = 180,
+    ) -> str:
         path = "/api/v1/nodes/{node}/proxy/checkpoint/{namespace}/{pod}/sandbox"
         kwargs: dict[str, Any] = {
             "path_params": {"node": node, "namespace": namespace, "pod": pod},
@@ -925,8 +1120,24 @@ class CheckpointController:
             kwargs["response_types_map"] = {"200": "str", "default": "str"}
         else:
             kwargs["response_type"] = "str"
-        kwargs["_request_timeout"] = 105
-        return self.api_client.call_api(path, "POST", **kwargs)
+        kwargs["_request_timeout"] = timeout_seconds
+        stop_heartbeat = threading.Event()
+
+        def keep_alive() -> None:
+            while not stop_heartbeat.wait(20):
+                self._heartbeat()
+
+        heartbeat = threading.Thread(
+            target=keep_alive,
+            name="checkpoint-heartbeat",
+            daemon=True,
+        )
+        heartbeat.start()
+        try:
+            return self.api_client.call_api(path, "POST", **kwargs)
+        finally:
+            stop_heartbeat.set()
+            heartbeat.join(timeout=2)
 
     @staticmethod
     def _verify_runtime_release(result: dict[str, Any], runtime_release: str, node_name: str | None) -> None:
@@ -1000,6 +1211,27 @@ class CheckpointController:
             )
         node_selector = None
         tolerations: list[Any] = []
+        gpu = bool(deployment is not None and self._deployment_uses_gpu(deployment))
+        if gpu:
+            # The GPU Operator publishes the exact host driver under this root.
+            # Reading its version file is safer than executing a host binary and
+            # lets restore reject an ABI mismatch before starting runsc.
+            volumes.append(
+                client.V1Volume(
+                    name="nvidia-driver",
+                    host_path=client.V1HostPathVolumeSource(
+                        path="/run/nvidia/driver",
+                        type="Directory",
+                    ),
+                )
+            )
+            mounts.append(
+                client.V1VolumeMount(
+                    name="nvidia-driver",
+                    mount_path="/nvidia-driver",
+                    read_only=True,
+                )
+            )
         if not node_name:
             if not runtime_release:
                 raise RuntimeError("restore helper requires a pinned gVisor runtime release")
@@ -1012,16 +1244,19 @@ class CheckpointController:
                 node_selector["karpenter.sh/capacity-type"] = capacity_type
             if target_zone:
                 node_selector["topology.kubernetes.io/zone"] = target_zone
-            template_pod = deployment.spec.template.spec
-            if any(
-                container.resources
-                and container.resources.limits
-                and any(str(key).startswith("nvidia.com/") for key in container.resources.limits)
-                for container in template_pod.containers or []
-            ):
+            if gpu:
                 tolerations.append(
                     client.V1Toleration(key="nvidia.com/gpu", operator="Exists", effect="NoSchedule")
                 )
+        helper_requests: dict[str, str] = {"cpu": "100m", "memory": "256Mi"}
+        helper_limits: dict[str, str] = {"cpu": "1", "memory": "2Gi"}
+        if gpu and operation == "download":
+            # Requiring the device resource gates staging on a fully initialized
+            # GPU Operator/device-plugin stack and avoids selecting a GPU node
+            # whose only device is already allocated to another tenant.
+            gpu_resources = self._gpu_resources(deployment)
+            helper_requests.update(gpu_resources)
+            helper_limits.update(gpu_resources)
         affinity = None
         if excluded_zone:
             affinity = client.V1Affinity(
@@ -1057,7 +1292,10 @@ class CheckpointController:
                     command=command,
                     security_context=client.V1SecurityContext(privileged=True, run_as_user=0),
                     volume_mounts=mounts,
-                    resources=client.V1ResourceRequirements(requests={"cpu": "100m", "memory": "256Mi"}, limits={"cpu": "1", "memory": "2Gi"}),
+                    resources=client.V1ResourceRequirements(
+                        requests=helper_requests,
+                        limits=helper_limits,
+                    ),
                 )],
                 volumes=volumes,
             ),

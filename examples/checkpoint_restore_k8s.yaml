@@ -132,13 +132,13 @@ spec:
       serviceAccountName: gvisor-checkpoint-controller
       containers:
       - name: controller
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:09852a8f8e2db4503da078040f0201c59fdd80d1284566b36d98caa7d012ec9a
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:7b657ddd31c9f12fc27a1d7ffbe42b7a102ad768db03b8d9581f07d5ee281e3e
         command: [gvisor-checkpoint-controller]
         env:
         - name: CHECKPOINT_S3_BUCKET
           value: gvisor-chatgpt-artifacts-045064753427-us-east-1
         - name: CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:09852a8f8e2db4503da078040f0201c59fdd80d1284566b36d98caa7d012ec9a
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:7b657ddd31c9f12fc27a1d7ffbe42b7a102ad768db03b8d9581f07d5ee281e3e
         - name: CHECKPOINT_SERVICE_ACCOUNT
           value: gvisor-checkpoint-controller
         - name: CHECKPOINT_MAX_BYTES
@@ -149,6 +149,15 @@ spec:
           value: "600"
         - name: CHECKPOINT_PERIODIC_GPU_SECONDS
           value: "900"
+        # GPU state may include tens of GiB of VRAM. Keep user/periodic saves
+        # alive long enough to finish, while bounding a final Spot attempt so
+        # there is time to fall back to the latest periodic recovery point.
+        - name: CHECKPOINT_CPU_TIMEOUT_SECONDS
+          value: "180"
+        - name: CHECKPOINT_GPU_TIMEOUT_SECONDS
+          value: "900"
+        - name: CHECKPOINT_SPOT_TIMEOUT_SECONDS
+          value: "75"
         - name: CHECKPOINT_RESTORE_TIMEOUT_SECONDS
           value: "900"
         # A restored pod must remain Ready with zero container restarts before

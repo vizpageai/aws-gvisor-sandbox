@@ -2598,6 +2598,12 @@ def create_app() -> FastMCP:
                     "a stopped instant sandbox is disposable; delete and create it again to claim a pristine slot"
                 )
             return _status_payload(current, alias)
+        current = platform.status(internal_name)
+        if not current.stopped:
+            # Start is idempotent. In particular, do not reconcile and replace a
+            # live Deployment or enqueue another restore when ChatGPT retries a
+            # request whose previous response was lost.
+            return _status_payload(current, alias)
         checkpoint_restore = os.getenv("GVISOR_APP_CHECKPOINT_RESTORE", "false").lower() == "true"
         # Read controller-owned state before tenant/database reconciliation can
         # mutate the Deployment. A known checkpoint must always take the
@@ -2704,11 +2710,20 @@ def create_app() -> FastMCP:
         """Poll an asynchronous checkpoint or restore request until phase is Completed or Failed."""
         _require_scope(_read_scope())
         operation = _platform().checkpoint_status(request)
+        status = dict(operation.get("status", {"phase": "Pending"}))
+        # GPU restore placement contains trusted infrastructure details such as
+        # the private EC2 family and exact driver build. The controller needs
+        # that fingerprint, but it is not part of the user-facing GPU contract.
+        result = status.get("result")
+        if isinstance(result, dict):
+            status["result"] = {
+                key: value for key, value in result.items() if key != "gpuCompatibility"
+            }
         return {
             "request": operation["metadata"]["name"],
             "sandbox": operation["spec"]["sandbox"].removeprefix(f"u-{_tenant_id()}-"),
             "operation": operation["spec"]["operation"],
-            **operation.get("status", {"phase": "Pending"}),
+            **status,
         }
 
     @app.tool(title="Run Python code", annotations=WRITE, meta=write_auth, structured_output=True)
