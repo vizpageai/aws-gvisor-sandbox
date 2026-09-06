@@ -115,7 +115,7 @@ output "database_gateway_ecr_repository_url" {
 }
 
 output "database_gateway_namespace" {
-  description = "Trusted Fargate namespace used by tenant-pinned PostgreSQL gateways."
+  description = "Trusted Fargate namespace used by the shared HA PostgreSQL gateway."
   value       = var.enable_aurora_tenant_databases ? local.database_gateway_namespace : null
 }
 

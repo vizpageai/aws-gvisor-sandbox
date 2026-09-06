@@ -38,7 +38,7 @@ spec:
   limits:
     nodes: {{ .Values.cpu.maxNodes }}
   disruption:
-    consolidationPolicy: WhenEmpty
+    consolidationPolicy: WhenEmptyOrUnderutilized
     consolidateAfter: 1m
     budgets:
       - nodes: "1"
@@ -89,6 +89,60 @@ spec:
   limits:
     nodes: {{ .Values.gpu.maxNodes }}
   disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 1m
+    budgets:
+      - nodes: "1"
+{{- end }}
+{{- if and .Values.gpu.enabled .Values.gpu.fractionalEnabled }}
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: gvisor-gpu-fractional
+spec:
+  template:
+    metadata:
+      labels:
+        runtime.gvisor.dev/enabled: "true"
+        sandbox.gvisor.dev/runtime-release: {{ .Values.gvisorRelease | quote }}
+        sandbox.gvisor.dev/gpu-profile: "l4-3gb"
+        # The GRID guest driver is installed by immutable node bootstrap.
+        nvidia.com/gpu.deploy.driver: "false"
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: gvisor-gpu-fractional
+      taints:
+        - key: nvidia.com/gpu
+          value: "true"
+          effect: NoSchedule
+      expireAfter: 720h
+      terminationGracePeriod: 2m
+      requirements:
+        - key: kubernetes.io/os
+          operator: In
+          values: ["linux"]
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64"]
+        # Karpenter prioritizes Spot over On-Demand when both are allowed and
+        # automatically falls back after Spot capacity is unavailable.
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["spot", "on-demand"]
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values:
+{{- range .Values.gpu.fractionalInstanceTypes }}
+            - {{ . | quote }}
+{{- end }}
+  limits:
+    nodes: {{ .Values.gpu.fractionalMaxNodes }}
+  disruption:
+    # A claimed instant sandbox is disposable. The warm slot intentionally
+    # keeps its backing node non-empty until it is claimed or rotated.
     consolidationPolicy: WhenEmpty
     consolidateAfter: 1m
     budgets:

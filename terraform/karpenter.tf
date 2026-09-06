@@ -1,5 +1,12 @@
 locals {
   karpenter_namespace = "karpenter"
+  # AWS publishes the licensed GRID guest driver for G6f. Pin both its object
+  # version and digest; a mutable latest/ URL is not acceptable on GPU nodes.
+  g6f_grid_driver = {
+    version = "580.159.03"
+    s3_uri  = "s3://ec2-linux-nvidia-drivers/grid-19.5/NVIDIA-Linux-x86_64-580.159.03-grid-aws.run"
+    sha256  = "8ea16dc3c9034813a11bf52d8024f5466b48ab36cae6d91a7c95f8e77912e5dd"
+  }
 }
 
 module "karpenter_fargate" {
@@ -64,6 +71,21 @@ resource "aws_iam_role_policy" "checkpoint_restore_shim" {
         "arn:aws:s3:::${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_runsc_s3_key}",
         "arn:aws:s3:::${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_criu_bundle_s3_key}",
       ]
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "g6f_grid_driver" {
+  count = var.enable_karpenter && var.enable_gpu_node_group && var.enable_g6f_instant_gpu ? 1 : 0
+
+  name = "ReadPinnedG6fGridDriver"
+  role = module.karpenter[0].node_iam_role_name
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["s3:GetObject"]
+      Resource = "arn:aws:s3:::ec2-linux-nvidia-drivers/grid-19.5/NVIDIA-Linux-x86_64-580.159.03-grid-aws.run"
     }]
   })
 }
@@ -180,10 +202,13 @@ resource "helm_release" "karpenter_resources" {
       })
     }
     gpu = {
-      enabled       = var.enable_gpu_node_group
-      instanceTypes = distinct(concat(var.gpu_node_instance_types, var.gpu_spot_node_instance_types))
-      maxNodes      = var.gpu_max_size
-      accelerator   = var.gpu_accelerator_label
+      enabled                 = var.enable_gpu_node_group
+      instanceTypes           = distinct(concat(var.gpu_node_instance_types, var.gpu_spot_node_instance_types))
+      maxNodes                = var.gpu_max_size
+      accelerator             = var.gpu_accelerator_label
+      fractionalEnabled       = var.enable_gpu_node_group && var.enable_g6f_instant_gpu
+      fractionalInstanceTypes = var.g6f_instant_gpu_instance_types
+      fractionalMaxNodes      = var.g6f_instant_gpu_max_nodes
       userData = templatefile("${path.module}/templates/ubuntu-node-user-data.sh.tftpl", {
         cluster_name           = module.eks.cluster_name
         cluster_endpoint       = module.eks.cluster_endpoint
@@ -199,9 +224,34 @@ resource "helm_release" "karpenter_resources" {
         criu_bundle_s3_uri     = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_criu_bundle_s3_key}" : ""
         criu_bundle_sha256     = var.enable_checkpoint_restore ? var.checkpoint_criu_bundle_sha256 : ""
         gpu_driver_version     = var.gpu_driver_version
+        grid_driver_s3_uri     = ""
+        grid_driver_sha256     = ""
+      })
+      fractionalUserData = templatefile("${path.module}/templates/ubuntu-node-user-data.sh.tftpl", {
+        cluster_name           = module.eks.cluster_name
+        cluster_endpoint       = module.eks.cluster_endpoint
+        cluster_ca             = module.eks.cluster_certificate_authority_data
+        gvisor_release_channel = var.gvisor_release_channel
+        gvisor_release_version = var.gvisor_release_version
+        containerd_version     = var.containerd_version
+        containerd_sha256      = var.containerd_amd64_sha256
+        # Instant G6f sandboxes are disposable and never checkpointed.
+        restore_shim_s3_uri  = ""
+        restore_shim_sha256  = ""
+        restore_runsc_s3_uri = ""
+        restore_runsc_sha256 = ""
+        criu_bundle_s3_uri   = ""
+        criu_bundle_sha256   = ""
+        gpu_driver_version   = local.g6f_grid_driver.version
+        grid_driver_s3_uri   = local.g6f_grid_driver.s3_uri
+        grid_driver_sha256   = local.g6f_grid_driver.sha256
       })
     }
   })]
 
-  depends_on = [helm_release.karpenter, aws_iam_role_policy.checkpoint_restore_shim]
+  depends_on = [
+    helm_release.karpenter,
+    aws_iam_role_policy.checkpoint_restore_shim,
+    aws_iam_role_policy.g6f_grid_driver,
+  ]
 }

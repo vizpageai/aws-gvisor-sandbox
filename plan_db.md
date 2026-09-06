@@ -10,17 +10,18 @@ Implemented controls:
 - idempotent provisioning leases, advisory locking, retry recovery, and restricted-role connection verification;
 - a separate restricted PostgreSQL role and database per authenticated tenant;
 - role connection, statement, idle-transaction, and temporary-file limits;
-- two tenant-pinned PgBouncer replicas on trusted EKS Fargate;
-- tenant-specific mutual TLS from a sidecar-only certificate;
+- two shared PgBouncer replicas on trusted EKS Fargate, independent of tenant count;
+- tenant-specific mutual TLS from a sidecar-only certificate whose CN fixes the PostgreSQL role;
+- a least-privilege per-database `auth_query` function that returns only the matching tenant credential;
 - verified TLS from PgBouncer to Aurora using the pinned AWS RDS CA;
 - passwordless loopback variables in untrusted containers;
 - no service-account token, database password, Aurora endpoint, or certificate mount in the sandbox container;
-- namespace and pod-selector NetworkPolicies on both sides of the gateway;
+- namespace and pod-selector NetworkPolicies on both sides of the shared gateway;
 - Aurora SG access only from trusted Fargate, with direct worker-node access removed;
 - atomic migration of legacy Deployments followed by deletion of `tenant-postgres`; and
-- gateway replica, connection-pool, disruption-budget, and container-hardening controls.
+- gateway replica, connection-pool, disruption-budget, offline-CA, and container-hardening controls.
 
-## Live verification (August 23, 2026)
+## Live verification (September 4, 2026)
 
 The production test from an untrusted gVisor sandbox returned:
 
@@ -31,7 +32,9 @@ password visible   = false
 direct Aurora TCP  = blocked
 ```
 
-Gateway logs confirmed TLS 1.3 mutual authentication from the tenant sidecar and TLS 1.3 to Aurora. The tenant's legacy password-bearing Kubernetes Secret was removed.
+An additional production probe mounted only the tenant client certificate and connected through the shared gateway. It returned the matching tenant database and role; an attempted connection to the `postgres` system database with the same identity was rejected. The shared Deployment had two ready replicas, its Service selected only `gateway-scope=shared`, and the offline CA key was absent from all mounted gateway volumes. The public MCP endpoint returned the expected unauthenticated `401`, and the deployed ECR image scan completed with no critical or high findings.
+
+The one pre-release disposable sandbox remains on its legacy gateway until its TTL ends because replacing an active client's gateway would interrupt it. The migration command reports and marks this state explicitly; a lightweight reaper in the existing MCP process deletes that gateway automatically after the client exits. New tenants do not create per-tenant PgBouncer Deployments.
 
 ## Deliberate scope
 

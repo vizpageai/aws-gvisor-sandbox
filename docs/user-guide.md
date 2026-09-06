@@ -136,6 +136,9 @@ Useful settings:
 | `gvisor_node_instance_types` | six diversified `m` types | CPU offerings available for Spot and On-Demand |
 | `gvisor_max_size` | `4` | Maximum CPU Karpenter nodes |
 | `gpu_max_size` | `1` | Maximum GPU Karpenter nodes |
+| `enable_g6f_instant_gpu` | `false` | Experimental disposable 3 GiB fractional L4 pool; do not enable until nvproxy passes CUDA validation on G6f |
+| `g6f_instant_gpu_instance_types` | `g6f.large`, `g6f.xlarge` | Private 3 GiB G6f choices for Spot diversification and On-Demand fallback |
+| `g6f_instant_gpu_max_nodes` | `3` | Maximum fractional GPU nodes, including warm replacement capacity |
 | `gpu_node_instance_types` | G4dn, G5, G6, G7, and G7e allowlist | Server-private EC2 types backing public full-GPU classes; G7/G7e are limited to single-GPU sizes |
 | `gpu_spot_node_instance_types` | Diversified GPU size allowlist | Compatible sizes used across Availability Zones for Spot-first scheduling with On-Demand fallback |
 | `gpu_driver_version` | `590.48.01` | Driver ABI pinned to the gVisor release |

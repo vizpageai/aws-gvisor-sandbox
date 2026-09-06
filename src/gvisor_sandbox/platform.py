@@ -245,11 +245,41 @@ class SandboxPlatform:
             if pod.metadata.deletion_timestamp is None
             and pod.status.phase in {"Pending", "Running"}
         ]
+
+        def delete_if_unchanged(pod: Any) -> None:
+            """Delete only while the Pod is still the warm candidate we listed."""
+
+            try:
+                core.delete_namespaced_pod(
+                    pod.metadata.name,
+                    self.namespace,
+                    body={
+                        "gracePeriodSeconds": 0,
+                        "preconditions": {
+                            "resourceVersion": pod.metadata.resource_version,
+                        },
+                    },
+                )
+            except Exception as exc:
+                # A concurrent claim changes resourceVersion. It owns the Pod now.
+                if self._status_code(exc) != 409:
+                    raise
+
         for pod in pods:
             if pod not in active and pod.metadata.deletion_timestamp is None:
-                core.delete_namespaced_pod(
-                    pod.metadata.name, self.namespace, grace_period_seconds=0
-                )
+                delete_if_unchanged(pod)
+
+        # Multiple API replicas may reconcile the same pool. Retain a stable set
+        # and remove old random-name surplus Pods left by earlier deployments.
+        active.sort(
+            key=lambda pod: (
+                str(pod.metadata.creation_timestamp or ""),
+                pod.metadata.name,
+            )
+        )
+        for pod in active[count:]:
+            delete_if_unchanged(pod)
+        active = active[:count]
         created = [pod.metadata.name for pod in active]
         proxy = spec.database_proxy
         if tenant_neutral and proxy is not None:
@@ -271,22 +301,43 @@ class SandboxPlatform:
             database_proxy=proxy,
             ttl_seconds=None,
         )
+        created_any = False
         for _ in range(max(0, count - len(active))):
+            # A claimed Pod retains its original Kubernetes name, so warm names
+            # must remain unique. Cross-replica races are converged below.
             slot = f"warm-{key[:8]}-{uuid.uuid4().hex[:8]}"
             pod = self._disposable_pod(slot, pool_spec)
             pod.metadata.labels[KIND_LABEL] = "warm"
             pod.metadata.labels[WARM_POOL_LABEL] = "true"
             pod.metadata.labels[WARM_POOL_KEY_LABEL] = key
-            if tenant_neutral:
-                # Idle capacity must not disappear during voluntary Karpenter
-                # consolidation. Forceful node disruptions still proceed and
-                # are repaired by the pool reconciler.
-                pod.metadata.annotations = {
-                    **(pod.metadata.annotations or {}),
-                    "karpenter.sh/do-not-disrupt": "true",
-                }
             core.create_namespaced_pod(self.namespace, pod)
             created.append(slot)
+
+            created_any = True
+
+        if created_any:
+            # Every racing reconciler performs this linearizable re-list after
+            # its own create. The last creator therefore observes all surplus
+            # Pods, and every replica chooses the same stable retained set.
+            current = core.list_namespaced_pod(
+                self.namespace, label_selector=selector
+            ).items
+            current_active = sorted(
+                (
+                    pod
+                    for pod in current
+                    if pod.metadata.deletion_timestamp is None
+                    and pod.status.phase in {"Pending", "Running"}
+                ),
+                key=lambda pod: (
+                    str(pod.metadata.creation_timestamp or ""),
+                    pod.metadata.name,
+                ),
+            )
+            for pod in current_active[count:]:
+                delete_if_unchanged(pod)
+            if current_active:
+                created = [pod.metadata.name for pod in current_active[:count]]
         return created
 
     def claim_disposable(
@@ -930,7 +981,11 @@ class SandboxPlatform:
         # sessions depend on host-side callers and cannot be resumed reliably
         # from a gVisor checkpoint after those callers disappear.
         annotations[PROCESS_SUPERVISOR_ANNOTATION] = PROCESS_SUPERVISOR_VERSION
-        if self.checkpoint_restore_enabled and spec.gpu is not None:
+        if (
+            self.checkpoint_restore_enabled
+            and spec.gpu is not None
+            and spec.ephemeral_workspace is None
+        ):
             if not re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", self.checkpoint_helper_config_map):
                 raise ValueError("GPU checkpointing requires a valid immutable helper ConfigMap name")
             annotations[CUDA_CHECKPOINT_PATH_ANNOTATION] = f"{CUDA_CHECKPOINT_MOUNT}/cuda-checkpoint"
@@ -1096,7 +1151,11 @@ class SandboxPlatform:
                 )
             )
 
-        if self.checkpoint_restore_enabled and spec.gpu is not None:
+        if (
+            self.checkpoint_restore_enabled
+            and spec.gpu is not None
+            and spec.ephemeral_workspace is None
+        ):
             mounts.append(
                 client.V1VolumeMount(
                     name="gvisor-checkpoint-tools",

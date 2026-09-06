@@ -162,10 +162,10 @@ References:
 
 ### Database operations
 
-- Automate tenant database credential rotation and gateway rolling updates.
+- Automate tenant credential rotation in the per-database lookup registry and shared gateway auth-secret rotation.
 - Enable appropriate RDS Performance Insights or Database Insights and enhanced monitoring.
 - Add alarms for capacity, connections, failover, latency, errors, storage, and Aurora Serverless scaling.
-- Load-test the per-tenant gateway architecture and establish database-cell placement/migration procedures.
+- Load-test the shared gateway architecture, including tenant fairness and saturation, and establish database-cell placement/migration procedures.
 - Add limits for connections, query duration, temporary storage, and abusive queries.
 
 ### Networking and regional availability

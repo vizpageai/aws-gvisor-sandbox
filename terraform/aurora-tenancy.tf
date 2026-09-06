@@ -108,8 +108,9 @@ resource "aws_rds_cluster" "tenant_database" {
   copy_tags_to_snapshot               = true
 
   serverlessv2_scaling_configuration {
-    min_capacity = var.aurora_serverless_min_acu
-    max_capacity = var.aurora_serverless_max_acu
+    min_capacity             = var.aurora_serverless_min_acu
+    max_capacity             = var.aurora_serverless_max_acu
+    seconds_until_auto_pause = var.aurora_serverless_min_acu == 0 ? var.aurora_serverless_auto_pause_seconds : null
   }
 
   tags = local.tags

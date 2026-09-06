@@ -63,6 +63,9 @@ rules:
 - apiGroups: ["apps"]
   resources: ["deployments/scale"]
   verbs: ["get", "patch"]
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["create", "get", "list", "watch", "delete"]
 - apiGroups: ["networking.k8s.io"]
   resources: ["networkpolicies"]
   verbs: ["create", "get", "list", "patch", "delete"]
@@ -192,7 +195,7 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:f2e43062eda28b148ce4670201463e3f15ede7a6aa69c0166cea2150169e6a79
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:a0bd125e16ae5277bc197ace90c856430eb7edae6043868384d339c832dfae1b
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
@@ -248,9 +251,11 @@ spec:
         - name: GVISOR_APP_DATABASE_GATEWAY_REPLICAS
           value: "2"
         - name: GVISOR_APP_DATABASE_GATEWAY_MAX_CLIENTS
-          value: "50"
+          value: "1000"
         - name: GVISOR_APP_DATABASE_GATEWAY_POOL_SIZE
           value: "10"
+        - name: GVISOR_APP_DATABASE_GATEWAY_AUTH_CONNECTION_LIMIT
+          value: "100"
         - name: GVISOR_APP_DATABASE_ROLE_CONNECTION_LIMIT
           value: "25"
         - name: GVISOR_APP_DEFAULT_EBS_GIB
@@ -298,10 +303,22 @@ spec:
           value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:c0002fce939def52def3d00a8bf9c3e9cd0d26f1ae89b215db64c50123b5dd2c
         - name: GVISOR_APP_GPU_SANDBOX_TTL
           value: "7200"
+        # Experimental G6f support is fail-closed until gVisor nvproxy passes
+        # CUDA initialization against the AWS GRID vGPU driver.
+        - name: GVISOR_APP_INSTANT_GPU_POOL_ENABLED
+          value: "false"
+        - name: GVISOR_APP_INSTANT_GPU_POOL_SIZE
+          value: "0"
+        - name: GVISOR_APP_INSTANT_GPU_POOL_IDLE_SECONDS
+          value: "900"
+        - name: GVISOR_APP_INSTANT_GPU_CPU_REQUEST
+          value: "1"
+        - name: GVISOR_APP_INSTANT_GPU_MEMORY_REQUEST
+          value: 4Gi
         - name: GVISOR_APP_CHECKPOINT_RESTORE
           value: "true"
         - name: GVISOR_APP_CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:f2e43062eda28b148ce4670201463e3f15ede7a6aa69c0166cea2150169e6a79
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:a0bd125e16ae5277bc197ace90c856430eb7edae6043868384d339c832dfae1b
         - name: GVISOR_APP_MAX_INSTANT_WORKSPACE_GIB
           value: "20"
         # Common disposable CPU profiles claim one-time-use, tenant-neutral
@@ -313,14 +330,14 @@ spec:
         - name: GVISOR_APP_NEUTRAL_POOL_IMAGES
           value: python,node
         - name: GVISOR_APP_NEUTRAL_POOL_SIZE
-          value: "2"
+          value: "1"
         - name: GVISOR_APP_NEUTRAL_POOL_IDLE_SECONDS
           value: "900"
         - name: GVISOR_APP_NEUTRAL_POOL_RECONCILE_SECONDS
           value: "5"
         # Uncommon image/resource profiles retain the tenant-local fallback.
         - name: GVISOR_APP_INSTANT_WARM_POOL_PER_TENANT
-          value: "1"
+          value: "0"
         - name: GVISOR_APP_INSTANT_WARM_POOL_IDLE_SECONDS
           value: "900"
         - name: GVISOR_APP_READ_SCOPE

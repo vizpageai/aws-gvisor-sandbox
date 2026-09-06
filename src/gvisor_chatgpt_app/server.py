@@ -59,6 +59,7 @@ from .database_gateway import (
     gateway_access,
     reconcile_database_gateway,
 )
+from .database_gateway_migration import cleanup_retired_legacy_gateways
 
 LOGGER = logging.getLogger(__name__)
 
@@ -90,7 +91,7 @@ DEFAULT_GPU_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox
 DEFAULT_CODEX_IMAGE = (
     "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:ca7ee2bcd059fbeac67d706502611a1a1754f5668973b2b2e0f6e3a04bb1350f"
 )
-TENANT_RESOURCES_VERSION = "20260901.1"
+TENANT_RESOURCES_VERSION = "20260903.1"
 NEUTRAL_POOL_NAMESPACE_DEFAULT = "gvisor-instant-pool"
 INSTANT_NODE_SELECTOR = {"karpenter.sh/capacity-type": "on-demand"}
 _TENANT_RECORD_CACHE: ContextVar[tuple[str, str, float, dict[str, str]] | None] = ContextVar(
@@ -128,6 +129,14 @@ GPU_PROFILES = {
         GPUProfile("a10g-24gb", "NVIDIA A10G", 24, "1", "karpenter.k8s.aws/instance-family", "g5"),
         GPUProfile("l4-24gb", "NVIDIA L4", 24, "1", "karpenter.k8s.aws/instance-family", "g6"),
         GPUProfile(
+            "l4-3gb",
+            "NVIDIA L4",
+            3,
+            "1/8",
+            "karpenter.k8s.aws/instance-family",
+            "g6f",
+        ),
+        GPUProfile(
             "blackwell-32gb",
             "NVIDIA RTX PRO 4500 Blackwell Server Edition",
             32,
@@ -149,6 +158,7 @@ GPUType = Literal[
     "t4-16gb",
     "a10g-24gb",
     "l4-24gb",
+    "l4-3gb",
     "blackwell-32gb",
     "blackwell-96gb",
 ]
@@ -814,8 +824,53 @@ def _instant_sandbox_spec(
     )
 
 
+def _instant_gpu_sandbox_spec(
+    record: dict[str, str],
+    alias: str,
+    *,
+    profile: GPUProfile,
+    image: str,
+    workspace_size_gib: int,
+    dynamic_database_proxy: bool = False,
+) -> SandboxSpec:
+    """Build a disposable fractional-GPU sandbox suitable for warm pooling."""
+
+    if profile.type != "l4-3gb":
+        raise ValueError("instant GPU sandboxes currently support only l4-3gb")
+    return SandboxSpec(
+        image=_allowed_gpu_image(image),
+        gpu=GPU(
+            type=profile.type,
+            count=1,
+            node_selector={profile.selector_key: profile.selector_value},
+        ),
+        resources=ComputeResources(
+            cpu=os.getenv("GVISOR_APP_INSTANT_GPU_CPU_REQUEST", "1"),
+            memory=os.getenv("GVISOR_APP_INSTANT_GPU_MEMORY_REQUEST", "4Gi"),
+            ephemeral_storage=f"{workspace_size_gib + 1}Gi",
+        ),
+        env={
+            **_sandbox_s3_env(alias),
+            **_database_environment(record),
+            "SANDBOX_GPU_MODEL": profile.model,
+            "SANDBOX_GPU_MEMORY_GB": str(profile.memory_gb),
+            "SANDBOX_GPU_FRACTION": profile.gpu_fraction,
+        },
+        database_proxy=_database_proxy(record, dynamic=dynamic_database_proxy),
+        ephemeral_workspace=_instant_workspace(workspace_size_gib),
+        labels={
+            **_sandbox_labels(),
+            "gvisor-sandbox/accelerator": "nvidia",
+            "gvisor-sandbox/gpu-type": profile.type,
+            "gvisor-sandbox/startup-class": "instant",
+            "gvisor-sandbox/storage": "disposable",
+        },
+        ttl_seconds=int(os.getenv("GVISOR_APP_GPU_SANDBOX_TTL", "7200")),
+    )
+
+
 def _replenish_instant_pool(platform: SandboxPlatform, spec: SandboxSpec) -> None:
-    count = int(os.getenv("GVISOR_APP_INSTANT_WARM_POOL_PER_TENANT", "1"))
+    count = int(os.getenv("GVISOR_APP_INSTANT_WARM_POOL_PER_TENANT", "0"))
     if count <= 0:
         return
     idle_seconds = int(os.getenv("GVISOR_APP_INSTANT_WARM_POOL_IDLE_SECONDS", "900"))
@@ -889,10 +944,15 @@ def _neutral_pool_spec(spec: SandboxSpec) -> SandboxSpec:
 
 
 def _replenish_neutral_pool(platform: SandboxPlatform, spec: SandboxSpec) -> None:
-    count = int(os.getenv("GVISOR_APP_NEUTRAL_POOL_SIZE", "4"))
+    if spec.gpu is not None:
+        count = int(os.getenv("GVISOR_APP_INSTANT_GPU_POOL_SIZE", "1"))
+        idle_env = "GVISOR_APP_INSTANT_GPU_POOL_IDLE_SECONDS"
+    else:
+        count = int(os.getenv("GVISOR_APP_NEUTRAL_POOL_SIZE", "4"))
+        idle_env = "GVISOR_APP_NEUTRAL_POOL_IDLE_SECONDS"
     if count <= 0:
         return
-    idle_seconds = int(os.getenv("GVISOR_APP_NEUTRAL_POOL_IDLE_SECONDS", "900"))
+    idle_seconds = int(os.getenv(idle_env, "900"))
     pool_spec = _neutral_pool_spec(spec)
 
     def reconcile() -> None:
@@ -947,6 +1007,40 @@ def _bootstrap_neutral_pool() -> None:
         )
         _replenish_neutral_pool(platform, spec)
 
+    if (
+        os.getenv("GVISOR_APP_GPU_ENABLED", "false").lower()
+        in {"1", "true", "yes"}
+        and os.getenv("GVISOR_APP_INSTANT_GPU_POOL_ENABLED", "false").lower()
+        in {"1", "true", "yes"}
+        and "l4-3gb" in _enabled_gpu_profiles()
+    ):
+        profile = _gpu_profile("l4-3gb")
+        spec = SandboxSpec(
+            image=_allowed_gpu_image(
+                os.getenv("GVISOR_APP_INSTANT_GPU_IMAGE", DEFAULT_GPU_IMAGE)
+            ),
+            gpu=GPU(
+                type=profile.type,
+                count=1,
+                node_selector={profile.selector_key: profile.selector_value},
+            ),
+            security_profile="restricted",
+            resources=ComputeResources(
+                cpu=os.getenv("GVISOR_APP_INSTANT_GPU_CPU_REQUEST", "1"),
+                memory=os.getenv("GVISOR_APP_INSTANT_GPU_MEMORY_REQUEST", "4Gi"),
+                ephemeral_storage="5Gi",
+            ),
+            database_proxy=proxy,
+            ephemeral_workspace=EphemeralWorkspace(size_gib=4),
+            labels={
+                "gvisor-sandbox/accelerator": "nvidia",
+                "gvisor-sandbox/gpu-type": profile.type,
+                "gvisor-sandbox/startup-class": "instant",
+                "gvisor-sandbox/storage": "disposable",
+            },
+        )
+        _replenish_neutral_pool(platform, spec)
+
 
 def _start_neutral_pool_reconciler() -> None:
     """Continuously repair forcefully disrupted or otherwise missing warm slots."""
@@ -968,6 +1062,42 @@ def _start_neutral_pool_reconciler() -> None:
     threading.Thread(
         target=reconcile_forever,
         name="neutral-pool-reconciler",
+        daemon=True,
+    ).start()
+
+
+def _start_legacy_gateway_reaper() -> None:
+    """Retire migration-only gateways in this existing control-plane process."""
+
+    if not database_gateway_enabled() or not os.getenv("KUBERNETES_SERVICE_HOST"):
+        return
+    interval = int(os.getenv("GVISOR_APP_DATABASE_GATEWAY_REAPER_SECONDS", "60"))
+    if not 30 <= interval <= 3600:
+        raise ValueError("GVISOR_APP_DATABASE_GATEWAY_REAPER_SECONDS must be between 30 and 3600")
+
+    def reap_forever() -> None:
+        while True:
+            time.sleep(interval)
+            try:
+                expired = _neutral_platform().cleanup_expired(delete_storage=False)
+                for sandbox_name in expired:
+                    LOGGER.info("deleted expired disposable sandbox %s", sandbox_name)
+                results = cleanup_retired_legacy_gateways()
+                for tenant_id, status in results.items():
+                    if status == "deleted":
+                        LOGGER.info("deleted retired database gateway for tenant %s", tenant_id)
+                    elif status.startswith("failed:"):
+                        LOGGER.error(
+                            "failed to delete retired database gateway for tenant %s: %s",
+                            tenant_id,
+                            status,
+                        )
+            except Exception:
+                LOGGER.exception("legacy database gateway reconciliation failed")
+
+    threading.Thread(
+        target=reap_forever,
+        name="legacy-database-gateway-reaper",
         daemon=True,
     ).start()
 
@@ -1320,10 +1450,24 @@ def _ensure_tenant_resources(
                             pod_selector=client.V1LabelSelector(
                                 match_labels={
                                     "sandbox.gvisor.dev/database-gateway": "true",
+                                    "sandbox.gvisor.dev/gateway-scope": "shared",
+                                }
+                            ),
+                        ),
+                        # Kept only for an interruption-free migration from
+                        # tenant-pinned gateways. The migration command removes
+                        # this peer after no old standalone sandbox remains.
+                        client.V1NetworkPolicyPeer(
+                            namespace_selector=client.V1LabelSelector(
+                                match_labels={"kubernetes.io/metadata.name": gateway_namespace}
+                            ),
+                            pod_selector=client.V1LabelSelector(
+                                match_labels={
+                                    "sandbox.gvisor.dev/database-gateway": "true",
                                     "gvisor-sandbox/tenant": record["tenant_id"],
                                 }
                             ),
-                        )
+                        ),
                     ],
                     ports=[client.V1NetworkPolicyPort(port=5432, protocol="TCP")],
                 )
@@ -2029,7 +2173,7 @@ def create_app() -> FastMCP:
                 "enabled": database_enabled(),
                 "status": record.get("database_status", "disabled"),
                 "name": record.get("database_name"),
-                "connection": "passwordless loopback DATABASE_URL via tenant mTLS gateway"
+                "connection": "passwordless loopback DATABASE_URL via tenant-bound mTLS identity and shared gateway"
                 if database_enabled()
                 else None,
             },
@@ -2522,21 +2666,89 @@ def create_app() -> FastMCP:
         image: str = DEFAULT_GPU_IMAGE,
         ebs_size_gib: int = 20,
         storage: str = "default",
+        startup_class: Literal["durable", "instant"] = "durable",
+        workspace_size_gib: int = 4,
         start: bool = True,
     ) -> dict[str, Any]:
-        """Create a one-GPU sandbox isolated by gVisor nvproxy, with persistent EBS storage.
+        """Create a one-GPU sandbox isolated by gVisor nvproxy.
 
         Call list_gpu_types first, then select gpu_type by public model and memory capability. This returns promptly
         because GPU capacity can take several minutes to schedule when the autoscaling GPU node group starts from
         zero. Poll get_sandbox until ready is true, then use run_python to verify torch.cuda or run_command with
-        nvidia-smi.
+        nvidia-smi. l4-3gb requires startup_class=instant and uses a disposable warm G6f pool with no EBS,
+        checkpoint, automatic save, or restart after node loss. Spot is preferred with On-Demand fallback.
         """
         _require_scope(_write_scope())
         if os.getenv("GVISOR_APP_GPU_ENABLED", "false").lower() not in {"1", "true", "yes"}:
             raise PermissionError("GPU sandbox creation is disabled by the service administrator")
         profile = _gpu_profile(gpu_type)
         alias = _safe_alias(sandbox)
-        record = _ensure_tenant_resources()
+        instant = startup_class == "instant"
+        if profile.type == "l4-3gb" and not instant:
+            raise ValueError("l4-3gb is available only with startup_class=instant")
+        if instant and profile.type != "l4-3gb":
+            raise ValueError("instant GPU sandboxes currently support only l4-3gb")
+        if instant and _storage_alias(storage) != "default":
+            raise ValueError("named EBS storage cannot be attached to an instant GPU sandbox")
+
+        instant_pool = (
+            instant
+            and _neutral_pool_enabled()
+            and os.getenv("GVISOR_APP_INSTANT_GPU_POOL_ENABLED", "false").lower()
+            in {"1", "true", "yes"}
+        )
+        if instant and start and instant_pool:
+            record = _tenant_record()
+            if _tenant_resources_are_current(record):
+                spec = _instant_gpu_sandbox_spec(
+                    record,
+                    alias,
+                    profile=profile,
+                    image=image,
+                    workspace_size_gib=workspace_size_gib,
+                    dynamic_database_proxy=True,
+                )
+                platform = _neutral_platform()
+                quota_slot = _acquire_neutral_quota(alias)
+                if quota_slot is not None:
+                    spec = replace(
+                        spec,
+                        labels={
+                            **spec.labels,
+                            "gvisor-sandbox/quota-slot": quota_slot,
+                        },
+                    )
+                try:
+                    handle = platform.claim_disposable(
+                        _sandbox_name(alias), spec, tenant_neutral=True
+                    )
+                except Exception:
+                    _release_neutral_quota(alias, quota_slot)
+                    raise
+                if handle is not None:
+                    _replenish_neutral_pool(platform, spec)
+                    return _status_payload(handle.status(), alias)
+                _release_neutral_quota(alias, quota_slot)
+
+        record = _ensure_tenant_resources(provision_default_storage=not instant)
+        if instant:
+            spec = _instant_gpu_sandbox_spec(
+                record,
+                alias,
+                profile=profile,
+                image=image,
+                workspace_size_gib=workspace_size_gib,
+            )
+            handle = _platform().create(
+                _sandbox_name(alias), spec, start=start, wait=False
+            )
+            if instant_pool:
+                _replenish_neutral_pool(
+                    _neutral_platform(),
+                    replace(spec, database_proxy=_database_proxy(record, dynamic=True)),
+                )
+            return _status_payload(handle.status(), alias)
+
         volume = (
             _ensure_user_storage("default", ebs_size_gib)
             if _storage_alias(storage) == "default"
@@ -3154,6 +3366,7 @@ def create_app() -> FastMCP:
 
     _bootstrap_neutral_pool()
     _start_neutral_pool_reconciler()
+    _start_legacy_gateway_reaper()
     return app
 
 

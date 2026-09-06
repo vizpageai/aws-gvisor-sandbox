@@ -61,14 +61,14 @@ module "database_gateway_fargate" {
 }
 
 # Fargate pod ENIs use the EKS primary security group. Permit only PostgreSQL
-# proxy traffic from worker nodes; untrusted pods still need their tenant mTLS
-# certificate and must pass both namespace NetworkPolicies.
+# proxy traffic from worker nodes; untrusted pods still need their tenant-bound
+# mTLS certificate and must pass both namespace NetworkPolicies.
 resource "aws_vpc_security_group_ingress_rule" "database_gateway_from_sandbox_nodes" {
   count = var.enable_aurora_tenant_databases ? 1 : 0
 
   security_group_id            = module.eks.cluster_primary_security_group_id
   referenced_security_group_id = module.eks.node_security_group_id
-  description                  = "Tenant mTLS database gateway from sandbox nodes"
+  description                  = "Shared mTLS database gateway from sandbox nodes"
   ip_protocol                  = "tcp"
   from_port                    = 5432
   to_port                      = 5432

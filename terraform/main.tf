@@ -47,6 +47,7 @@ module "vpc" {
   create_flow_log_cloudwatch_log_group            = true
   flow_log_cloudwatch_log_group_retention_in_days = 30
   flow_log_max_aggregation_interval               = 60
+  flow_log_traffic_type                           = "REJECT"
 
   public_subnet_tags = {
     "kubernetes.io/role/elb" = "1"
@@ -57,6 +58,27 @@ module "vpc" {
   }
 
   tags = local.tags
+}
+
+# Keep high-volume S3 checkpoint, artifact, image-layer, and DynamoDB control
+# traffic off the metered NAT gateway. Gateway endpoints have no hourly or
+# per-byte processing charge and apply to every private subnet route table.
+resource "aws_vpc_endpoint" "s3_gateway" {
+  vpc_id            = module.vpc.vpc_id
+  service_name      = "com.amazonaws.${var.region}.s3"
+  vpc_endpoint_type = "Gateway"
+  route_table_ids   = module.vpc.private_route_table_ids
+
+  tags = merge(local.tags, { Name = "${var.name}-s3-gateway" })
+}
+
+resource "aws_vpc_endpoint" "dynamodb_gateway" {
+  vpc_id            = module.vpc.vpc_id
+  service_name      = "com.amazonaws.${var.region}.dynamodb"
+  vpc_endpoint_type = "Gateway"
+  route_table_ids   = module.vpc.private_route_table_ids
+
+  tags = merge(local.tags, { Name = "${var.name}-dynamodb-gateway" })
 }
 
 # Keep the EKS control plane, Fargate profiles, Aurora, and load-balancer subnet

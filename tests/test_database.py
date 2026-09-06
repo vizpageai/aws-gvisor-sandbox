@@ -119,3 +119,115 @@ class TenantDatabaseTests(unittest.TestCase):
         self.assertGreater(admin_cursor.execute.call_count, 8)
         self.assertEqual(tenant_cursor.execute.call_count, 2)
         restricted_cursor.execute.assert_called_once_with("SELECT current_database(), current_user")
+
+    def test_shared_gateway_auth_is_least_privilege_and_tenant_scoped(self) -> None:
+        tenant_id = "a" * 24
+        tenant_name = f"tenant_{tenant_id}"
+        tenant_database = database.TenantDatabase(
+            tenant_id,
+            tenant_name,
+            tenant_name,
+            "tenant-secret-arn",
+            f"postgresql://{tenant_name}:tenant-password@database.internal:5432/{tenant_name}",
+        )
+        client = MagicMock()
+        client.describe_secret.return_value = {"ARN": "gateway-secret-arn"}
+
+        def get_secret(*, SecretId):
+            if SecretId == "admin-secret-arn":
+                value = {"username": "gvisor_admin", "password": "admin-password"}
+            else:
+                value = {"username": "gvisor_gateway_auth", "password": "gateway-password"}
+            return {"SecretString": json.dumps(value)}
+
+        client.get_secret_value.side_effect = get_secret
+        cluster_cursor = MagicMock()
+        cluster_cursor.fetchone.return_value = None
+        cluster_connection = MagicMock()
+        cluster_connection.__enter__.return_value = cluster_connection
+        cluster_connection.cursor.return_value.__enter__.return_value = cluster_cursor
+        tenant_cursor = MagicMock()
+        tenant_connection = MagicMock()
+        tenant_connection.__enter__.return_value = tenant_connection
+        tenant_connection.cursor.return_value.__enter__.return_value = tenant_cursor
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_DATABASE_HOST": "database.internal",
+                    "GVISOR_APP_DATABASE_ADMIN_SECRET_ARN": "admin-secret-arn",
+                },
+                clear=True,
+            ),
+            patch("psycopg.connect", side_effect=[cluster_connection, tenant_connection]) as connect,
+        ):
+            auth = database.ensure_database_gateway_auth(tenant_database, secrets_client=client)
+
+        self.assertEqual(auth.username, "gvisor_gateway_auth")
+        self.assertEqual(auth.secret_arn, "gateway-secret-arn")
+        self.assertEqual(connect.call_count, 2)
+        self.assertEqual(connect.call_args_list[0].kwargs["dbname"], "postgres")
+        self.assertEqual(connect.call_args_list[1].kwargs["dbname"], tenant_name)
+        statements = [str(call.args[0]) for call in tenant_cursor.execute.call_args_list]
+        self.assertTrue(any("SECURITY DEFINER" in statement for statement in statements))
+        self.assertTrue(any("REVOKE ALL ON gvisor_gateway.credentials" in statement for statement in statements))
+        self.assertTrue(any("REVOKE ALL ON FUNCTION" in statement for statement in statements))
+        upsert = next(
+            call
+            for call in tenant_cursor.execute.call_args_list
+            if "INSERT INTO gvisor_gateway.credentials" in str(call.args[0])
+        )
+        self.assertEqual(
+            upsert.args[1],
+            (tenant_name, tenant_name, "tenant-password", tenant_id),
+        )
+
+    def test_shared_gateway_auth_reconciles_existing_unprivileged_role_on_aurora(self) -> None:
+        tenant_id = "b" * 24
+        tenant_name = f"tenant_{tenant_id}"
+        tenant_database = database.TenantDatabase(
+            tenant_id,
+            tenant_name,
+            tenant_name,
+            "tenant-secret-arn",
+            f"postgresql://{tenant_name}:tenant-password@database.internal:5432/{tenant_name}",
+        )
+        client = MagicMock()
+        client.describe_secret.return_value = {"ARN": "gateway-secret-arn"}
+        client.get_secret_value.side_effect = lambda *, SecretId: {
+            "SecretString": json.dumps(
+                {"username": "gvisor_admin", "password": "admin-password"}
+                if SecretId == "admin-secret-arn"
+                else {"username": "gvisor_gateway_auth", "password": "gateway-password"}
+            )
+        }
+        cluster_cursor = MagicMock()
+        cluster_cursor.fetchone.return_value = (True, False, False, False, False, False, False, False)
+        cluster_connection = MagicMock()
+        cluster_connection.__enter__.return_value = cluster_connection
+        cluster_connection.cursor.return_value.__enter__.return_value = cluster_cursor
+        tenant_connection = MagicMock()
+        tenant_connection.__enter__.return_value = tenant_connection
+        tenant_connection.cursor.return_value.__enter__.return_value = MagicMock()
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_DATABASE_HOST": "database.internal",
+                    "GVISOR_APP_DATABASE_ADMIN_SECRET_ARN": "admin-secret-arn",
+                },
+                clear=True,
+            ),
+            patch("psycopg.connect", side_effect=[cluster_connection, tenant_connection]),
+        ):
+            database.ensure_database_gateway_auth(tenant_database, secrets_client=client)
+
+        alter = next(
+            str(call.args[0])
+            for call in cluster_cursor.execute.call_args_list
+            if "ALTER ROLE" in str(call.args[0]) and "PASSWORD" in str(call.args[0])
+        )
+        self.assertNotIn("NOSUPERUSER", alter)
+        self.assertNotIn("NOREPLICATION", alter)

@@ -1,0 +1,15 @@
+{{- if and .Values.gpu.enabled .Values.gpu.fractionalEnabled }}
+apiVersion: karpenter.sh/v1alpha1
+kind: NodeOverlay
+metadata:
+  name: g6f-fractional-gpu
+spec:
+  requirements:
+    - key: karpenter.k8s.aws/instance-family
+      operator: In
+      values: ["g6f"]
+  # DescribeInstanceTypes reports zero physical accelerators for G6f even
+  # though each VM exposes one fixed, hardware-partitioned logical vGPU.
+  capacity:
+    nvidia.com/gpu: "1"
+{{- end }}

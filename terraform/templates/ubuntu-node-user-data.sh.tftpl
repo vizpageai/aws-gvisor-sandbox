@@ -66,6 +66,26 @@ systemctl daemon-reload
 # not understand. Unknown driver ABIs must never silently fall back to native.
 /usr/local/bin/runsc nvproxy list-supported-drivers | grep -Fx -- "${gpu_driver_version}"
 
+%{ if grid_driver_s3_uri != "" ~}
+# G6f exposes a fractional L4 through AWS vGPU and requires the licensed GRID
+# guest driver. Install the reviewed artifact before the node joins EKS.
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y --no-install-recommends gcc make "linux-headers-$(uname -r)" "linux-modules-extra-$(uname -r)"
+command -v aws >/dev/null
+GRID_INSTALLER="$${WORKDIR}/NVIDIA-Linux-x86_64-${gpu_driver_version}-grid-aws.run"
+aws s3 cp "${grid_driver_s3_uri}" "$${GRID_INSTALLER}" --only-show-errors
+echo "${grid_driver_sha256}  $${GRID_INSTALLER}" | sha256sum -c -
+chmod 0755 "$${GRID_INSTALLER}"
+printf '%s\n' 'blacklist nouveau' 'options nouveau modeset=0' > /etc/modprobe.d/blacklist-nouveau.conf
+modprobe -r nouveau || true
+"$${GRID_INSTALLER}" --silent --accept-license --no-questions --disable-nouveau --no-cc-version-check
+modprobe nvidia
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
+systemctl disable --now nvidia-persistenced.service || true
+rm -rf /run/nvidia-persistenced
+%{ endif ~}
+
 # GPU Operator installs the driver and NVIDIA Container Toolkit in host-mounted
 # roots. nvproxy discovers the driver through /dev before CDI hooks modify the
 # container spec, and invokes nvidia-container-cli through PATH. Install both

@@ -56,7 +56,7 @@ AWS gVisor tools for code execution and persistent artifacts.
 For mutually hostile tenants, deploy separate AWS accounts or clusters. gVisor
 reduces kernel attack surface but is not an absolute security boundary.
 
-### Instant CPU workspaces
+### Instant workspaces
 
 `create_sandbox` accepts `startup_class="instant"`. This path does not create
 or attach a PVC: `/workspace` is a size-limited Kubernetes `emptyDir` on
@@ -64,9 +64,10 @@ storage already attached to the warm gVisor node. The existing `durable` class
 remains the default and retains encrypted EBS behavior.
 
 Instant Pods are deliberately ownerless and use `restartPolicy: Never` rather
-than a one-replica Deployment. Every instant Pod is pinned to Karpenter
-on-demand capacity, so the scheduler cannot place it on a Spot node. Kubernetes
-still cannot recreate one after eviction or node failure. Stopping and
+than a one-replica Deployment. CPU instant Pods are pinned to On-Demand capacity.
+The 3 GiB L4 instant profile uses its dedicated G6f NodePool, which prefers Spot
+and falls back to On-Demand. Kubernetes cannot recreate an instant session after
+eviction or node failure. Stopping and
 explicitly starting a tenant-local instant sandbox creates a new empty Pod. A
 stopped tenant-neutral sandbox must be deleted and created again so it receives
 a fresh one-time-use pool slot. In both cases `/workspace`, processes,
@@ -83,9 +84,11 @@ is required.
 
 Reviewed common profiles (`python` and `node`, restricted, 2 GiB memory and a
 4 GiB workspace) use a shared tenant-neutral pool in the dedicated
-`gvisor-instant-pool` namespace. Other profiles retain the tenant-local pool
-fallback. Each exact profile has its own slots; GPU, durable EBS, Codex and
-checkpointable sandboxes never use the neutral pool.
+`gvisor-instant-pool` namespace. The optional 3 GiB fractional L4 profile uses
+the same tenant-neutral claim protocol but has a distinct GPU pool key and
+dedicated G6f capacity. Other profiles retain the tenant-local pool fallback.
+Durable EBS, Codex, full-GPU, and checkpointable sandboxes never use the neutral
+pool.
 
 Before claim, a neutral Pod has default-deny networking and contains no tenant
 label, S3 capability, environment, database certificate, AWS credential, EBS
@@ -101,16 +104,20 @@ to another tenant.
 
 The claimed-Pod NetworkPolicy permits DNS, the storage gateway, the internet
 excluding private/link-local networks, and the database-gateway namespace.
-The selected tenant PgBouncer additionally requires the matching tenant label
-and mTLS certificate, so a label alone cannot select another database.
+The shared PgBouncer additionally requires a tenant certificate and derives the
+PostgreSQL role from that certificate's CN. PostgreSQL database grants and the
+per-database authentication lookup reject cross-tenant database selection, so
+labels or client-supplied connection fields cannot select another tenant.
 
 `GVISOR_APP_NEUTRAL_POOL_SIZE` controls ready slots per enabled exact profile;
-the production manifest uses two. The control plane continuously reconciles
-missing slots after node failure and marks idle pool Pods
-`karpenter.sh/do-not-disrupt` so voluntary Karpenter consolidation does not
-drain ready capacity. Unclaimed slots rotate after 15 minutes. Set
+the production manifest uses one. The control plane continuously reconciles
+missing slots after node failure. Idle neutral slots remain voluntarily
+evictable so Karpenter can consolidate underused nodes; claimed durable
+sandboxes use `karpenter.sh/do-not-disrupt` to protect checkpointable work.
+Unclaimed slots rotate after 15 minutes. Set
 `GVISOR_APP_NEUTRAL_POOL_ENABLED=false` to return entirely to tenant-local
-pooling. Nonmatching profiles use `GVISOR_APP_INSTANT_WARM_POOL_PER_TENANT`.
+pooling. Keep `GVISOR_APP_INSTANT_WARM_POOL_PER_TENANT=0` in the shared-pool
+deployment so registered users do not each incur an idle warm Pod.
 
 The Karpenter warm-cache Pod has a negative priority and reserves real CPU and
 memory on on-demand capacity. A sandbox preempts it immediately; its Pending
@@ -263,16 +270,31 @@ pass its `type` to `create_gpu_sandbox`. The service maps that capability to a
 private Karpenter instance family; EC2 instance types are never returned to the
 user. Family-based scheduling lets Karpenter diversify across compatible sizes,
 Availability Zones, Spot, and On-Demand capacity. Requestable classes are T4
-16 GB, A10G 24 GB, full L4 24 GB, RTX PRO 4500 Blackwell 32 GB, and RTX PRO
-6000 Blackwell 96 GB. Only the single-GPU G7 and G7e sizes are admitted to the
-NodePool. G6f instances and fractional L4 profiles are intentionally excluded:
-their vGPU allocation ABI is not supported by gVisor nvproxy.
+16 GB, A10G 24 GB, full L4 24 GB, RTX PRO 4500 Blackwell
+32 GB, and RTX PRO 6000 Blackwell 96 GB. Only the single-GPU G7 and G7e sizes
+are admitted to the full-GPU NodePool.
+
+The `l4-3gb` capability is experimental and disabled in production. AWS G6f
+works with its native container runtime, but live validation found that the AWS
+GRID vGPU currently fails CUDA initialization through gVisor nvproxy. Do not
+enable `enable_g6f_instant_gpu`, advertise `l4-3gb`, or use a native `runc`
+fallback for untrusted code until a pinned gVisor release passes the CUDA smoke
+test. The dormant implementation uses a separate G6f NodePool, a disposable
+`emptyDir`, and no checkpointing so it can be revalidated without redesign.
 
 The create call returns while Kubernetes and Karpenter continue in the
 background. Poll `get_sandbox` until `ready` is `true`, use `run_python` or
 `run_command`, then stop it promptly to release the billable GPU node while
 preserving EBS and S3 data. GPU status responses expose the selected public
 type and memory but omit internal node selectors and instance types.
+
+Experimental instant request (staging validation only):
+
+```text
+Create GPU sandbox gpu-fast using l4-3gb with startup_class instant. Wait until
+it is ready and run nvidia-smi. I understand the workspace and process state are
+discarded when the sandbox stops or its Spot node is interrupted.
+```
 
 Example ChatGPT request:
 

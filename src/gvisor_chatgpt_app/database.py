@@ -5,7 +5,7 @@ import os
 import secrets
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 from botocore.exceptions import ClientError
 
@@ -17,6 +17,15 @@ class TenantDatabase:
     role_name: str
     secret_arn: str
     url: str
+
+
+@dataclass(frozen=True)
+class DatabaseGatewayAuth:
+    """Credential used only by trusted PgBouncer pods for auth_query."""
+
+    username: str
+    password: str
+    secret_arn: str
 
 
 def database_enabled() -> bool:
@@ -33,6 +42,11 @@ def database_identifiers(tenant_id: str) -> tuple[str, str]:
 def _secret_name(tenant_id: str) -> str:
     prefix = os.getenv("GVISOR_APP_DATABASE_SECRET_PREFIX", "gvisor/tenants").strip("/")
     return f"{prefix}/{tenant_id}/postgres"
+
+
+def _gateway_secret_name() -> str:
+    prefix = os.getenv("GVISOR_APP_DATABASE_SECRET_PREFIX", "gvisor/tenants").strip("/")
+    return f"{prefix}/_gateway/pgbouncer-auth"
 
 
 def _load_json_secret(client: Any, secret_id: str) -> dict[str, Any]:
@@ -79,6 +93,215 @@ def _tenant_secret(client: Any, tenant_id: str, database_name: str, role_name: s
             raise
         description = client.describe_secret(SecretId=name)
         return description["ARN"], _load_json_secret(client, name)
+
+
+def _gateway_secret(client: Any) -> DatabaseGatewayAuth:
+    """Get or create the single least-privilege PgBouncer lookup credential."""
+
+    name = _gateway_secret_name()
+    username = "gvisor_gateway_auth"
+    try:
+        description = client.describe_secret(SecretId=name)
+        payload = _load_json_secret(client, name)
+        if payload.get("username") != username or not payload.get("password"):
+            raise RuntimeError("database gateway authentication secret is malformed")
+        return DatabaseGatewayAuth(username, str(payload["password"]), description["ARN"])
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ResourceNotFoundException":
+            raise
+
+    payload = {
+        "username": username,
+        "password": secrets.token_urlsafe(48),
+        "version": 1,
+    }
+    arguments: dict[str, Any] = {
+        "Name": name,
+        "Description": "Restricted authentication-query credential for the shared PostgreSQL gateway",
+        "SecretString": json.dumps(payload, separators=(",", ":")),
+        "Tags": [
+            {"Key": "sandbox.gvisor.dev/purpose", "Value": "shared-postgres-gateway-auth"},
+        ],
+    }
+    kms_key_id = os.getenv("GVISOR_APP_DATABASE_SECRET_KMS_KEY_ID")
+    if kms_key_id:
+        arguments["KmsKeyId"] = kms_key_id
+    try:
+        created = client.create_secret(**arguments)
+        return DatabaseGatewayAuth(username, payload["password"], created["ARN"])
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ResourceExistsException":
+            raise
+        description = client.describe_secret(SecretId=name)
+        existing = _load_json_secret(client, name)
+        if existing.get("username") != username or not existing.get("password"):
+            raise RuntimeError("database gateway authentication secret is malformed") from exc
+        return DatabaseGatewayAuth(username, str(existing["password"]), description["ARN"])
+
+
+def ensure_database_gateway_auth(
+    database: TenantDatabase,
+    *,
+    secrets_client: Any | None = None,
+) -> DatabaseGatewayAuth:
+    """Install the shared gateway's restricted auth_query path for one tenant.
+
+    The tenant password is kept in a protected table in that tenant's database.
+    Only a SECURITY DEFINER function, executable by the shared lookup role, can
+    return it, and only when the certificate-bound role name matches the single
+    row.  Tenant roles cannot read the table or execute the function.
+    """
+
+    import boto3
+    import psycopg
+    from psycopg import sql
+
+    expected_database, expected_role = database_identifiers(database.tenant_id)
+    if database.database_name != expected_database or database.role_name != expected_role:
+        raise RuntimeError("tenant database identity does not match its internal tenant ID")
+    parsed = urlsplit(database.url)
+    tenant_password = unquote(parsed.password or "")
+    if not tenant_password:
+        raise RuntimeError("tenant database credential is unavailable to the trusted controller")
+
+    client = secrets_client or boto3.client("secretsmanager", region_name=os.getenv("AWS_REGION", "us-east-1"))
+    gateway = _gateway_secret(client)
+    auth_connection_limit = int(os.getenv("GVISOR_APP_DATABASE_GATEWAY_AUTH_CONNECTION_LIMIT", "100"))
+    if not 10 <= auth_connection_limit <= 1000:
+        raise ValueError("database gateway auth connection limit must be between 10 and 1000")
+    admin_secret = _load_json_secret(client, os.environ["GVISOR_APP_DATABASE_ADMIN_SECRET_ARN"])
+    connection_options = {
+        "host": os.environ["GVISOR_APP_DATABASE_HOST"],
+        "port": int(os.getenv("GVISOR_APP_DATABASE_PORT", "5432")),
+        "user": admin_secret["username"],
+        "password": admin_secret["password"],
+        "sslmode": os.getenv("GVISOR_APP_DATABASE_SSLMODE", "require"),
+        "connect_timeout": int(os.getenv("GVISOR_APP_DATABASE_CONNECT_TIMEOUT", "10")),
+        "autocommit": True,
+    }
+
+    # Role membership and database CONNECT are cluster-wide operations.
+    with psycopg.connect(
+        **connection_options,
+        dbname=os.getenv("GVISOR_APP_DATABASE_ADMIN_DATABASE", "postgres"),
+    ) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_lock(hashtext('gvisor-shared-database-gateway'))")
+        cursor.execute(
+            """
+            SELECT r.rolcanlogin, r.rolinherit, r.rolsuper, r.rolcreatedb,
+                   r.rolcreaterole, r.rolreplication, r.rolbypassrls,
+                   EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid)
+            FROM pg_roles r
+            WHERE r.rolname = %s
+            """,
+            (gateway.username,),
+        )
+        existing_role = cursor.fetchone()
+        if existing_role is None:
+            cursor.execute(
+                sql.SQL(
+                    "CREATE ROLE {} LOGIN NOINHERIT NOCREATEDB NOCREATEROLE PASSWORD {}"
+                ).format(sql.Identifier(gateway.username), sql.Literal(gateway.password))
+            )
+        else:
+            # Aurora's rds_superuser is deliberately not a PostgreSQL superuser,
+            # so it cannot issue ALTER ROLE ... NOSUPERUSER/NOREPLICATION even
+            # when those flags are already false. Verify immutable dangerous
+            # attributes and memberships, then alter only attributes CREATEROLE
+            # administrators are permitted to manage.
+            if any(bool(value) for value in existing_role[2:]):
+                raise RuntimeError("database gateway authentication role has elevated privileges")
+            cursor.execute(
+                sql.SQL("ALTER ROLE {} WITH LOGIN NOINHERIT NOCREATEDB NOCREATEROLE PASSWORD {}").format(
+                    sql.Identifier(gateway.username), sql.Literal(gateway.password)
+                )
+            )
+        cursor.execute(
+            sql.SQL("ALTER ROLE {} SET statement_timeout = '5s'").format(sql.Identifier(gateway.username))
+        )
+        cursor.execute(
+            sql.SQL("ALTER ROLE {} CONNECTION LIMIT {}").format(
+                sql.Identifier(gateway.username), sql.Literal(auth_connection_limit)
+            )
+        )
+        cursor.execute(
+            sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                sql.Identifier(database.database_name), sql.Identifier(gateway.username)
+            )
+        )
+        cursor.execute("SELECT pg_advisory_unlock(hashtext('gvisor-shared-database-gateway'))")
+
+    # The gateway role can call exactly one function in each tenant database.
+    # It cannot SELECT the credential table, create objects, or assume roles.
+    with psycopg.connect(
+        **connection_options,
+        dbname=database.database_name,
+    ) as connection, connection.cursor() as cursor:
+        cursor.execute("CREATE SCHEMA IF NOT EXISTS gvisor_gateway")
+        cursor.execute("REVOKE ALL ON SCHEMA gvisor_gateway FROM PUBLIC")
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS gvisor_gateway.credentials (
+                role_name text PRIMARY KEY,
+                database_name text NOT NULL,
+                password text NOT NULL,
+                tenant_id text NOT NULL UNIQUE,
+                updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+                CHECK (role_name = database_name),
+                CHECK (role_name ~ '^tenant_[0-9a-f]{16,40}$')
+            )
+            """
+        )
+        cursor.execute("REVOKE ALL ON gvisor_gateway.credentials FROM PUBLIC")
+        cursor.execute(
+            sql.SQL("REVOKE ALL ON gvisor_gateway.credentials FROM {}").format(
+                sql.Identifier(gateway.username)
+            )
+        )
+        cursor.execute(
+            """
+            INSERT INTO gvisor_gateway.credentials
+                (role_name, database_name, password, tenant_id, updated_at)
+            VALUES (%s, %s, %s, %s, clock_timestamp())
+            ON CONFLICT (role_name) DO UPDATE SET
+                database_name = EXCLUDED.database_name,
+                password = EXCLUDED.password,
+                tenant_id = EXCLUDED.tenant_id,
+                updated_at = clock_timestamp()
+            """,
+            (database.role_name, database.database_name, tenant_password, database.tenant_id),
+        )
+        cursor.execute(
+            """
+            CREATE OR REPLACE FUNCTION gvisor_gateway.user_lookup(
+                i_username text, OUT uname text, OUT phash text
+            ) RETURNS record
+            LANGUAGE sql
+            SECURITY DEFINER
+            SET search_path = pg_catalog, pg_temp
+            AS $function$
+                SELECT role_name, password
+                FROM gvisor_gateway.credentials
+                WHERE role_name = i_username
+                  AND database_name = i_username
+                  AND role_name ~ '^tenant_[0-9a-f]{16,40}$'
+            $function$
+            """
+        )
+        cursor.execute(
+            "REVOKE ALL ON FUNCTION gvisor_gateway.user_lookup(text) FROM PUBLIC"
+        )
+        cursor.execute(
+            sql.SQL("GRANT USAGE ON SCHEMA gvisor_gateway TO {}").format(
+                sql.Identifier(gateway.username)
+            )
+        )
+        cursor.execute(
+            sql.SQL("GRANT EXECUTE ON FUNCTION gvisor_gateway.user_lookup(text) TO {}").format(
+                sql.Identifier(gateway.username)
+            )
+        )
+    return gateway
 
 
 def _connection_url(host: str, port: int, database_name: str, username: str, password: str) -> str:

@@ -50,6 +50,7 @@ gvisor-sandbox = "gvisor_sandbox.cli:main"
 gvisor-chatgpt-app = "gvisor_chatgpt_app.server:main"
 gvisor-automation-worker = "gvisor_chatgpt_app.automation_worker:main"
 gvisor-checkpoint-controller = "gvisor_checkpoint.controller:main"
+gvisor-migrate-shared-database-gateway = "gvisor_chatgpt_app.database_gateway_migration:main"
 
 [project.urls]
 Homepage = "https://github.com/vizpageai/aws-gvisor-sandbox"

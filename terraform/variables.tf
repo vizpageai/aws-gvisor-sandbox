@@ -301,6 +301,37 @@ variable "gpu_max_size" {
   default     = 3
 }
 
+variable "enable_g6f_instant_gpu" {
+  description = "Experimental: create the G6f fractional L4 pool. Keep disabled until gVisor nvproxy passes CUDA initialization on AWS GRID vGPU."
+  type        = bool
+  default     = false
+}
+
+variable "g6f_instant_gpu_instance_types" {
+  description = "Private EC2 choices providing the public 3 GiB fractional L4 capability."
+  type        = list(string)
+  default     = ["g6f.large", "g6f.xlarge"]
+
+  validation {
+    condition = (
+      length(var.g6f_instant_gpu_instance_types) > 0 &&
+      alltrue([for instance_type in var.g6f_instant_gpu_instance_types : contains(["g6f.large", "g6f.xlarge"], instance_type)])
+    )
+    error_message = "g6f_instant_gpu_instance_types may contain only g6f.large and g6f.xlarge, which expose the 3 GiB profile."
+  }
+}
+
+variable "g6f_instant_gpu_max_nodes" {
+  description = "Maximum concurrent G6f instant GPU nodes, including a replacement warm slot."
+  type        = number
+  default     = 3
+
+  validation {
+    condition     = var.g6f_instant_gpu_max_nodes >= 1 && var.g6f_instant_gpu_max_nodes <= 20
+    error_message = "g6f_instant_gpu_max_nodes must be between 1 and 20."
+  }
+}
+
 variable "gpu_spot_node_instance_types" {
   description = "Additional GPU types used by Karpenter to diversify Spot capacity and provide On-Demand fallback."
   type        = list(string)
@@ -485,8 +516,19 @@ variable "aurora_serverless_max_acu" {
   }
 }
 
+variable "aurora_serverless_auto_pause_seconds" {
+  description = "Idle seconds before a zero-minimum Aurora Serverless v2 instance pauses. Used only when aurora_serverless_min_acu is zero."
+  type        = number
+  default     = 300
+
+  validation {
+    condition     = var.aurora_serverless_auto_pause_seconds >= 300 && var.aurora_serverless_auto_pause_seconds <= 86400
+    error_message = "aurora_serverless_auto_pause_seconds must be between 300 and 86400."
+  }
+}
+
 variable "aurora_serverless_reader_count" {
-  description = "Cross-AZ Aurora Serverless v2 readers used as failover targets. Use one or more for production."
+  description = "Cross-AZ Aurora Serverless v2 readers used as failover targets. Set to zero for a cost-optimized service that accepts instance-recreation time during writer failure."
   type        = number
   default     = 1
 

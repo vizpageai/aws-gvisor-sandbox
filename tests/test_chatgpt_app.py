@@ -346,7 +346,7 @@ class ChatGptAppTests(unittest.TestCase):
         self.assertIsNot(first, third)
         server._platform_for_namespace.cache_clear()
 
-    def test_tenant_policy_allows_only_own_trusted_database_gateway(self) -> None:
+    def test_tenant_policy_allows_only_shared_trusted_database_gateway(self) -> None:
         core = MagicMock()
         apps = MagicMock()
         apps.list_namespaced_deployment.return_value.items = []
@@ -393,12 +393,19 @@ class ChatGptAppTests(unittest.TestCase):
 
         policy = networking.create_namespaced_network_policy.call_args.args[1]
         database_rule = policy.spec.egress[-1]
-        peer = database_rule.to[0]
+        peer, legacy_peer = database_rule.to
         self.assertEqual(
             peer.namespace_selector.match_labels["kubernetes.io/metadata.name"],
             "gvisor-database-gateway",
         )
-        self.assertEqual(peer.pod_selector.match_labels["gvisor-sandbox/tenant"], "a" * 24)
+        self.assertEqual(
+            peer.pod_selector.match_labels,
+            {
+                "sandbox.gvisor.dev/database-gateway": "true",
+                "sandbox.gvisor.dev/gateway-scope": "shared",
+            },
+        )
+        self.assertEqual(legacy_peer.pod_selector.match_labels["gvisor-sandbox/tenant"], "a" * 24)
         self.assertEqual(database_rule.ports[0].port, 5432)
         core.delete_namespaced_secret.assert_called_once_with(
             "tenant-postgres", f"tenant-{'a' * 24}"
@@ -553,7 +560,9 @@ class ChatGptAppTests(unittest.TestCase):
 
         self.assertEqual(profiles["l4-24gb"].memory_gb, 24)
         self.assertEqual(profiles["l4-24gb"].gpu_fraction, "1")
-        self.assertNotIn("l4-3gb", profiles)
+        self.assertEqual(profiles["l4-3gb"].memory_gb, 3)
+        self.assertEqual(profiles["l4-3gb"].gpu_fraction, "1/8")
+        self.assertEqual(profiles["l4-3gb"].selector_value, "g6f")
         self.assertNotIn("l4-6gb", profiles)
         self.assertNotIn("l4-12gb", profiles)
         self.assertEqual(profiles["blackwell-32gb"].memory_gb, 32)
@@ -1138,7 +1147,9 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
 
         catalog_by_type = {item["type"]: item for item in catalog[1]["gpu_types"]}
         self.assertTrue(catalog_by_type["l4-24gb"]["available"])
-        self.assertNotIn("l4-3gb", catalog_by_type)
+        self.assertTrue(catalog_by_type["l4-3gb"]["available"])
+        self.assertEqual(catalog_by_type["l4-3gb"]["memory_gb"], 3)
+        self.assertEqual(catalog_by_type["l4-3gb"]["gpu_fraction"], "1/8")
         self.assertNotIn("l4-6gb", catalog_by_type)
         self.assertNotIn("l4-12gb", catalog_by_type)
         self.assertNotIn("instance", str(catalog[1]))
@@ -1192,7 +1203,7 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spec.gpu.node_selector, {"karpenter.k8s.aws/instance-family": "g7e"})
         self.assertEqual(spec.env["SANDBOX_GPU_MEMORY_GB"], "96")
 
-    async def test_gpu_sandbox_rejects_removed_fractional_vgpu_type(self) -> None:
+    async def test_gpu_sandbox_rejects_unsupported_fractional_vgpu_type(self) -> None:
         token = AccessToken(
             token="secret",
             client_id="chatgpt",
@@ -1215,6 +1226,83 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
             app = server.create_app()
             with self.assertRaisesRegex(ToolError, "Input should be.*l4-24gb"):
                 await app.call_tool("create_gpu_sandbox", {"sandbox": "gpu-test", "gpu_type": "l4-6gb"})
+
+    async def test_instant_g6f_gpu_is_disposable_and_skips_ebs(self) -> None:
+        platform = MagicMock()
+        platform.create.return_value.status.return_value = self._status()
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_GPU_ENABLED": "true",
+                },
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_platform", return_value=platform),
+            patch.object(server, "_ensure_tenant_resources", return_value={}),
+            patch.object(server, "_ensure_user_storage") as ensure_storage,
+        ):
+            app = server.create_app()
+            await app.call_tool(
+                "create_gpu_sandbox",
+                {
+                    "sandbox": "gpu-fast",
+                    "gpu_type": "l4-3gb",
+                    "startup_class": "instant",
+                    "workspace_size_gib": 4,
+                },
+            )
+
+        spec = platform.create.call_args.args[1]
+        self.assertIsNone(spec.ebs)
+        self.assertEqual(spec.gpu.type, "l4-3gb")
+        self.assertEqual(
+            spec.gpu.node_selector,
+            {"karpenter.k8s.aws/instance-family": "g6f"},
+        )
+        self.assertEqual(spec.resources.cpu, "1")
+        self.assertEqual(spec.resources.memory, "4Gi")
+        self.assertEqual(spec.labels["gvisor-sandbox/startup-class"], "instant")
+        self.assertEqual(spec.labels["gvisor-sandbox/storage"], "disposable")
+        self.assertEqual(spec.env["SANDBOX_GPU_MEMORY_GB"], "3")
+        ensure_storage.assert_not_called()
+
+    async def test_fractional_g6f_gpu_rejects_durable_storage(self) -> None:
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_GPU_ENABLED": "true",
+                },
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+        ):
+            app = server.create_app()
+            with self.assertRaisesRegex(ToolError, "startup_class=instant"):
+                await app.call_tool(
+                    "create_gpu_sandbox",
+                    {"sandbox": "gpu-test", "gpu_type": "l4-3gb"},
+                )
 
     async def test_chatgpt_can_write_sign_and_publish_s3_site(self) -> None:
         token = AccessToken(

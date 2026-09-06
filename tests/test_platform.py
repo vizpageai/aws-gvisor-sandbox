@@ -190,6 +190,29 @@ class PlatformResourceTests(unittest.TestCase):
         self.assertEqual(deployment.spec.replicas, 0)
         self.assertNotIn("karpenter.sh/do-not-disrupt", deployment.metadata.annotations)
 
+    def test_instant_gpu_does_not_mount_checkpoint_helper(self) -> None:
+        self.platform.checkpoint_restore_enabled = True
+        spec = SandboxSpec(
+            image="gpu@sha256:test",
+            gpu=GPU(
+                type="l4-3gb",
+                count=1,
+                node_selector={"karpenter.k8s.aws/instance-family": "g6f"},
+            ),
+            ephemeral_workspace=EphemeralWorkspace(size_gib=4),
+        )
+
+        pod = self.platform._disposable_pod("instant-gpu", spec)
+
+        self.assertEqual(pod.spec.runtime_class_name, "gvisor-nvproxy")
+        self.assertFalse(
+            any(volume.name == "gvisor-checkpoint-tools" for volume in pod.spec.volumes)
+        )
+        self.assertNotIn(
+            "dev.gvisor.internal.cuda-checkpoint-path",
+            pod.metadata.annotations,
+        )
+
     def test_tenant_warm_pool_has_no_session_environment(self) -> None:
         core = MagicMock()
         core.list_namespaced_pod.return_value.items = []
@@ -210,6 +233,88 @@ class PlatformResourceTests(unittest.TestCase):
         self.assertNotIn("SANDBOX_STORAGE_TOKEN", env)
         self.assertEqual(env["SANDBOX_WARM_POOL_IDLE_SECONDS"], "900")
         self.assertEqual(pod.spec.restart_policy, "Never")
+
+    def test_warm_pool_prunes_surplus_with_claim_safe_precondition(self) -> None:
+        spec = SandboxSpec(
+            image="python@sha256:test",
+            ephemeral_workspace=EphemeralWorkspace(),
+        )
+        def warm(name: str, created: str, version: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                metadata=SimpleNamespace(
+                    name=name,
+                    creation_timestamp=created,
+                    deletion_timestamp=None,
+                    resource_version=version,
+                ),
+                status=SimpleNamespace(phase="Running"),
+            )
+
+        retained = warm("warm-oldest", "2026-09-01T00:00:00Z", "7")
+        surplus = warm("warm-surplus", "2026-09-01T00:01:00Z", "8")
+        core = MagicMock()
+        core.list_namespaced_pod.return_value.items = [surplus, retained]
+        with patch.object(self.platform, "_core_api", return_value=core):
+            slots = self.platform.ensure_disposable_pool(spec, count=1)
+
+        self.assertEqual(slots, ["warm-oldest"])
+        core.create_namespaced_pod.assert_not_called()
+        core.delete_namespaced_pod.assert_called_once_with(
+            "warm-surplus",
+            "sandboxes",
+            body={
+                "gracePeriodSeconds": 0,
+                "preconditions": {"resourceVersion": "8"},
+            },
+        )
+
+    def test_warm_pool_converges_cross_replica_creation_race(self) -> None:
+        spec = SandboxSpec(
+            image="python@sha256:test",
+            ephemeral_workspace=EphemeralWorkspace(),
+        )
+        key = self.platform.disposable_pool_key(spec)
+        retained = SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="warm-rival",
+                creation_timestamp="2026-09-01T00:00:00Z",
+                deletion_timestamp=None,
+                resource_version="10",
+            ),
+            status=SimpleNamespace(phase="Running"),
+        )
+        created = SimpleNamespace(
+            metadata=SimpleNamespace(
+                name=f"warm-{key[:8]}-00000000",
+                creation_timestamp="2026-09-01T00:00:01Z",
+                deletion_timestamp=None,
+                resource_version="11",
+            ),
+            status=SimpleNamespace(phase="Pending"),
+        )
+        core = MagicMock()
+        core.list_namespaced_pod.side_effect = [
+            SimpleNamespace(items=[]),
+            SimpleNamespace(items=[created, retained]),
+        ]
+        fake_uuid = SimpleNamespace(hex="00000000ffffffff")
+        with (
+            patch.object(self.platform, "_core_api", return_value=core),
+            patch("gvisor_sandbox.platform.uuid.uuid4", return_value=fake_uuid),
+        ):
+            slots = self.platform.ensure_disposable_pool(spec, count=1)
+
+        self.assertEqual(slots, ["warm-rival"])
+        pod = core.create_namespaced_pod.call_args.args[1]
+        self.assertEqual(pod.metadata.name, created.metadata.name)
+        core.delete_namespaced_pod.assert_called_once_with(
+            created.metadata.name,
+            "sandboxes",
+            body={
+                "gracePeriodSeconds": 0,
+                "preconditions": {"resourceVersion": "11"},
+            },
+        )
 
     def test_claim_warm_pod_atomically_relabels_activates_and_records(self) -> None:
         spec = SandboxSpec(
@@ -272,7 +377,7 @@ class PlatformResourceTests(unittest.TestCase):
         self.assertNotIn("gvisor-sandbox/owner", pod.metadata.labels)
         self.assertNotIn("gvisor-sandbox/tenant", pod.metadata.labels)
         self.assertEqual(pod.metadata.labels["sandbox.platform/neutral-pool"], "true")
-        self.assertEqual(pod.metadata.annotations["karpenter.sh/do-not-disrupt"], "true")
+        self.assertNotIn("karpenter.sh/do-not-disrupt", pod.metadata.annotations or {})
         env = {item.name: item.value for item in pod.spec.containers[0].env}
         self.assertNotIn("SANDBOX_STORAGE_TOKEN", env)
         proxy = next(item for item in pod.spec.containers if item.name == "database-sidecar")
