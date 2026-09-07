@@ -36,6 +36,7 @@ from gvisor_sandbox import (
     EphemeralWorkspace,
     SandboxPlatform,
     SandboxSpec,
+    SecurityProfile,
 )
 
 from .control_plane import (
@@ -830,6 +831,7 @@ def _instant_gpu_sandbox_spec(
     *,
     profile: GPUProfile,
     image: str,
+    security_profile: Literal["restricted", "developer"],
     workspace_size_gib: int,
     dynamic_database_proxy: bool = False,
 ) -> SandboxSpec:
@@ -839,6 +841,7 @@ def _instant_gpu_sandbox_spec(
         raise ValueError("instant GPU sandboxes currently support only l4-3gb")
     return SandboxSpec(
         image=_allowed_gpu_image(image),
+        security_profile=security_profile,
         gpu=GPU(
             type=profile.type,
             count=1,
@@ -855,6 +858,10 @@ def _instant_gpu_sandbox_spec(
             "SANDBOX_GPU_MODEL": profile.model,
             "SANDBOX_GPU_MEMORY_GB": str(profile.memory_gb),
             "SANDBOX_GPU_FRACTION": profile.gpu_fraction,
+            # G6f vGPU initialization maps device memory through an RM ioctl
+            # guarded by gVisor's graphics capability. This is intentionally
+            # scoped to the disposable fractional-GPU profile.
+            "NVIDIA_DRIVER_CAPABILITIES": "compute,utility,graphics",
         },
         database_proxy=_database_proxy(record, dynamic=dynamic_database_proxy),
         ephemeral_workspace=_instant_workspace(workspace_size_gib),
@@ -945,7 +952,12 @@ def _neutral_pool_spec(spec: SandboxSpec) -> SandboxSpec:
 
 def _replenish_neutral_pool(platform: SandboxPlatform, spec: SandboxSpec) -> None:
     if spec.gpu is not None:
-        count = int(os.getenv("GVISOR_APP_INSTANT_GPU_POOL_SIZE", "1"))
+        count_env = (
+            "GVISOR_APP_INSTANT_GPU_DEVELOPER_POOL_SIZE"
+            if spec.security_profile == SecurityProfile.DEVELOPER
+            else "GVISOR_APP_INSTANT_GPU_POOL_SIZE"
+        )
+        count = int(os.getenv(count_env, "0" if spec.security_profile == SecurityProfile.DEVELOPER else "1"))
         idle_env = "GVISOR_APP_INSTANT_GPU_POOL_IDLE_SECONDS"
     else:
         count = int(os.getenv("GVISOR_APP_NEUTRAL_POOL_SIZE", "4"))
@@ -1015,31 +1027,32 @@ def _bootstrap_neutral_pool() -> None:
         and "l4-3gb" in _enabled_gpu_profiles()
     ):
         profile = _gpu_profile("l4-3gb")
-        spec = SandboxSpec(
-            image=_allowed_gpu_image(
-                os.getenv("GVISOR_APP_INSTANT_GPU_IMAGE", DEFAULT_GPU_IMAGE)
-            ),
-            gpu=GPU(
-                type=profile.type,
-                count=1,
-                node_selector={profile.selector_key: profile.selector_value},
-            ),
-            security_profile="restricted",
-            resources=ComputeResources(
-                cpu=os.getenv("GVISOR_APP_INSTANT_GPU_CPU_REQUEST", "1"),
-                memory=os.getenv("GVISOR_APP_INSTANT_GPU_MEMORY_REQUEST", "4Gi"),
-                ephemeral_storage="5Gi",
-            ),
-            database_proxy=proxy,
-            ephemeral_workspace=EphemeralWorkspace(size_gib=4),
-            labels={
-                "gvisor-sandbox/accelerator": "nvidia",
-                "gvisor-sandbox/gpu-type": profile.type,
-                "gvisor-sandbox/startup-class": "instant",
-                "gvisor-sandbox/storage": "disposable",
-            },
-        )
-        _replenish_neutral_pool(platform, spec)
+        for security_profile in ("restricted", "developer"):
+            spec = SandboxSpec(
+                image=_allowed_gpu_image(
+                    os.getenv("GVISOR_APP_INSTANT_GPU_IMAGE", DEFAULT_GPU_IMAGE)
+                ),
+                gpu=GPU(
+                    type=profile.type,
+                    count=1,
+                    node_selector={profile.selector_key: profile.selector_value},
+                ),
+                security_profile=security_profile,
+                resources=ComputeResources(
+                    cpu=os.getenv("GVISOR_APP_INSTANT_GPU_CPU_REQUEST", "1"),
+                    memory=os.getenv("GVISOR_APP_INSTANT_GPU_MEMORY_REQUEST", "4Gi"),
+                    ephemeral_storage="5Gi",
+                ),
+                database_proxy=proxy,
+                ephemeral_workspace=EphemeralWorkspace(size_gib=4),
+                labels={
+                    "gvisor-sandbox/accelerator": "nvidia",
+                    "gvisor-sandbox/gpu-type": profile.type,
+                    "gvisor-sandbox/startup-class": "instant",
+                    "gvisor-sandbox/storage": "disposable",
+                },
+            )
+            _replenish_neutral_pool(platform, spec)
 
 
 def _start_neutral_pool_reconciler() -> None:
@@ -2664,6 +2677,7 @@ def create_app() -> FastMCP:
         sandbox: str,
         gpu_type: GPUType = "t4-16gb",
         image: str = DEFAULT_GPU_IMAGE,
+        security_profile: Literal["restricted", "developer"] = "restricted",
         ebs_size_gib: int = 20,
         storage: str = "default",
         startup_class: Literal["durable", "instant"] = "durable",
@@ -2675,8 +2689,10 @@ def create_app() -> FastMCP:
         Call list_gpu_types first, then select gpu_type by public model and memory capability. This returns promptly
         because GPU capacity can take several minutes to schedule when the autoscaling GPU node group starts from
         zero. Poll get_sandbox until ready is true, then use run_python to verify torch.cuda or run_command with
-        nvidia-smi. l4-3gb requires startup_class=instant and uses a disposable warm G6f pool with no EBS,
-        checkpoint, automatic save, or restart after node loss. Spot is preferred with On-Demand fallback.
+        nvidia-smi. Use security_profile=developer when apt-get must install system packages; it adds only the
+        package-manager capability set inside gVisor. l4-3gb requires startup_class=instant and uses a disposable
+        warm G6f pool with no EBS, checkpoint, automatic save, or restart after node loss. Spot is preferred with
+        On-Demand fallback.
         """
         _require_scope(_write_scope())
         if os.getenv("GVISOR_APP_GPU_ENABLED", "false").lower() not in {"1", "true", "yes"}:
@@ -2705,6 +2721,7 @@ def create_app() -> FastMCP:
                     alias,
                     profile=profile,
                     image=image,
+                    security_profile=security_profile,
                     workspace_size_gib=workspace_size_gib,
                     dynamic_database_proxy=True,
                 )
@@ -2737,6 +2754,7 @@ def create_app() -> FastMCP:
                 alias,
                 profile=profile,
                 image=image,
+                security_profile=security_profile,
                 workspace_size_gib=workspace_size_gib,
             )
             handle = _platform().create(
@@ -2758,6 +2776,7 @@ def create_app() -> FastMCP:
             _assert_storage_available(volume)
         spec = SandboxSpec(
             image=_allowed_gpu_image(image),
+            security_profile=security_profile,
             gpu=GPU(
                 type=profile.type,
                 count=1,

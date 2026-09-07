@@ -105,9 +105,10 @@ spec:
     metadata:
       labels:
         runtime.gvisor.dev/enabled: "true"
-        sandbox.gvisor.dev/runtime-release: {{ .Values.gvisorRelease | quote }}
+        sandbox.gvisor.dev/runtime-release: {{ .Values.fractionalGvisorRelease | quote }}
         sandbox.gvisor.dev/gpu-profile: "l4-3gb"
-        # The GRID guest driver is installed by immutable node bootstrap.
+        # The GRID guest driver is installed in the immutable AMI, never in
+        # request-path node bootstrap.
         nvidia.com/gpu.deploy.driver: "false"
     spec:
       nodeClassRef:

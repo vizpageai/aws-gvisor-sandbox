@@ -1259,6 +1259,7 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
                     "sandbox": "gpu-fast",
                     "gpu_type": "l4-3gb",
                     "startup_class": "instant",
+                    "security_profile": "developer",
                     "workspace_size_gib": 4,
                 },
             )
@@ -1272,10 +1273,160 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(spec.resources.cpu, "1")
         self.assertEqual(spec.resources.memory, "4Gi")
+        self.assertEqual(spec.security_profile.value, "developer")
         self.assertEqual(spec.labels["gvisor-sandbox/startup-class"], "instant")
         self.assertEqual(spec.labels["gvisor-sandbox/storage"], "disposable")
         self.assertEqual(spec.env["SANDBOX_GPU_MEMORY_GB"], "3")
+        self.assertEqual(
+            spec.env["NVIDIA_DRIVER_CAPABILITIES"],
+            "compute,utility,graphics",
+        )
         ensure_storage.assert_not_called()
+
+    async def test_instant_g6f_gpu_has_tenant_database_s3_and_scheduler_identity(self) -> None:
+        platform = MagicMock()
+        platform.create.return_value.status.return_value = self._status()
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        tenant = "2" * 24
+        record = {
+            "tenant_id": tenant,
+            "namespace": f"tenant-{tenant}",
+            "database_status": "active",
+        }
+        proxy = MagicMock(name="tenant_database_proxy")
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_GPU_ENABLED": "true",
+                    "GVISOR_APP_S3_BUCKET": "artifacts",
+                    "GVISOR_APP_STORAGE_SIGNING_SECRET": "s" * 32,
+                },
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_tenant_record", return_value=record),
+            patch.object(server, "_platform", return_value=platform),
+            patch.object(server, "_ensure_tenant_resources", return_value=record),
+            patch.object(server, "_database_environment", return_value={"PGHOST": "127.0.0.1"}),
+            patch.object(server, "_database_proxy", return_value=proxy),
+        ):
+            app = server.create_app()
+            await app.call_tool(
+                "create_gpu_sandbox",
+                {
+                    "sandbox": "gpu-product",
+                    "gpu_type": "l4-3gb",
+                    "startup_class": "instant",
+                },
+            )
+
+        spec = platform.create.call_args.args[1]
+        self.assertIs(spec.database_proxy, proxy)
+        self.assertEqual(spec.env["PGHOST"], "127.0.0.1")
+        self.assertEqual(spec.env["SANDBOX_S3_BUCKET"], "artifacts")
+        self.assertIn(f"users/{tenant}/home", spec.env["SANDBOX_S3_URI"])
+        self.assertIn("SANDBOX_STORAGE_TOKEN", spec.env)
+        self.assertEqual(spec.labels["gvisor-sandbox/owner"], tenant)
+        # The virtual scheduler locates all sandbox types through this stable
+        # tenant-owned deployment identity; GPU sandboxes need no special API.
+        self.assertEqual(platform.create.call_args.args[0], f"cgpt-{tenant}-gpu-product")
+
+    def test_developer_gpu_pool_has_an_independent_configured_size(self) -> None:
+        platform = MagicMock()
+        spec = SandboxSpec(
+            gpu=GPU(type="l4-3gb"),
+            security_profile="developer",
+            ephemeral_workspace=EphemeralWorkspace(size_gib=4),
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {"GVISOR_APP_INSTANT_GPU_DEVELOPER_POOL_SIZE": "2"},
+                clear=True,
+            ),
+            patch.object(server.threading, "Thread") as thread,
+        ):
+            server._replenish_neutral_pool(platform, spec)
+            thread.call_args.kwargs["target"]()
+
+        platform.ensure_disposable_pool.assert_called_once()
+        pooled_spec = platform.ensure_disposable_pool.call_args.args[0]
+        self.assertEqual(pooled_spec.security_profile.value, "developer")
+        self.assertEqual(
+            pooled_spec.labels["gvisor-sandbox/startup-class"], "instant"
+        )
+        self.assertEqual(platform.ensure_disposable_pool.call_args.kwargs["count"], 2)
+        self.assertEqual(
+            platform.ensure_disposable_pool.call_args.kwargs["idle_seconds"], 900
+        )
+        self.assertTrue(
+            platform.ensure_disposable_pool.call_args.kwargs["tenant_neutral"]
+        )
+
+    async def test_developer_gpu_request_claims_only_developer_neutral_slot(self) -> None:
+        tenant_platform = MagicMock()
+        neutral_platform = MagicMock()
+        neutral_platform.claim_disposable.return_value.status.return_value = self._status()
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        record = {
+            "tenant_id": "2" * 24,
+            "namespace": "tenant-" + "2" * 24,
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_GPU_ENABLED": "true",
+                    "GVISOR_APP_NEUTRAL_POOL_ENABLED": "true",
+                    "GVISOR_APP_INSTANT_GPU_POOL_ENABLED": "true",
+                },
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_tenant_record", return_value=record),
+            patch.object(server, "_tenant_resources_are_current", return_value=True),
+            patch.object(server, "_platform", return_value=tenant_platform),
+            patch.object(server, "_neutral_platform", return_value=neutral_platform),
+            patch.object(server, "_ensure_tenant_resources") as ensure_resources,
+            patch.object(server, "_replenish_neutral_pool") as replenish,
+        ):
+            app = server.create_app()
+            await app.call_tool(
+                "create_gpu_sandbox",
+                {
+                    "sandbox": "gpu-dev-fast",
+                    "gpu_type": "l4-3gb",
+                    "startup_class": "instant",
+                    "security_profile": "developer",
+                },
+            )
+
+        ensure_resources.assert_not_called()
+        tenant_platform.create.assert_not_called()
+        neutral_platform.claim_disposable.assert_called_once()
+        claimed_spec = neutral_platform.claim_disposable.call_args.args[1]
+        self.assertEqual(claimed_spec.security_profile.value, "developer")
+        self.assertTrue(
+            neutral_platform.claim_disposable.call_args.kwargs["tenant_neutral"]
+        )
+        replenish.assert_called_once_with(neutral_platform, claimed_spec)
 
     async def test_fractional_g6f_gpu_rejects_durable_storage(self) -> None:
         token = AccessToken(

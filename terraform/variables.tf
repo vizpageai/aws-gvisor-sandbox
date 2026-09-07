@@ -195,13 +195,13 @@ variable "enable_checkpoint_restore" {
 }
 
 variable "checkpoint_restore_shim_s3_bucket" {
-  description = "Private S3 bucket containing the restore-capable containerd-shim-runsc-v1 artifact."
+  description = "Private S3 bucket containing checksum-pinned platform gVisor artifacts."
   type        = string
   default     = null
 
   validation {
-    condition     = !var.enable_checkpoint_restore || (var.checkpoint_restore_shim_s3_bucket != null && var.checkpoint_restore_shim_s3_bucket != "")
-    error_message = "checkpoint_restore_shim_s3_bucket is required when checkpoint restore is enabled."
+    condition     = !(var.enable_checkpoint_restore || var.enable_g6f_instant_gpu) || (var.checkpoint_restore_shim_s3_bucket != null && var.checkpoint_restore_shim_s3_bucket != "")
+    error_message = "checkpoint_restore_shim_s3_bucket is required when checkpoint restore or G6f instant GPU support is enabled."
   }
 }
 
@@ -302,7 +302,7 @@ variable "gpu_max_size" {
 }
 
 variable "enable_g6f_instant_gpu" {
-  description = "Experimental: create the G6f fractional L4 pool. Keep disabled until gVisor nvproxy passes CUDA initialization on AWS GRID vGPU."
+  description = "Create the pre-baked G6f fractional L4 instant pool after gVisor nvproxy CUDA validation on the pinned AWS GRID driver."
   type        = bool
   default     = false
 }
@@ -329,6 +329,42 @@ variable "g6f_instant_gpu_max_nodes" {
   validation {
     condition     = var.g6f_instant_gpu_max_nodes >= 1 && var.g6f_instant_gpu_max_nodes <= 20
     error_message = "g6f_instant_gpu_max_nodes must be between 1 and 20."
+  }
+}
+
+variable "g6f_prebaked_ami_id" {
+  description = "Immutable, pre-baked G6f node AMI containing the pinned GRID driver, gVisor nvproxy bundle, containerd, and warm sandbox images. Required when instant G6f is enabled so nodes never install drivers during boot."
+  type        = string
+  default     = null
+
+  validation {
+    condition = (
+      !var.enable_g6f_instant_gpu ||
+      (var.g6f_prebaked_ami_id != null && can(regex("^ami-[0-9a-f]{8,17}$", var.g6f_prebaked_ami_id)))
+    )
+    error_message = "g6f_prebaked_ami_id must be a valid AMI ID when G6f instant GPU support is enabled. Build it with scripts/build-g6f-ami.ps1 before applying Terraform."
+  }
+}
+
+variable "g6f_nvproxy_bundle_s3_key" {
+  description = "Exact private S3 object key for the complete reviewed G6f vGPU-capable gVisor release archive."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = !var.enable_g6f_instant_gpu || (var.g6f_nvproxy_bundle_s3_key != null && startswith(var.g6f_nvproxy_bundle_s3_key, "platform/gvisor/"))
+    error_message = "g6f_nvproxy_bundle_s3_key must use the platform/gvisor/ prefix when G6f instant GPU support is enabled."
+  }
+}
+
+variable "g6f_nvproxy_bundle_sha256" {
+  description = "SHA-256 of the complete reviewed G6f vGPU-capable gVisor release archive."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = !var.enable_g6f_instant_gpu || (var.g6f_nvproxy_bundle_sha256 != null && can(regex("^[0-9a-f]{64}$", var.g6f_nvproxy_bundle_sha256)))
+    error_message = "g6f_nvproxy_bundle_sha256 must be a lowercase SHA-256 when G6f instant GPU support is enabled."
   }
 }
 

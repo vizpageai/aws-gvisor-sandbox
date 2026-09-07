@@ -1,0 +1,178 @@
+diff --git a/pkg/abi/nvgpu/classes.go b/pkg/abi/nvgpu/classes.go
+index 579f0b9..4aaf557 100644
+--- a/pkg/abi/nvgpu/classes.go
++++ b/pkg/abi/nvgpu/classes.go
+@@ -86,6 +86,7 @@ const (
+ 	GF100_SUBDEVICE_MASTER           = 0x000090e6
+ 	FERMI_VASPACE_A                  = 0x000090f1
+ 	KEPLER_CHANNEL_GROUP_A           = 0x0000a06c
++	KEPLER_DEVICE_VGPU               = 0x0000a080
+ 	NVENC_SW_SESSION                 = 0x0000a0bc
+ 	KEPLER_INLINE_TO_MEMORY_B        = 0x0000a140
+ 	NVB8B0_VIDEO_DECODER             = 0x0000b8b0
+diff --git a/pkg/abi/nvgpu/ctrl.go b/pkg/abi/nvgpu/ctrl.go
+index fc07881..6b6600f 100644
+--- a/pkg/abi/nvgpu/ctrl.go
++++ b/pkg/abi/nvgpu/ctrl.go
+@@ -791,6 +791,35 @@ const (
+ 	NV2080_CTRL_CMD_OS_UNIX_VIDMEM_PERSISTENCE_STATUS = 0x20803d07
+ )
+ 
++// From src/common/sdk/nvidia/inc/ctrl/ctrla080.h.
++const (
++	NVA080_CTRL_CMD_VGPU_GET_CONFIG = 0xa0800301
++)
++
++// NVA080_CTRL_VGPU_GET_CONFIG_PARAMS is returned by
++// NVA080_CTRL_CMD_VGPU_GET_CONFIG. DebugBuffer is a host kernel pointer in the
++// NVIDIA driver and must never be copied to the sandbox.
++//
++// +marshal
++type NVA080_CTRL_VGPU_GET_CONFIG_PARAMS struct {
++	_                          structs.HostLayout
++	FrameRateLimiter           uint32
++	SwVSyncEnabled             uint32
++	CudaEnabled                uint32
++	PluginPteBlitEnabled       uint32
++	DisableWddm1xPreemption    uint32
++	DebugBufferSize            uint32
++	DebugBuffer                P64
++	GuestFbOffset              uint64
++	MappableCpuHostAperture    uint64
++	LinuxInterruptOptimization uint32
++	VgpuDeviceCapsBits         uint32
++	MaxPixels                  uint32
++	UvmEnabledFeatures         uint32
++	EnableKmdSysmemScratch     uint8
++	_                          [7]byte
++}
++
+ // From src/common/sdk/nvidia/inc/ctrl/ctrl503c.h:
+ const (
+ 	NV503C_CTRL_CMD_REGISTER_VA_SPACE = 0x503c0102
+diff --git a/pkg/sentry/devices/nvproxy/frontend.go b/pkg/sentry/devices/nvproxy/frontend.go
+index 3dda8ec..ec00f06 100644
+--- a/pkg/sentry/devices/nvproxy/frontend.go
++++ b/pkg/sentry/devices/nvproxy/frontend.go
+@@ -963,6 +963,38 @@ func rmControlSimple(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETER
+ 	return n, nil
+ }
+ 
++// scrubVgpuConfigHostPointer removes fields that contain host-only state. The
++// NVIDIA GRID driver returns its kernel debug-buffer pointer in this otherwise
++// flat structure. Passing that address to an untrusted sandbox would disclose
++// kernel address-space information and could make a later control unsafe.
++func scrubVgpuConfigHostPointer(ctrlParams *nvgpu.NVA080_CTRL_VGPU_GET_CONFIG_PARAMS) {
++	ctrlParams.DebugBufferSize = 0
++	ctrlParams.DebugBuffer = 0
++}
++
++func ctrlVgpuGetConfig(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS) (uintptr, error) {
++	var ctrlParams nvgpu.NVA080_CTRL_VGPU_GET_CONFIG_PARAMS
++	if ctrlParams.SizeBytes() != int(ioctlParams.ParamsSize) || ioctlParams.Params == 0 {
++		return 0, linuxerr.EINVAL
++	}
++	if _, err := ctrlParams.CopyIn(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
++		return 0, err
++	}
++
++	// The command is output-only in the driver, but scrub before invocation as
++	// defense in depth and immediately after invocation before any copyout.
++	scrubVgpuConfigHostPointer(&ctrlParams)
++	n, err := rmControlInvoke(fi, ioctlParams, &ctrlParams)
++	scrubVgpuConfigHostPointer(&ctrlParams)
++	if err != nil {
++		return n, err
++	}
++	if _, err := ctrlParams.CopyOut(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
++		return n, err
++	}
++	return n, nil
++}
++
+ func ctrlHasFrontendFD[Params any, PtrParams hasFrontendFDPtr[Params]](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS) (uintptr, error) {
+ 	var ctrlParamsValue Params
+ 	ctrlParams := PtrParams(&ctrlParamsValue)
+diff --git a/pkg/sentry/devices/nvproxy/nvproxy_test.go b/pkg/sentry/devices/nvproxy/nvproxy_test.go
+index b96bb61..6ba3d41 100644
+--- a/pkg/sentry/devices/nvproxy/nvproxy_test.go
++++ b/pkg/sentry/devices/nvproxy/nvproxy_test.go
+@@ -32,6 +32,42 @@ func TestInit(t *testing.T) {
+ 	}
+ }
+ 
++func TestVgpuConfigHostPointerScrubbed(t *testing.T) {
++	params := nvgpu.NVA080_CTRL_VGPU_GET_CONFIG_PARAMS{
++		DebugBufferSize: 4096,
++		DebugBuffer:     nvgpu.P64(0xffff888012345678),
++		CudaEnabled:    1,
++	}
++	scrubVgpuConfigHostPointer(&params)
++	if params.DebugBufferSize != 0 || params.DebugBuffer != 0 {
++		t.Fatalf("host debug buffer was not scrubbed: size=%d pointer=%#x", params.DebugBufferSize, params.DebugBuffer)
++	}
++	if params.CudaEnabled != 1 {
++		t.Fatalf("scrub changed a public configuration field: cudaEnabled=%d", params.CudaEnabled)
++	}
++}
++
++func TestVgpuConfigParamsSize(t *testing.T) {
++	var params nvgpu.NVA080_CTRL_VGPU_GET_CONFIG_PARAMS
++	if got, want := params.SizeBytes(), 72; got != want {
++		t.Fatalf("NVA080_CTRL_VGPU_GET_CONFIG_PARAMS size=%d, want %d", got, want)
++	}
++}
++
++func TestVgpuABIRegistration(t *testing.T) {
++	Init()
++	_, _, controlCmds, allocClasses, ok := SupportedIoctlsNumbers(nvconf.NewDriverVersion(580, 159, 3))
++	if !ok {
++		t.Fatal("580.159.03 ABI is not registered")
++	}
++	if _, ok := controlCmds[nvgpu.NVA080_CTRL_CMD_VGPU_GET_CONFIG]; !ok {
++		t.Fatal("NVA080_CTRL_CMD_VGPU_GET_CONFIG is not registered for 580.159.03")
++	}
++	if _, ok := allocClasses[uint32(nvgpu.KEPLER_DEVICE_VGPU)]; !ok {
++		t.Fatal("KEPLER_DEVICE_VGPU is not registered for 580.159.03")
++	}
++}
++
+ // TestAllSupportedHashesPresent tests that all the supported versions in nvproxy have hash entries
+ // in this tool's map. If you're here because of failures run:
+ // `make sudo TARGETS=//tools/gpu:main ARGS="validate_checksum"`and fix mismatches.
+diff --git a/pkg/sentry/devices/nvproxy/version.go b/pkg/sentry/devices/nvproxy/version.go
+index 5e1b63c..718cee9 100644
+--- a/pkg/sentry/devices/nvproxy/version.go
++++ b/pkg/sentry/devices/nvproxy/version.go
+@@ -380,6 +380,7 @@ func Init() {
+ 					nvgpu.NV0000_CTRL_CMD_GPU_GET_ID_INFO:                                  ctrlHandler(ctrlGpuGetIDInfo, compUtil),
+ 					nvgpu.NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION:                         ctrlHandler(ctrlClientSystemGetBuildVersion, compUtil),
+ 					nvgpu.NV0080_CTRL_CMD_GPU_GET_CLASSLIST:                                ctrlHandler(ctrlGetNvU32List, compUtil),
++					nvgpu.NVA080_CTRL_CMD_VGPU_GET_CONFIG:                                  ctrlHandler(ctrlVgpuGetConfig, compUtil),
+ 					nvgpu.NV0080_CTRL_CMD_GR_GET_CAPS:                                      ctrlHandler(ctrlDevGetCaps, nvconf.CapGraphics),
+ 					nvgpu.NV0080_CTRL_CMD_GR_GET_CAPS_V2:                                   ctrlHandler(rmControlSimple, nvconf.CapGraphics|nvconf.CapVideo),
+ 					nvgpu.NV0080_CTRL_CMD_GR_SET_TPC_PARTITION_MODE:                        ctrlHandler(rmControlSimple, compUtil),
+@@ -422,6 +423,7 @@ func Init() {
+ 					nvgpu.NV_EVENT_BUFFER:            allocHandler(rmAllocEventBuffer, nvconf.CapProfiling),
+ 					nvgpu.NV01_MEMORY_VIRTUAL:        allocHandler(rmAllocMemoryVirtual, nvconf.CapGraphics|nvconf.CapVideo),
+ 					nvgpu.NV01_DEVICE_0:              allocHandler(rmAllocSimple[nvgpu.NV0080_ALLOC_PARAMETERS], compUtil),
++					nvgpu.KEPLER_DEVICE_VGPU:         allocHandler(rmAllocNoParams, compUtil),
+ 					nvgpu.NV_SEMAPHORE_SURFACE:       allocHandler(rmAllocSimple[nvgpu.NV_SEMAPHORE_SURFACE_ALLOC_PARAMETERS], nvconf.CapGraphics),
+ 					nvgpu.RM_USER_SHARED_DATA:        allocHandler(rmAllocSimple[nvgpu.NV00DE_ALLOC_PARAMETERS], compUtil),
+ 					nvgpu.NV_MEMORY_FABRIC:           allocHandler(rmAllocSimple[nvgpu.NV00F8_ALLOCATION_PARAMETERS], compUtil),
+@@ -708,6 +710,7 @@ func Init() {
+ 							nvgpu.NV0000_CTRL_CMD_GPU_GET_ID_INFO:                                  ioctlInfo("NV0000_CTRL_CMD_GPU_GET_ID_INFO", nvgpu.NV0000_CTRL_GPU_GET_ID_INFO_PARAMS{}),
+ 							nvgpu.NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION:                         ioctlInfo("NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION", nvgpu.NV0000_CTRL_SYSTEM_GET_BUILD_VERSION_PARAMS{}),
+ 							nvgpu.NV0080_CTRL_CMD_GPU_GET_CLASSLIST:                                ioctlInfoWithStructName("NV0080_CTRL_CMD_GPU_GET_CLASSLIST", nvgpu.RmapiParamNvU32List{}, "NV0080_CTRL_GPU_GET_CLASSLIST_PARAMS"),
++							nvgpu.NVA080_CTRL_CMD_VGPU_GET_CONFIG:                                  ioctlInfo("NVA080_CTRL_CMD_VGPU_GET_CONFIG", nvgpu.NVA080_CTRL_VGPU_GET_CONFIG_PARAMS{}),
+ 							nvgpu.NV0080_CTRL_CMD_GR_GET_CAPS:                                      ioctlInfoWithStructName("NV0080_CTRL_CMD_GR_GET_CAPS", nvgpu.NV0080_CTRL_GET_CAPS_PARAMS{}, "NV0080_CTRL_GR_GET_CAPS_PARAMS"),
+ 							nvgpu.NV0080_CTRL_CMD_GR_GET_CAPS_V2:                                   simpleIoctlInfo("NV0080_CTRL_CMD_GR_GET_CAPS_V2", "NV0080_CTRL_GR_GET_CAPS_V2_PARAMS"),
+ 							nvgpu.NV0080_CTRL_CMD_GR_SET_TPC_PARTITION_MODE:                        simpleIoctlInfo("NV0080_CTRL_CMD_GR_SET_TPC_PARTITION_MODE", "NV0080_CTRL_GR_TPC_PARTITION_MODE_PARAMS"),
+@@ -750,6 +753,7 @@ func Init() {
+ 							nvgpu.NV_EVENT_BUFFER:            ioctlInfo("NV_EVENT_BUFFER", nvgpu.NV_EVENT_BUFFER_ALLOC_PARAMETERS{}),
+ 							nvgpu.NV01_MEMORY_VIRTUAL:        ioctlInfo("NV01_MEMORY_VIRTUAL", nvgpu.NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS{}),
+ 							nvgpu.NV01_DEVICE_0:              ioctlInfo("NV01_DEVICE_0", nvgpu.NV0080_ALLOC_PARAMETERS{}),
++							nvgpu.KEPLER_DEVICE_VGPU:         simpleIoctlInfo("KEPLER_DEVICE_VGPU"),
+ 							nvgpu.NV_SEMAPHORE_SURFACE:       ioctlInfo("NV_SEMAPHORE_SURFACE", nvgpu.NV_SEMAPHORE_SURFACE_ALLOC_PARAMETERS{}),
+ 							nvgpu.RM_USER_SHARED_DATA:        ioctlInfo("RM_USER_SHARED_DATA", nvgpu.NV00DE_ALLOC_PARAMETERS{}),
+ 							nvgpu.NV_MEMORY_FABRIC:           ioctlInfo("NV_MEMORY_FABRIC", nvgpu.NV00F8_ALLOCATION_PARAMETERS{}),

@@ -42,7 +42,7 @@ spec:
   amiFamily: Custom
   role: {{ .Values.nodeRole | quote }}
   amiSelectorTerms:
-    - id: {{ .Values.amiID | quote }}
+    - id: {{ .Values.fractionalAmiID | quote }}
   subnetSelectorTerms:
 {{- range .Values.gpuSubnetIDs }}
     - id: {{ . | quote }}

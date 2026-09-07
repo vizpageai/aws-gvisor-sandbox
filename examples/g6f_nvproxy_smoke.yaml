@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: g6f-nvproxy-smoke
+  namespace: default
+  labels:
+    app: g6f-nvproxy-smoke
+spec:
+  runtimeClassName: gvisor-nvproxy
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  nodeSelector:
+    karpenter.k8s.aws/instance-family: g6f
+  tolerations:
+  - key: nvidia.com/gpu
+    operator: Exists
+    effect: NoSchedule
+  containers:
+  - name: smoke
+    image: nvcr.io/nvidia/gpu-operator@sha256:6584c36f153d18cfce284f7e5bc477887ce3c1ac566dc795bd80c9af6c6488f7
+    command:
+    - sh
+    - -c
+    - |
+      set -eu
+      nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
+      vectorAdd
+    env:
+    - name: NVIDIA_DRIVER_CAPABILITIES
+      value: compute,utility,graphics
+    resources:
+      requests:
+        cpu: "1"
+        memory: 4Gi
+        ephemeral-storage: 5Gi
+        nvidia.com/gpu: "1"
+      limits:
+        cpu: "1"
+        memory: 4Gi
+        ephemeral-storage: 5Gi
+        nvidia.com/gpu: "1"
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]

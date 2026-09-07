@@ -1,0 +1,51 @@
+#!/bin/bash
+set -euxo pipefail
+
+exec > >(tee /var/log/g6f-eks-node-bootstrap.log | logger -t g6f-eks-node-bootstrap -s 2>/dev/console) 2>&1
+
+# The AMI build is the only place allowed to install the licensed GRID driver,
+# gVisor, or containerd. Fail closed instead of silently falling back to the
+# multi-minute legacy bootstrap path.
+test -r /etc/gvisor/g6f-image.env
+. /etc/gvisor/g6f-image.env
+test "$${GRID_DRIVER_VERSION}" = "${expected_driver_version}"
+test "$${GVISOR_BUNDLE_SHA256}" = "${expected_bundle_sha256}"
+test -x /usr/local/bin/runsc
+test -x /usr/local/bin/containerd-shim-runsc-v1
+/usr/local/bin/runsc nvproxy list-supported-drivers | grep -Fx -- "${expected_driver_version}"
+modprobe nvidia
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader |
+  grep -F -- "${expected_driver_version}"
+
+/etc/eks/bootstrap.sh "${cluster_name}" \
+  --apiserver-endpoint "${cluster_endpoint}" \
+  --b64-cluster-ca "${cluster_ca}" \
+  --container-runtime containerd \
+  --kubelet-extra-args "--register-with-taints=karpenter.sh/unregistered:NoExecute"
+
+# bootstrap.sh regenerates the base containerd configuration. Reinstall the
+# runtime entry after bootstrap so kubelet cannot register a RuntimeClass that
+# containerd does not actually implement. The binaries and nvproxy policy are
+# still immutable AMI content; this only wires them into the generated CRI
+# configuration.
+test -s /etc/containerd/runsc-nvproxy.toml
+if ! grep -q 'runtimes.runsc-nvproxy' /etc/containerd/config.toml; then
+  cat >> /etc/containerd/config.toml <<'EOF'
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc-nvproxy]
+  runtime_type = "io.containerd.runsc.v1"
+  pod_annotations = ["dev.gvisor.internal.cpufeatures", "dev.gvisor.internal.restore.*", "dev.gvisor.internal.checkpoint.*"]
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc-nvproxy.options]
+    TypeUrl = "io.containerd.runsc.v1.options"
+    ConfigPath = "/etc/containerd/runsc-nvproxy.toml"
+EOF
+fi
+systemctl daemon-reload
+systemctl restart containerd
+containerd config dump | grep -q 'io.containerd.runsc.v1'
+if systemctl cat snap.kubelet-eks.daemon.service >/dev/null 2>&1; then
+  systemctl restart snap.kubelet-eks.daemon.service
+else
+  systemctl restart kubelet.service
+fi
+systemctl enable --now --no-block nvproxy-host-integration.service

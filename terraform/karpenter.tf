@@ -3,6 +3,9 @@ locals {
   # AWS publishes the licensed GRID guest driver for G6f. Pin both its object
   # version and digest; a mutable latest/ URL is not acceptable on GPU nodes.
   g6f_grid_driver = {
+    gvisor_version = "20260831.0"
+    # AWS supports G6f only through GRID 19.5. GRID 19.6 installs but is outside
+    # the documented G6f compatibility range and must not be used in production.
     version = "580.159.03"
     s3_uri  = "s3://ec2-linux-nvidia-drivers/grid-19.5/NVIDIA-Linux-x86_64-580.159.03-grid-aws.run"
     sha256  = "8ea16dc3c9034813a11bf52d8024f5466b48ab36cae6d91a7c95f8e77912e5dd"
@@ -83,9 +86,12 @@ resource "aws_iam_role_policy" "g6f_grid_driver" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
-      Effect   = "Allow"
-      Action   = ["s3:GetObject"]
-      Resource = "arn:aws:s3:::ec2-linux-nvidia-drivers/grid-19.5/NVIDIA-Linux-x86_64-580.159.03-grid-aws.run"
+      Effect = "Allow"
+      Action = ["s3:GetObject"]
+      Resource = [
+        replace(local.g6f_grid_driver.s3_uri, "s3://", "arn:aws:s3:::"),
+        "arn:aws:s3:::${var.checkpoint_restore_shim_s3_bucket}/${var.g6f_nvproxy_bundle_s3_key}",
+      ]
     }]
   })
 }
@@ -161,6 +167,7 @@ resource "helm_release" "karpenter_resources" {
     clusterName     = module.eks.cluster_name
     nodeRole        = module.karpenter[0].node_iam_role_name
     amiID           = data.aws_ami.ubuntu_eks.id
+    fractionalAmiID = var.g6f_prebaked_ami_id
     rootDeviceName  = data.aws_ami.ubuntu_eks.root_device_name
     subnetIDs       = module.vpc.private_subnets
     gpuSubnetIDs    = concat(module.vpc.private_subnets, aws_subnet.karpenter_gpu_overflow[*].id)
@@ -170,8 +177,9 @@ resource "helm_release" "karpenter_resources" {
     # its upstream release. Including the reviewed binary digest in the node
     # label prevents an old checkpoint from being restored by a different local
     # patch revision while still downloading the pinned upstream release below.
-    gvisorRelease  = var.enable_checkpoint_restore ? "${var.gvisor_release_version}-restore-${substr(sha256(join(":", [var.checkpoint_restore_shim_sha256, var.checkpoint_restore_runsc_sha256])), 0, 12)}" : var.gvisor_release_version
-    restoreEnabled = var.enable_checkpoint_restore
+    gvisorRelease           = var.enable_checkpoint_restore ? "${var.gvisor_release_version}-restore-${substr(sha256(join(":", [var.checkpoint_restore_shim_sha256, var.checkpoint_restore_runsc_sha256])), 0, 12)}" : var.gvisor_release_version
+    fractionalGvisorRelease = "${local.g6f_grid_driver.gvisor_version}-vgpu-${substr(var.g6f_nvproxy_bundle_sha256 != null ? var.g6f_nvproxy_bundle_sha256 : sha256("disabled"), 0, 12)}"
+    restoreEnabled          = var.enable_checkpoint_restore
     cpu = {
       instanceTypes = var.gvisor_node_instance_types
       maxNodes      = var.gvisor_max_size
@@ -197,6 +205,9 @@ resource "helm_release" "karpenter_resources" {
         restore_shim_sha256    = var.enable_checkpoint_restore ? var.checkpoint_restore_shim_sha256 : ""
         restore_runsc_s3_uri   = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_runsc_s3_key}" : ""
         restore_runsc_sha256   = var.enable_checkpoint_restore ? var.checkpoint_restore_runsc_sha256 : ""
+        custom_bundle_s3_uri   = ""
+        custom_bundle_sha256   = ""
+        nvproxy_capabilities   = "utility,compute"
         criu_bundle_s3_uri     = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_criu_bundle_s3_key}" : ""
         criu_bundle_sha256     = var.enable_checkpoint_restore ? var.checkpoint_criu_bundle_sha256 : ""
       })
@@ -221,30 +232,21 @@ resource "helm_release" "karpenter_resources" {
         restore_shim_sha256    = var.enable_checkpoint_restore ? var.checkpoint_restore_shim_sha256 : ""
         restore_runsc_s3_uri   = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_runsc_s3_key}" : ""
         restore_runsc_sha256   = var.enable_checkpoint_restore ? var.checkpoint_restore_runsc_sha256 : ""
+        custom_bundle_s3_uri   = ""
+        custom_bundle_sha256   = ""
+        nvproxy_capabilities   = "utility,compute"
         criu_bundle_s3_uri     = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_criu_bundle_s3_key}" : ""
         criu_bundle_sha256     = var.enable_checkpoint_restore ? var.checkpoint_criu_bundle_sha256 : ""
         gpu_driver_version     = var.gpu_driver_version
         grid_driver_s3_uri     = ""
         grid_driver_sha256     = ""
       })
-      fractionalUserData = templatefile("${path.module}/templates/ubuntu-node-user-data.sh.tftpl", {
-        cluster_name           = module.eks.cluster_name
-        cluster_endpoint       = module.eks.cluster_endpoint
-        cluster_ca             = module.eks.cluster_certificate_authority_data
-        gvisor_release_channel = var.gvisor_release_channel
-        gvisor_release_version = var.gvisor_release_version
-        containerd_version     = var.containerd_version
-        containerd_sha256      = var.containerd_amd64_sha256
-        # Instant G6f sandboxes are disposable and never checkpointed.
-        restore_shim_s3_uri  = ""
-        restore_shim_sha256  = ""
-        restore_runsc_s3_uri = ""
-        restore_runsc_sha256 = ""
-        criu_bundle_s3_uri   = ""
-        criu_bundle_sha256   = ""
-        gpu_driver_version   = local.g6f_grid_driver.version
-        grid_driver_s3_uri   = local.g6f_grid_driver.s3_uri
-        grid_driver_sha256   = local.g6f_grid_driver.sha256
+      fractionalUserData = templatefile("${path.module}/templates/g6f-node-user-data.sh.tftpl", {
+        cluster_name            = module.eks.cluster_name
+        cluster_endpoint        = module.eks.cluster_endpoint
+        cluster_ca              = module.eks.cluster_certificate_authority_data
+        expected_driver_version = local.g6f_grid_driver.version
+        expected_bundle_sha256  = var.g6f_nvproxy_bundle_sha256
       })
     }
   })]

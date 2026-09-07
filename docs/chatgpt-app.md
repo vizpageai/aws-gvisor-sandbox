@@ -274,13 +274,33 @@ Availability Zones, Spot, and On-Demand capacity. Requestable classes are T4
 32 GB, and RTX PRO 6000 Blackwell 96 GB. Only the single-GPU G7 and G7e sizes
 are admitted to the full-GPU NodePool.
 
-The `l4-3gb` capability is experimental and disabled in production. AWS G6f
-works with its native container runtime, but live validation found that the AWS
-GRID vGPU currently fails CUDA initialization through gVisor nvproxy. Do not
-enable `enable_g6f_instant_gpu`, advertise `l4-3gb`, or use a native `runc`
-fallback for untrusted code until a pinned gVisor release passes the CUDA smoke
-test. The dormant implementation uses a separate G6f NodePool, a disposable
+The `l4-3gb` capability uses AWS G6f with GRID 19.5 and the reviewed patched
+gVisor `release-20260831.0` bundle described below. Live validation runs
+NVIDIA's `vectorAdd` sample through `gvisor-nvproxy` on an L4-3Q slice. Never
+use a native `runc` fallback for untrusted code. The implementation uses a
+separate G6f NodePool, a disposable
 `emptyDir`, and no checkpointing so it can be revalidated without redesign.
+
+G6f nodes must use a pre-baked AMI. Run `scripts/build-g6f-ami.ps1` with the
+pinned gVisor bundle, containerd digest, subnet, node instance profile, and
+the digest-pinned GPU/database images. Set the resulting AMI ID as
+`g6f_prebaked_ami_id` before enabling the pool. Terraform rejects an enabled
+G6f pool without this AMI: installing kernel headers, GRID, gVisor, and the
+9.6 GB CUDA image while a user waits adds minutes and makes Spot bootstrap
+unreliable. Node user data now only verifies the immutable image, loads the
+driver, joins EKS, and starts the host-integration service; it never installs
+packages or reboots.
+
+The MCP service maintains separate tenant-neutral `restricted` and `developer`
+G6f warm Pods when `GVISOR_APP_INSTANT_GPU_DEVELOPER_POOL_SIZE` is nonzero. The
+profiles cannot share a slot because Linux capabilities are immutable Pod
+security context. A claim
+atomically adds the authenticated tenant identity, tenant-scoped S3 gateway
+token/endpoints, and passwordless mTLS database sidecar before activation.
+The normal virtual scheduler/controller addresses the claimed GPU sandbox by
+the same stable sandbox name used by CPU sandboxes. Users receive no AWS,
+database, or Kubernetes credentials. Increase the pool size only after
+measuring utilization because every ready slot consumes a billable G6f GPU.
 
 The create call returns while Kubernetes and Karpenter continue in the
 background. Poll `get_sandbox` until `ready` is `true`, use `run_python` or
@@ -291,10 +311,21 @@ type and memory but omit internal node selectors and instance types.
 Experimental instant request (staging validation only):
 
 ```text
-Create GPU sandbox gpu-fast using l4-3gb with startup_class instant. Wait until
-it is ready and run nvidia-smi. I understand the workspace and process state are
-discarded when the sandbox stops or its Spot node is interrupted.
+Create GPU sandbox gpu-fast using l4-3gb, startup_class instant, and
+security_profile developer. Wait until it is ready, run apt-get update, and run
+nvidia-smi. I understand installed packages, workspace data, and process state
+are discarded when the sandbox stops or its Spot node is interrupted.
 ```
+
+The fractional L4 pool pins AWS-supported GRID 19.5 and a reviewed gVisor
+`20260831.0` build containing `patches/gvisor-20260831-nvproxy-vgpu.patch`.
+Build it with `scripts/build-gvisor-vgpu.ps1`, upload the resulting
+`gvisor.tar.bz2` to the configured private platform-artifact prefix, and pin
+its exact object key and SHA-256 with the `g6f_nvproxy_bundle_*` variables. The
+complete bundle is required because runsc, the containerd shim, and split
+sidecars all embed runtime code and must come from the same reviewed tree. The
+patch proxies the GRID-only vGPU RM class while scrubbing the driver's host
+debug-buffer pointer before returning data to an untrusted sandbox.
 
 Example ChatGPT request:
 

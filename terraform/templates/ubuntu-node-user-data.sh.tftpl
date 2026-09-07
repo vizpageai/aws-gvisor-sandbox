@@ -13,9 +13,17 @@ cleanup() {
 trap cleanup EXIT
 
 cd "$${WORKDIR}"
+%{ if custom_bundle_s3_uri != "" ~}
+# The split gVisor sidecars embed runtime code independently. Install the
+# complete reviewed release so runsc, the containerd shim, and every sidecar
+# come from one source tree and one digest-pinned archive.
+aws s3 cp "${custom_bundle_s3_uri}" gvisor.tar.bz2 --only-show-errors
+echo "${custom_bundle_sha256}  gvisor.tar.bz2" | sha256sum -c -
+%{ else ~}
 curl -fsSLO "$${GVISOR_URL}/gvisor.tar.bz2"
 curl -fsSLO "$${GVISOR_URL}/gvisor.tar.bz2.sha512"
 sha512sum -c gvisor.tar.bz2.sha512
+%{ endif ~}
 python3 -m tarfile -e gvisor.tar.bz2 .
 install -o root -g root -m 0755 runsc /usr/local/bin/runsc
 install -o root -g root -m 0755 containerd-shim-runsc-v1 /usr/local/bin/containerd-shim-runsc-v1
@@ -71,7 +79,14 @@ systemctl daemon-reload
 # guest driver. Install the reviewed artifact before the node joins EKS.
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y --no-install-recommends gcc make "linux-headers-$(uname -r)" "linux-modules-extra-$(uname -r)"
+KERNEL_RELEASE="$(uname -r)"
+DRIVER_PACKAGES=(gcc make "linux-headers-$${KERNEL_RELEASE}")
+# Canonical's EKS kernels do not always publish a linux-modules-extra package.
+# The GRID installer only requires it when the package exists for this kernel.
+if apt-cache show "linux-modules-extra-$${KERNEL_RELEASE}" >/dev/null 2>&1; then
+  DRIVER_PACKAGES+=("linux-modules-extra-$${KERNEL_RELEASE}")
+fi
+apt-get install -y --no-install-recommends "$${DRIVER_PACKAGES[@]}"
 command -v aws >/dev/null
 GRID_INSTALLER="$${WORKDIR}/NVIDIA-Linux-x86_64-${gpu_driver_version}-grid-aws.run"
 aws s3 cp "${grid_driver_s3_uri}" "$${GRID_INSTALLER}" --only-show-errors
@@ -81,8 +96,13 @@ printf '%s\n' 'blacklist nouveau' 'options nouveau modeset=0' > /etc/modprobe.d/
 modprobe -r nouveau || true
 "$${GRID_INSTALLER}" --silent --accept-license --no-questions --disable-nouveau --no-cc-version-check
 modprobe nvidia
-nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
-systemctl disable --now nvidia-persistenced.service || true
+# AWS documents a reboot after GRID installation. A G6f vGPU may therefore not
+# enumerate here; the device plugin is the fail-closed post-reboot readiness gate.
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader || true
+# nvproxy cannot bind-mount the persistence daemon's Unix socket into a
+# sandbox rootfs. Mask the optional daemon before the post-install reboot so
+# NVIDIA CDI generation does not advertise that unsupported socket mount.
+systemctl mask --now nvidia-persistenced.service || true
 rm -rf /run/nvidia-persistenced
 %{ endif ~}
 
@@ -158,6 +178,7 @@ fi
 cat > /etc/containerd/runsc-nvproxy.toml <<'EOF'
 [runsc_config]
   nvproxy = "true"
+  nvproxy-allowed-driver-capabilities = "${nvproxy_capabilities}"
 EOF
 
 if ! grep -q 'runtimes.runsc-nvproxy' /etc/containerd/config.toml; then
@@ -183,3 +204,8 @@ else
 fi
 systemctl daemon-reload
 systemctl enable --now --no-block nvproxy-host-integration.service
+%{ if grid_driver_s3_uri != "" ~}
+# Complete cloud-init successfully, then perform the single reboot required by
+# the AWS GRID installation. User data does not run again on the next boot.
+systemd-run --unit=gvisor-grid-first-boot-reboot --on-active=10s /usr/bin/systemctl reboot
+%{ endif ~}

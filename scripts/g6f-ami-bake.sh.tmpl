@@ -1,0 +1,130 @@
+#!/bin/bash
+set -euxo pipefail
+
+exec > >(tee /var/log/g6f-ami-bake.log | logger -t g6f-ami-bake -s 2>/dev/console) 2>&1
+export DEBIAN_FRONTEND=noninteractive
+WORKDIR="$(mktemp -d)"
+trap 'rm -rf "$WORKDIR"' EXIT
+cd "$WORKDIR"
+
+apt-get update
+KERNEL_RELEASE="$(uname -r)"
+PACKAGES=(gcc make "linux-headers-$KERNEL_RELEASE")
+if apt-cache show "linux-modules-extra-$KERNEL_RELEASE" >/dev/null 2>&1; then
+  PACKAGES+=("linux-modules-extra-$KERNEL_RELEASE")
+fi
+apt-get install -y --no-install-recommends "${PACKAGES[@]}"
+
+aws s3 cp "__GVISOR_BUNDLE_S3_URI__" gvisor.tar.bz2 --only-show-errors
+echo "__GVISOR_BUNDLE_SHA256__  gvisor.tar.bz2" | sha256sum -c -
+python3 -m tarfile -e gvisor.tar.bz2 .
+install -o root -g root -m 0755 runsc /usr/local/bin/runsc
+install -o root -g root -m 0755 containerd-shim-runsc-v1 /usr/local/bin/containerd-shim-runsc-v1
+install -o root -g root -d /usr/local/bin/gvisor-bin
+find gvisor-bin -maxdepth 1 -type f -exec install -o root -g root -m 0755 '{}' /usr/local/bin/gvisor-bin/ \;
+/usr/local/bin/runsc nvproxy list-supported-drivers | grep -Fx -- "__GRID_DRIVER_VERSION__"
+
+CONTAINERD_ARCHIVE="containerd-__CONTAINERD_VERSION__-linux-amd64.tar.gz"
+curl -fsSLo "$CONTAINERD_ARCHIVE" "https://github.com/containerd/containerd/releases/download/v__CONTAINERD_VERSION__/$CONTAINERD_ARCHIVE"
+echo "__CONTAINERD_SHA256__  $CONTAINERD_ARCHIVE" | sha256sum -c -
+tar -xzf "$CONTAINERD_ARCHIVE" -C /usr/local
+mkdir -p /etc/systemd/system/containerd.service.d /etc/containerd
+cat > /etc/systemd/system/containerd.service.d/10-upstream-containerd.conf <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/containerd
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+EOF
+if [ ! -s /etc/containerd/config.toml ]; then
+  containerd config default > /etc/containerd/config.toml
+fi
+cat > /etc/containerd/runsc-nvproxy.toml <<'EOF'
+[runsc_config]
+  nvproxy = "true"
+  nvproxy-allowed-driver-capabilities = "utility,compute,graphics"
+EOF
+if ! grep -q 'runtimes.runsc-nvproxy' /etc/containerd/config.toml; then
+  cat >> /etc/containerd/config.toml <<'EOF'
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc-nvproxy]
+  runtime_type = "io.containerd.runsc.v1"
+  pod_annotations = ["dev.gvisor.internal.cpufeatures", "dev.gvisor.internal.restore.*", "dev.gvisor.internal.checkpoint.*"]
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc-nvproxy.options]
+    TypeUrl = "io.containerd.runsc.v1.options"
+    ConfigPath = "/etc/containerd/runsc-nvproxy.toml"
+EOF
+fi
+
+GRID_INSTALLER="$WORKDIR/NVIDIA-Linux-x86_64-__GRID_DRIVER_VERSION__-grid-aws.run"
+aws s3 cp "__GRID_DRIVER_S3_URI__" "$GRID_INSTALLER" --only-show-errors
+echo "__GRID_DRIVER_SHA256__  $GRID_INSTALLER" | sha256sum -c -
+chmod 0755 "$GRID_INSTALLER"
+printf '%s\n' 'blacklist nouveau' 'options nouveau modeset=0' > /etc/modprobe.d/blacklist-nouveau.conf
+modprobe -r nouveau || true
+"$GRID_INSTALLER" --silent --accept-license --no-questions --disable-nouveau --no-cc-version-check
+systemctl mask nvidia-persistenced.service || true
+rm -rf /run/nvidia-persistenced
+
+cat > /usr/local/sbin/install-nvproxy-host-integration <<'EOF'
+#!/bin/bash
+set -euo pipefail
+DEVICES=(nvidiactl nvidia0 nvidia-uvm)
+while true; do
+  READY=true
+  for DEVICE in "${DEVICES[@]}"; do
+    [ -c "/run/nvidia/driver/dev/$DEVICE" ] || [ -c "/dev/$DEVICE" ] || READY=false
+  done
+  if "$READY" && [ -x /usr/local/nvidia/toolkit/nvidia-container-cli ]; then
+    for DEVICE in "${DEVICES[@]}"; do
+      SOURCE="/run/nvidia/driver/dev/$DEVICE"
+      TARGET="/dev/$DEVICE"
+      [ -c "$SOURCE" ] || continue
+      MAJOR_HEX="$(stat -c '%t' "$SOURCE")"
+      MINOR_HEX="$(stat -c '%T' "$SOURCE")"
+      rm -f "$TARGET"
+      mknod -m 0666 "$TARGET" c "$((16#$MAJOR_HEX))" "$((16#$MINOR_HEX))"
+    done
+    cat > /usr/local/bin/nvidia-container-cli <<'CLI_EOF'
+#!/bin/sh
+if [ -d /run/nvidia/driver/usr/lib/x86_64-linux-gnu ]; then
+  DRIVER_LIB=/run/nvidia/driver/usr/lib/x86_64-linux-gnu
+else
+  DRIVER_LIB=/usr/lib/x86_64-linux-gnu
+fi
+export LD_LIBRARY_PATH="${DRIVER_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+exec /usr/local/nvidia/toolkit/nvidia-container-cli "$@"
+CLI_EOF
+    chmod 0755 /usr/local/bin/nvidia-container-cli
+    exit 0
+  fi
+  sleep 2
+done
+EOF
+chmod 0755 /usr/local/sbin/install-nvproxy-host-integration
+cat > /etc/systemd/system/nvproxy-host-integration.service <<'EOF'
+[Unit]
+Description=Expose GPU Operator host integration to gVisor nvproxy
+After=containerd.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/install-nvproxy-host-integration
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+EOF
+
+install -d -m 0755 /etc/gvisor
+cat > /etc/gvisor/g6f-image.env <<'EOF'
+GRID_DRIVER_VERSION=__GRID_DRIVER_VERSION__
+GVISOR_BUNDLE_SHA256=__GVISOR_BUNDLE_SHA256__
+CONTAINERD_VERSION=__CONTAINERD_VERSION__
+EOF
+
+systemctl daemon-reload
+systemctl restart containerd
+__PRELOAD_IMAGES__
+apt-get clean
+rm -rf /var/lib/apt/lists/* /var/lib/cloud/instances/* /var/lib/kubelet/pki/*
+cloud-init clean --logs --seed || cloud-init clean --logs
+sync
+shutdown -h now
