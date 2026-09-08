@@ -39,6 +39,20 @@ from gvisor_sandbox import (
     SecurityProfile,
 )
 
+from .billing import (
+    PLANS,
+    BillingStore,
+    Plan,
+    billing_enabled,
+    credit_price_id,
+    hourly_rate_microusd,
+    process_stripe_event,
+    stripe_client_module,
+    subscription_price_id,
+)
+from .billing import (
+    plan as billing_plan,
+)
 from .control_plane import (
     Action,
     AutomationKind,
@@ -350,6 +364,108 @@ def _tenant_table():
     return boto3.resource("dynamodb", region_name=os.getenv("AWS_REGION", "us-east-1")).Table(table_name)
 
 
+def _billing_store() -> BillingStore:
+    return BillingStore(_tenant_table())
+
+
+def _effective_plan(record: dict[str, str] | None = None) -> Plan:
+    if not billing_enabled():
+        return PLANS["advanced"]
+    return _billing_store().effective_plan(record or _tenant_record())
+
+
+def _billing_labels(selected: Plan, rate_microusd_hour: int) -> dict[str, str]:
+    if not billing_enabled():
+        return {}
+    return {
+        "gvisor-sandbox/billing": "true",
+        "gvisor-sandbox/billing-plan": selected.name,
+        "gvisor-sandbox/rate-microusd-hour": str(rate_microusd_hour),
+        "gvisor-sandbox/billing-started": str(int(time.time())),
+    }
+
+
+def _plan_ttl(selected: Plan, configured: int) -> int | None:
+    if selected.max_run_seconds is None:
+        return None
+    return min(configured, selected.max_run_seconds)
+
+
+def _active_sandbox_count(exclude_alias: str | None = None) -> int:
+    prefix = f"cgpt-{_tenant_id()}-"
+    count = 0
+    platforms = [_platform()]
+    if _neutral_pool_enabled():
+        platforms.append(_neutral_platform())
+    seen: set[str] = set()
+    for platform in platforms:
+        try:
+            statuses = platform.list()
+        except Exception as exc:
+            if getattr(exc, "status", None) == 404:
+                continue
+            raise
+        for status in statuses:
+            if not status.name.startswith(prefix) or status.name in seen:
+                continue
+            seen.add(status.name)
+            if exclude_alias and status.name == _sandbox_name(exclude_alias):
+                continue
+            if not status.stopped:
+                count += 1
+    return count
+
+
+def _authorize_sandbox_creation(
+    record: dict[str, str], alias: str, *, instant: bool, gpu: bool
+) -> Plan:
+    if not billing_enabled():
+        return PLANS["advanced"]
+    selected = _effective_plan(record)
+    _billing_store().require_credit(record)
+    if instant and not selected.instant:
+        raise PermissionError(f"instant sandboxes require Personal or higher; current plan is {selected.name}")
+    if gpu and not selected.gpu:
+        raise PermissionError(f"GPU sandboxes require Personal or higher; current plan is {selected.name}")
+    if _active_sandbox_count(exclude_alias=alias) >= selected.concurrent_sandboxes:
+        raise PermissionError(
+            f"{selected.name} permits {selected.concurrent_sandboxes} concurrent sandbox(es)"
+        )
+    return selected
+
+
+def _stripe_customer(record: dict[str, str]) -> str:
+    existing = record.get("stripe_customer_id")
+    if existing:
+        return existing
+    stripe = stripe_client_module()
+    customer = stripe.Customer.create(
+        metadata={
+            "service": "sandbox",
+            "identity_hash": record["identity_hash"],
+            "tenant_id": record["tenant_id"],
+        },
+        idempotency_key=f"sandbox-customer-{record['identity_hash']}",
+    )
+    from botocore.exceptions import ClientError
+
+    try:
+        _tenant_table().update_item(
+            Key={"identity_hash": record["identity_hash"]},
+            UpdateExpression="SET stripe_customer_id=:customer",
+            ConditionExpression="attribute_not_exists(stripe_customer_id)",
+            ExpressionAttributeValues={":customer": str(customer["id"])},
+        )
+        return str(customer["id"])
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+        current = _tenant_table().get_item(
+            Key={"identity_hash": record["identity_hash"]}, ConsistentRead=True
+        )["Item"]
+        return str(current["stripe_customer_id"])
+
+
 def _ensure_tenant_database(record: dict[str, str]) -> TenantDatabase | None:
     """Provision one tenant database using a conditional lease so retries and replicas are safe."""
 
@@ -535,6 +651,13 @@ def _create_automation(
 ) -> dict[str, Any]:
     store = _automation_store()
     maximum = int(os.getenv("GVISOR_APP_MAX_AUTOMATIONS_PER_TENANT", "50"))
+    if billing_enabled():
+        account = _billing_store().tenant_account(tenant_id)
+        selected = _billing_store().effective_plan(account)
+        if selected.schedules == 0:
+            raise PermissionError("scheduled tasks require Personal or higher")
+        if selected.schedules is not None:
+            maximum = min(maximum, selected.schedules)
     automation = build_automation(
         tenant_id=tenant_id,
         name=name,
@@ -1111,6 +1234,86 @@ def _start_legacy_gateway_reaper() -> None:
     threading.Thread(
         target=reap_forever,
         name="legacy-database-gateway-reaper",
+        daemon=True,
+    ).start()
+
+
+def _meter_running_sandboxes_once(now: int | None = None) -> int:
+    """Charge running managed Pods and stop them when prepaid credit is exhausted."""
+
+    if not billing_enabled():
+        return 0
+    from kubernetes import client, config
+
+    if os.getenv("KUBERNETES_SERVICE_HOST"):
+        config.load_incluster_config()
+    else:
+        config.load_kube_config()
+    core = client.CoreV1Api()
+    apps = client.AppsV1Api()
+    through = ((now or int(time.time())) // 60) * 60
+    pods = core.list_pod_for_all_namespaces(
+        label_selector="sandbox.platform/managed=true,gvisor-sandbox/billing=true"
+    ).items
+    processed = 0
+    store = _billing_store()
+    for pod in pods:
+        if pod.metadata.deletion_timestamp is not None or pod.status.phase != "Running":
+            continue
+        labels = dict(pod.metadata.labels or {})
+        tenant = labels.get("gvisor-sandbox/owner")
+        sandbox = labels.get("sandbox.platform/name")
+        rate = labels.get("gvisor-sandbox/rate-microusd-hour")
+        started_at = pod.status.start_time or pod.metadata.creation_timestamp
+        if not tenant or not sandbox or not rate or started_at is None:
+            continue
+        started = int(labels.get("gvisor-sandbox/billing-started", int(started_at.timestamp())))
+        selected = billing_plan(labels.get("gvisor-sandbox/billing-plan", "free"))
+        expires = (
+            started + selected.max_run_seconds
+            if selected.max_run_seconds is not None
+            else None
+        )
+        bill_through = min(through, expires) if expires is not None else through
+        try:
+            funded = store.consume(tenant, sandbox, started, bill_through, int(rate))
+        except Exception:
+            LOGGER.exception("Could not meter sandbox %s; leaving it running", sandbox)
+            continue
+        processed += 1
+        if funded and (expires is None or through < expires):
+            continue
+        try:
+            apps.patch_namespaced_deployment_scale(
+                sandbox, pod.metadata.namespace, {"spec": {"replicas": 0}}
+            )
+        except Exception as exc:
+            if getattr(exc, "status", None) != 404:
+                LOGGER.warning("Could not scale exhausted sandbox %s: %s", sandbox, exc)
+        core.delete_namespaced_pod(
+            pod.metadata.name, pod.metadata.namespace, grace_period_seconds=30
+        )
+        reason = "maximum session duration" if funded else "prepaid compute credit exhaustion"
+        LOGGER.info("Stopped sandbox %s because of %s", sandbox, reason)
+    return processed
+
+
+def _start_billing_meter() -> None:
+    if not billing_enabled():
+        return
+
+    def meter_forever() -> None:
+        interval = max(30, int(os.getenv("GVISOR_APP_BILLING_METER_SECONDS", "60")))
+        while True:
+            try:
+                _meter_running_sandboxes_once()
+            except Exception:
+                LOGGER.exception("sandbox billing meter failed")
+            time.sleep(interval)
+
+    threading.Thread(
+        target=meter_forever,
+        name="sandbox-billing-meter",
         daemon=True,
     ).start()
 
@@ -1824,6 +2027,62 @@ def create_app() -> FastMCP:
     def storage_error(message: str, status_code: int) -> JSONResponse:
         return JSONResponse({"error": message}, status_code=status_code)
 
+    @app.custom_route(
+        "/billing/success",
+        methods=["GET"],
+        name="billing-checkout-success",
+        include_in_schema=False,
+    )
+    async def billing_checkout_success(_: Request) -> Response:
+        return Response(
+            "Payment received. Return to ChatGPT and ask it to check your billing account; "
+            "access is enabled after the signed Stripe webhook is processed.",
+            media_type="text/plain",
+        )
+
+    @app.custom_route(
+        "/billing/cancel",
+        methods=["GET"],
+        name="billing-checkout-cancel",
+        include_in_schema=False,
+    )
+    async def billing_checkout_cancel(_: Request) -> Response:
+        return Response("Checkout canceled. No plan or credit changes were made.", media_type="text/plain")
+
+    @app.custom_route(
+        "/billing/v1/stripe/webhook",
+        methods=["POST"],
+        name="stripe-billing-webhook",
+        include_in_schema=False,
+    )
+    async def stripe_billing_webhook(request: Request) -> Response:
+        if not billing_enabled():
+            return storage_error("billing is disabled", 404)
+        payload = await request.body()
+        if len(payload) > 1_000_000:
+            return storage_error("webhook payload is too large", 413)
+        signature = request.headers.get("stripe-signature")
+        if not signature:
+            return storage_error("missing Stripe signature", 400)
+        try:
+            stripe = stripe_client_module()
+            try:
+                event = stripe.Webhook.construct_event(
+                    payload,
+                    signature,
+                    os.environ["STRIPE_WEBHOOK_SECRET"],
+                )
+            except (ValueError, stripe.error.SignatureVerificationError):
+                return storage_error("invalid Stripe webhook", 400)
+            applied = await asyncio.to_thread(process_stripe_event, _billing_store(), event)
+            return JSONResponse({"received": True, "applied": applied})
+        except (KeyError, ValueError) as exc:
+            LOGGER.warning("Rejected Stripe webhook: %s", exc)
+            return storage_error("invalid Stripe webhook", 400)
+        except Exception:
+            LOGGER.exception("Stripe webhook processing failed")
+            return storage_error("webhook processing failed", 500)
+
     def authorize_storage(request: Request) -> tuple[str, str, str] | JSONResponse:
         sandbox_name = request.path_params["sandbox"]
         if not _storage_request_allowed(sandbox_name, request.headers.get("authorization")):
@@ -2155,13 +2414,144 @@ def create_app() -> FastMCP:
         except (TypeError, ValueError) as exc:
             return storage_error(str(exc), 400)
 
+    @app.tool(title="List subscription plans", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
+    def list_subscription_plans() -> dict[str, Any]:
+        """List consumer sandbox plans, included credit, limits, and current compute rates."""
+        _require_scope(_read_scope())
+        return {
+            "plans": [item.public() for item in PLANS.values()],
+            "compute_rates": {
+                "cpu_small_1vcpu_2gib_usd_hour": 0.08,
+                "cpu_medium_2vcpu_4gib_usd_hour": 0.16,
+                "cpu_large_4vcpu_8gib_usd_hour": 0.32,
+                "l4_3gb_usd_hour": 0.35,
+                "billing_increment_seconds": 60,
+            },
+            "credit_packs_usd": sorted([5, 10, 25]),
+            "overage_enabled_by_default": False,
+        }
+
+    @app.tool(title="Get billing account", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
+    def get_billing_account() -> dict[str, Any]:
+        """Return this authenticated user's plan, limits, and prepaid compute balance."""
+        _require_scope(_read_scope())
+        if not billing_enabled():
+            return {"enabled": False, "message": "billing is not enabled for this deployment"}
+        return {"enabled": True, **_billing_store().public_account(_tenant_record())}
+
+    @app.tool(title="Subscribe to sandbox plan", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
+    def create_subscription_checkout(
+        selected_plan: Literal["personal", "builder", "advanced"],
+    ) -> dict[str, Any]:
+        """Create a Stripe-hosted checkout URL for a paid monthly sandbox plan."""
+        _require_scope(_write_scope())
+        record = _tenant_record()
+        selected = billing_plan(selected_plan)
+        if record.get("stripe_subscription_id") and record.get(
+            "billing_subscription_status"
+        ) in {"active", "trialing", "past_due"}:
+            raise PermissionError("an existing subscription must be changed in the billing portal")
+        customer = _stripe_customer(record)
+        stripe = stripe_client_module()
+        session = stripe.checkout.Session.create(
+            mode="subscription",
+            customer=customer,
+            client_reference_id=record["identity_hash"],
+            line_items=[{"price": subscription_price_id(selected.name), "quantity": 1}],
+            metadata={
+                "service": "sandbox",
+                "kind": "subscription",
+                "identity_hash": record["identity_hash"],
+                "plan": selected.name,
+            },
+            subscription_data={
+                "metadata": {
+                    "service": "sandbox",
+                    "identity_hash": record["identity_hash"],
+                    "plan": selected.name,
+                }
+            },
+            success_url=os.environ["GVISOR_APP_BILLING_SUCCESS_URL"],
+            cancel_url=os.environ["GVISOR_APP_BILLING_CANCEL_URL"],
+            allow_promotion_codes=True,
+            idempotency_key=(
+                f"sandbox-subscription-checkout-{record['identity_hash']}-{selected.name}-"
+                f"{datetime.now(timezone.utc).strftime('%Y%m%d')}"
+            ),
+        )
+        return {
+            "plan": selected.name,
+            "checkout_url": str(session["url"]),
+            "expires_at": session.get("expires_at"),
+            "fulfilled_only_after_signed_webhook": True,
+        }
+
+    @app.tool(title="Purchase compute credits", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
+    def purchase_compute_credits(amount_usd: Literal[5, 10, 25]) -> dict[str, Any]:
+        """Create a Stripe-hosted checkout URL for non-expiring prepaid compute credit."""
+        _require_scope(_write_scope())
+        record = _tenant_record()
+        customer = _stripe_customer(record)
+        stripe = stripe_client_module()
+        metadata = {
+            "service": "sandbox",
+            "kind": "compute_credit",
+            "identity_hash": record["identity_hash"],
+            "credit_cents": str(amount_usd * 100),
+        }
+        session = stripe.checkout.Session.create(
+            mode="payment",
+            customer=customer,
+            client_reference_id=record["identity_hash"],
+            line_items=[{"price": credit_price_id(amount_usd), "quantity": 1}],
+            metadata=metadata,
+            payment_intent_data={"metadata": metadata},
+            success_url=os.environ["GVISOR_APP_BILLING_SUCCESS_URL"],
+            cancel_url=os.environ["GVISOR_APP_BILLING_CANCEL_URL"],
+        )
+        return {
+            "credit_usd": amount_usd,
+            "checkout_url": str(session["url"]),
+            "expires_at": session.get("expires_at"),
+            "credit_added_only_after_signed_webhook": True,
+        }
+
+    @app.tool(title="Open billing portal", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
+    def create_billing_portal() -> dict[str, Any]:
+        """Create a short-lived Stripe portal URL for subscription and payment management."""
+        _require_scope(_write_scope())
+        record = _tenant_record()
+        customer = record.get("stripe_customer_id")
+        if not customer:
+            raise PermissionError("this account has no Stripe billing profile")
+        session = stripe_client_module().billing_portal.Session.create(
+            customer=customer,
+            configuration=os.environ["GVISOR_APP_STRIPE_PORTAL_CONFIGURATION_ID"],
+            return_url=os.environ["GVISOR_APP_BILLING_PORTAL_RETURN_URL"],
+        )
+        return {"portal_url": str(session["url"])}
+
     @app.tool(title="Register user storage", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
     def register_user(default_ebs_size_gib: int = 8) -> dict[str, Any]:
         """Register the authenticated user and idempotently provision isolated default EBS and S3 storage."""
         _require_scope(_write_scope())
-        record = _ensure_tenant_resources(default_ebs_size_gib)
-        volume = _ensure_user_storage("default", default_ebs_size_gib)
+        initial = _tenant_record()
+        selected = _effective_plan(initial)
+        record = _ensure_tenant_resources(
+            default_ebs_size_gib,
+            provision_default_storage=selected.ebs_gib > 0,
+        )
+        volume = (
+            _ensure_user_storage("default", min(default_ebs_size_gib, selected.ebs_gib))
+            if selected.ebs_gib > 0
+            else None
+        )
         pool_spec = _instant_sandbox_spec(
             record,
             "warm-default",
@@ -2179,8 +2569,9 @@ def create_app() -> FastMCP:
             "registered": True,
             "tenant": record["tenant_id"],
             "namespace": record["namespace"],
-            "default_ebs_storage": "default",
-            "default_ebs_size_gib": volume.size_gib,
+            "plan": selected.name,
+            "default_ebs_storage": "default" if volume else None,
+            "default_ebs_size_gib": volume.size_gib if volume else 0,
             "s3_uri": f"s3://{os.environ['GVISOR_APP_S3_BUCKET']}/{_user_s3_prefix()}",
             "database": {
                 "enabled": database_enabled(),
@@ -2190,7 +2581,8 @@ def create_app() -> FastMCP:
                 if database_enabled()
                 else None,
             },
-            "isolation": "namespace, quota, network policy, gVisor, RWOP EBS, scoped S3 gateway",
+            "isolation": "namespace, quota, network policy, gVisor, scoped S3 gateway"
+            + (", RWOP EBS" if volume else ", ephemeral workspace"),
             "instant_warm_pool": "provisioning",
         }
 
@@ -2216,6 +2608,13 @@ def create_app() -> FastMCP:
     def create_ebs_storage(storage: str, size_gib: int = 8) -> dict[str, Any]:
         """Create encrypted single-pod EBS storage in the authenticated user's namespace."""
         _require_scope(_write_scope())
+        selected = _effective_plan()
+        if selected.ebs_gib == 0:
+            raise PermissionError("persistent EBS storage requires Personal or higher")
+        if size_gib > selected.ebs_gib:
+            raise PermissionError(
+                f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace"
+            )
         volume = _ensure_user_storage(storage, size_gib)
         return {
             "storage": _storage_alias(storage),
@@ -2518,8 +2917,17 @@ def create_app() -> FastMCP:
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
         instant = startup_class == "instant"
+        record = _tenant_record()
+        selected = _authorize_sandbox_creation(record, alias, instant=instant, gpu=False)
+        rate = hourly_rate_microusd(memory_gib=memory_gib)
         if instant and _storage_alias(storage) != "default":
             raise ValueError("named EBS storage cannot be attached to an instant sandbox")
+        if not instant and selected.ebs_gib == 0 and _storage_alias(storage) != "default":
+            raise PermissionError("the Free plan does not include named EBS storage")
+        if not instant and selected.ebs_gib > 0 and ebs_size_gib > selected.ebs_gib:
+            raise PermissionError(
+                f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace"
+            )
         internal_name = _sandbox_name(alias)
         neutral_eligible = instant and _neutral_pool_eligible(
             image=image,
@@ -2532,48 +2940,53 @@ def create_app() -> FastMCP:
         # resources are known current. The neutral pool itself contains no
         # tenant identity; a successful atomic claim activates tenant mTLS and
         # short-lived environment capabilities before user commands can run.
-        if instant and start:
-            record = _tenant_record()
-            if _tenant_resources_are_current(record):
-                spec = _instant_sandbox_spec(
-                    record,
-                    alias,
-                    image=image,
-                    security_profile=security_profile,
-                    memory_gib=memory_gib,
-                    workspace_size_gib=workspace_size_gib,
-                    dynamic_database_proxy=neutral_eligible,
+        if instant and start and _tenant_resources_are_current(record):
+            spec = _instant_sandbox_spec(
+                record,
+                alias,
+                image=image,
+                security_profile=security_profile,
+                memory_gib=memory_gib,
+                workspace_size_gib=workspace_size_gib,
+                dynamic_database_proxy=neutral_eligible,
+            )
+            spec = replace(
+                spec,
+                labels={**spec.labels, **_billing_labels(selected, rate)},
+                ttl_seconds=_plan_ttl(selected, spec.ttl_seconds or 86400),
+            )
+            platform = _neutral_platform() if neutral_eligible else _platform()
+            quota_slot = _acquire_neutral_quota(alias) if neutral_eligible else None
+            if quota_slot is not None:
+                spec = replace(
+                    spec,
+                    labels={
+                        **spec.labels,
+                        "gvisor-sandbox/quota-slot": quota_slot,
+                    },
                 )
-                platform = _neutral_platform() if neutral_eligible else _platform()
-                quota_slot = _acquire_neutral_quota(alias) if neutral_eligible else None
-                if quota_slot is not None:
-                    spec = replace(
-                        spec,
-                        labels={
-                            **spec.labels,
-                            "gvisor-sandbox/quota-slot": quota_slot,
-                        },
-                    )
-                try:
-                    handle = platform.claim_disposable(
-                        internal_name,
-                        spec,
-                        tenant_neutral=neutral_eligible,
-                    )
-                except Exception:
-                    if neutral_eligible:
-                        _release_neutral_quota(alias, quota_slot)
-                    raise
-                if handle is not None:
-                    if neutral_eligible:
-                        _replenish_neutral_pool(platform, spec)
-                    else:
-                        _replenish_instant_pool(platform, spec)
-                    return _status_payload(handle.status(), alias)
+            try:
+                handle = platform.claim_disposable(
+                    internal_name,
+                    spec,
+                    tenant_neutral=neutral_eligible,
+                )
+            except Exception:
                 if neutral_eligible:
                     _release_neutral_quota(alias, quota_slot)
+                raise
+            if handle is not None:
+                if neutral_eligible:
+                    _replenish_neutral_pool(platform, spec)
+                else:
+                    _replenish_instant_pool(platform, spec)
+                return _status_payload(handle.status(), alias)
+            if neutral_eligible:
+                _release_neutral_quota(alias, quota_slot)
 
-        record = _ensure_tenant_resources(provision_default_storage=not instant)
+        record = _ensure_tenant_resources(
+            provision_default_storage=not instant and selected.ebs_gib > 0
+        )
         if instant:
             spec = _instant_sandbox_spec(
                 record,
@@ -2582,6 +2995,29 @@ def create_app() -> FastMCP:
                 security_profile=security_profile,
                 memory_gib=memory_gib,
                 workspace_size_gib=workspace_size_gib,
+            )
+            spec = replace(
+                spec,
+                labels={**spec.labels, **_billing_labels(selected, rate)},
+                ttl_seconds=_plan_ttl(selected, spec.ttl_seconds or 86400),
+            )
+        elif selected.ebs_gib == 0:
+            spec = SandboxSpec(
+                image=_allowed_image(image),
+                security_profile=security_profile,
+                resources=ComputeResources(memory=f"{memory_gib}Gi", ephemeral_storage="4Gi"),
+                env={**_sandbox_s3_env(alias), **_database_environment(record)},
+                database_proxy=_database_proxy(record),
+                ephemeral_workspace=_instant_workspace(workspace_size_gib),
+                labels={
+                    **_sandbox_labels(),
+                    **_billing_labels(selected, rate),
+                    "gvisor-sandbox/startup-class": "durable",
+                    "gvisor-sandbox/storage": "ephemeral",
+                },
+                ttl_seconds=_plan_ttl(
+                    selected, int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400"))
+                ),
             )
         else:
             environment = {**_sandbox_s3_env(alias), **_database_environment(record)}
@@ -2601,10 +3037,13 @@ def create_app() -> FastMCP:
                 ebs=volume,
                 labels={
                     **_sandbox_labels(),
+                    **_billing_labels(selected, rate),
                     "gvisor-sandbox/startup-class": startup_class,
                     "gvisor-sandbox/storage": _storage_alias(storage),
                 },
-                ttl_seconds=int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400")),
+                ttl_seconds=_plan_ttl(
+                    selected, int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400"))
+                ),
             )
         platform = _platform()
         handle = platform.create(internal_name, spec, start=start, wait=False)
@@ -2639,6 +3078,14 @@ def create_app() -> FastMCP:
         alias = _safe_alias(sandbox)
         internal_name = _sandbox_name(alias)
         image = _allowed_codex_image(os.getenv("GVISOR_APP_CODEX_IMAGE", DEFAULT_CODEX_IMAGE))
+        initial = _tenant_record()
+        selected = _authorize_sandbox_creation(initial, alias, instant=False, gpu=False)
+        if selected.ebs_gib == 0:
+            raise PermissionError("Codex sandboxes require Personal or higher persistent storage")
+        if ebs_size_gib > selected.ebs_gib:
+            raise PermissionError(
+                f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace"
+            )
         record = _ensure_tenant_resources()
         volume = (
             _ensure_user_storage("default", ebs_size_gib)
@@ -2663,10 +3110,13 @@ def create_app() -> FastMCP:
             ebs=volume,
             labels={
                 **_sandbox_labels(),
+                **_billing_labels(selected, hourly_rate_microusd(memory_gib=memory_gib)),
                 "gvisor-sandbox/environment": "codex",
                 "gvisor-sandbox/storage": _storage_alias(storage),
             },
-            ttl_seconds=int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400")),
+            ttl_seconds=_plan_ttl(
+                selected, int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400"))
+            ),
         )
         handle = _platform().create(internal_name, spec, start=start, wait=False)
         return _status_payload(handle.status(), alias)
@@ -2700,12 +3150,19 @@ def create_app() -> FastMCP:
         profile = _gpu_profile(gpu_type)
         alias = _safe_alias(sandbox)
         instant = startup_class == "instant"
+        record = _tenant_record()
+        selected = _authorize_sandbox_creation(record, alias, instant=instant, gpu=True)
+        rate = hourly_rate_microusd(gpu_type=profile.type)
         if profile.type == "l4-3gb" and not instant:
             raise ValueError("l4-3gb is available only with startup_class=instant")
         if instant and profile.type != "l4-3gb":
             raise ValueError("instant GPU sandboxes currently support only l4-3gb")
         if instant and _storage_alias(storage) != "default":
             raise ValueError("named EBS storage cannot be attached to an instant GPU sandbox")
+        if not instant and ebs_size_gib > selected.ebs_gib:
+            raise PermissionError(
+                f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace"
+            )
 
         instant_pool = (
             instant
@@ -2713,39 +3170,42 @@ def create_app() -> FastMCP:
             and os.getenv("GVISOR_APP_INSTANT_GPU_POOL_ENABLED", "false").lower()
             in {"1", "true", "yes"}
         )
-        if instant and start and instant_pool:
-            record = _tenant_record()
-            if _tenant_resources_are_current(record):
-                spec = _instant_gpu_sandbox_spec(
-                    record,
-                    alias,
-                    profile=profile,
-                    image=image,
-                    security_profile=security_profile,
-                    workspace_size_gib=workspace_size_gib,
-                    dynamic_database_proxy=True,
+        if instant and start and instant_pool and _tenant_resources_are_current(record):
+            spec = _instant_gpu_sandbox_spec(
+                record,
+                alias,
+                profile=profile,
+                image=image,
+                security_profile=security_profile,
+                workspace_size_gib=workspace_size_gib,
+                dynamic_database_proxy=True,
+            )
+            spec = replace(
+                spec,
+                labels={**spec.labels, **_billing_labels(selected, rate)},
+                ttl_seconds=_plan_ttl(selected, spec.ttl_seconds or 7200),
+            )
+            platform = _neutral_platform()
+            quota_slot = _acquire_neutral_quota(alias)
+            if quota_slot is not None:
+                spec = replace(
+                    spec,
+                    labels={
+                        **spec.labels,
+                        "gvisor-sandbox/quota-slot": quota_slot,
+                    },
                 )
-                platform = _neutral_platform()
-                quota_slot = _acquire_neutral_quota(alias)
-                if quota_slot is not None:
-                    spec = replace(
-                        spec,
-                        labels={
-                            **spec.labels,
-                            "gvisor-sandbox/quota-slot": quota_slot,
-                        },
-                    )
-                try:
-                    handle = platform.claim_disposable(
-                        _sandbox_name(alias), spec, tenant_neutral=True
-                    )
-                except Exception:
-                    _release_neutral_quota(alias, quota_slot)
-                    raise
-                if handle is not None:
-                    _replenish_neutral_pool(platform, spec)
-                    return _status_payload(handle.status(), alias)
+            try:
+                handle = platform.claim_disposable(
+                    _sandbox_name(alias), spec, tenant_neutral=True
+                )
+            except Exception:
                 _release_neutral_quota(alias, quota_slot)
+                raise
+            if handle is not None:
+                _replenish_neutral_pool(platform, spec)
+                return _status_payload(handle.status(), alias)
+            _release_neutral_quota(alias, quota_slot)
 
         record = _ensure_tenant_resources(provision_default_storage=not instant)
         if instant:
@@ -2756,6 +3216,11 @@ def create_app() -> FastMCP:
                 image=image,
                 security_profile=security_profile,
                 workspace_size_gib=workspace_size_gib,
+            )
+            spec = replace(
+                spec,
+                labels={**spec.labels, **_billing_labels(selected, rate)},
+                ttl_seconds=_plan_ttl(selected, spec.ttl_seconds or 7200),
             )
             handle = _platform().create(
                 _sandbox_name(alias), spec, start=start, wait=False
@@ -2798,11 +3263,14 @@ def create_app() -> FastMCP:
             ebs=volume,
             labels={
                 **_sandbox_labels(),
+                **_billing_labels(selected, rate),
                 "gvisor-sandbox/accelerator": "nvidia",
                 "gvisor-sandbox/gpu-type": profile.type,
                 "gvisor-sandbox/storage": _storage_alias(storage),
             },
-            ttl_seconds=int(os.getenv("GVISOR_APP_GPU_SANDBOX_TTL", "7200")),
+            ttl_seconds=_plan_ttl(
+                selected, int(os.getenv("GVISOR_APP_GPU_SANDBOX_TTL", "7200"))
+            ),
         )
         handle = _platform().create(
             _sandbox_name(alias),
@@ -2821,6 +3289,16 @@ def create_app() -> FastMCP:
         platform = _sandbox_platform(alias)
         internal_name = _sandbox_name(alias)
         spec = platform.sandbox_spec(internal_name)
+        record = _tenant_record()
+        selected = _authorize_sandbox_creation(
+            record,
+            alias,
+            instant=spec.ephemeral_workspace is not None
+            and spec.labels.get("gvisor-sandbox/startup-class") == "instant",
+            gpu=spec.gpu is not None,
+        )
+        if spec.ebs is not None and selected.ebs_gib == 0:
+            raise PermissionError("the current plan does not include persistent EBS sandboxes")
         if (
             platform.namespace
             == os.getenv("GVISOR_APP_NEUTRAL_POOL_NAMESPACE", NEUTRAL_POOL_NAMESPACE_DEFAULT)
@@ -2838,6 +3316,29 @@ def create_app() -> FastMCP:
             # live Deployment or enqueue another restore when ChatGPT retries a
             # request whose previous response was lost.
             return _status_payload(current, alias)
+        if billing_enabled():
+            if (
+                spec.labels.get("gvisor-sandbox/billing") != "true"
+                or "gvisor-sandbox/rate-microusd-hour" not in spec.labels
+            ):
+                raise PermissionError(
+                    "this legacy sandbox predates usage billing; delete and recreate it before starting"
+                )
+            rate = int(spec.labels["gvisor-sandbox/rate-microusd-hour"])
+            configured_ttl = int(
+                os.getenv(
+                    "GVISOR_APP_GPU_SANDBOX_TTL" if spec.gpu is not None else "GVISOR_APP_SANDBOX_TTL",
+                    "7200" if spec.gpu is not None else "86400",
+                )
+            )
+            platform.update_runtime_policy(
+                internal_name,
+                _billing_labels(selected, rate),
+                ttl_seconds=_plan_ttl(selected, configured_ttl),
+            )
+            # Continue with the policy that was just durably stored. This is
+            # important for checkpoint restore, which rebuilds from SandboxSpec.
+            spec = platform.sandbox_spec(internal_name)
         checkpoint_restore = os.getenv("GVISOR_APP_CHECKPOINT_RESTORE", "false").lower() == "true"
         # Read controller-owned state before tenant/database reconciliation can
         # mutate the Deployment. A known checkpoint must always take the
@@ -3299,11 +3800,24 @@ def create_app() -> FastMCP:
         if not clean_prefix:
             raise ValueError("source_prefix must name a directory")
         site_alias = _safe_alias(site)
+        selected = _effective_plan()
         source_bucket = os.environ["GVISOR_APP_S3_BUCKET"]
         public_bucket = os.environ["GVISOR_APP_PUBLIC_SITE_BUCKET"]
         cloudfront_domain = os.environ["GVISOR_APP_CLOUDFRONT_DOMAIN"].strip().rstrip("/")
         source_base = f"{_s3_prefix(sandbox)}/{clean_prefix}/"
         client = _s3_client()
+        site_root = f"sites/{_tenant_id()}/"
+        existing_sites = client.list_objects_v2(
+            Bucket=public_bucket,
+            Prefix=site_root,
+            Delimiter="/",
+            MaxKeys=selected.published_sites + 1,
+        ).get("CommonPrefixes", [])
+        aliases = {item["Prefix"].removeprefix(site_root).rstrip("/") for item in existing_sites}
+        if site_alias not in aliases and len(aliases) >= selected.published_sites:
+            raise PermissionError(
+                f"{selected.name} permits {selected.published_sites} published site(s)"
+            )
         max_objects = int(os.getenv("GVISOR_APP_MAX_SITE_OBJECTS", "200"))
         max_bytes = int(os.getenv("GVISOR_APP_MAX_SITE_BYTES", "50000000"))
         response = client.list_objects_v2(Bucket=source_bucket, Prefix=source_base, MaxKeys=max_objects + 1)
@@ -3391,6 +3905,7 @@ def create_app() -> FastMCP:
 
 def main() -> None:
     app = create_app()
+    _start_billing_meter()
     if os.getenv("GVISOR_APP_AUTOMATION_WORKER_ENABLED", "false").lower() == "true":
         from .automation_worker import main as automation_worker_main
 

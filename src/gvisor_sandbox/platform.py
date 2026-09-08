@@ -532,6 +532,60 @@ class SandboxPlatform:
             self.start(name, wait=False)
         return SandboxHandle(self, name)
 
+    def update_runtime_policy(
+        self,
+        name: str,
+        labels: Mapping[str, str],
+        *,
+        ttl_seconds: int | None,
+    ) -> SandboxHandle:
+        """Persist controller-owned labels and reset a stopped sandbox's run TTL.
+
+        This deliberately patches only metadata. Checkpoint/restore annotations,
+        live PVC substitutions, and controller-selected node placement therefore
+        remain untouched.
+        """
+
+        name = self._validate_name(name)
+        apps = self._apps_api()
+        deployment = apps.read_namespaced_deployment(name, self.namespace)
+        annotations = dict(deployment.metadata.annotations or {})
+        spec = self._stored_spec(annotations)
+        spec = replace(
+            spec,
+            labels={**spec.labels, **labels},
+            ttl_seconds=ttl_seconds,
+        )
+        annotations_patch: dict[str, str | None] = {
+            SPEC_ANNOTATION: json.dumps(self._spec_payload(spec), separators=(",", ":")),
+            EXPIRES_ANNOTATION: None,
+        }
+        if ttl_seconds:
+            expires = datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
+            annotations_patch[EXPIRES_ANNOTATION] = expires.isoformat()
+        rendered_labels = self._labels(name, "sandbox", spec.labels)
+        apps.patch_namespaced_deployment(
+            name,
+            self.namespace,
+            {
+                "metadata": {
+                    "annotations": annotations_patch,
+                    "labels": rendered_labels,
+                },
+                "spec": {
+                    "template": {
+                        "metadata": {
+                            "annotations": {
+                                EXPIRES_ANNOTATION: annotations_patch[EXPIRES_ANNOTATION]
+                            },
+                            "labels": rendered_labels,
+                        }
+                    }
+                },
+            },
+        )
+        return SandboxHandle(self, name)
+
     def update_secret_env(self, name: str, values: Mapping[str, SecretEnvVar]) -> SandboxHandle:
         """Attach durable Kubernetes Secret references without reading or copying their values."""
 

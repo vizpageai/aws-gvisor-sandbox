@@ -24,9 +24,11 @@ from gvisor_sandbox import (
 from gvisor_sandbox.cli import _key_values
 from gvisor_sandbox.client import GvisorSandbox
 from gvisor_sandbox.platform import (
+    EXPIRES_ANNOTATION,
     PROCESS_SUPERVISOR_ANNOTATION,
     PROCESS_SUPERVISOR_ROOT,
     PROCESS_SUPERVISOR_VERSION,
+    SPEC_ANNOTATION,
     SandboxHandle,
 )
 
@@ -734,6 +736,44 @@ class PlatformResourceTests(unittest.TestCase):
         self.assertEqual(stored.env["NEW"], "2")
         env = {item["name"]: item["value"] for item in body["spec"]["template"]["spec"]["containers"][0]["env"]}
         self.assertEqual(env["SANDBOX_STORAGE_TOKEN"], "scoped")
+
+    def test_update_runtime_policy_persists_labels_and_resets_expiration(self) -> None:
+        deployment = self.platform._deployment(
+            "stored-agent",
+            SandboxSpec(
+                labels={"gvisor-sandbox/billing-plan": "personal"},
+                ttl_seconds=60,
+            ),
+            replicas=0,
+        )
+        apps = MagicMock()
+        apps.read_namespaced_deployment.return_value = deployment
+        with patch.object(self.platform, "_apps_api", return_value=apps):
+            self.platform.update_runtime_policy(
+                "stored-agent",
+                {
+                    "gvisor-sandbox/billing-plan": "builder",
+                    "gvisor-sandbox/billing-started": "123",
+                },
+                ttl_seconds=3600,
+            )
+
+        body = apps.patch_namespaced_deployment.call_args.args[2]
+        stored = self.platform._stored_spec(
+            {
+                SPEC_ANNOTATION: body["metadata"]["annotations"][SPEC_ANNOTATION]
+            }
+        )
+        self.assertEqual(stored.labels["gvisor-sandbox/billing-plan"], "builder")
+        self.assertEqual(stored.labels["gvisor-sandbox/billing-started"], "123")
+        self.assertEqual(stored.ttl_seconds, 3600)
+        self.assertIsNotNone(body["metadata"]["annotations"][EXPIRES_ANNOTATION])
+        self.assertEqual(
+            body["spec"]["template"]["metadata"]["labels"][
+                "gvisor-sandbox/billing-plan"
+            ],
+            "builder",
+        )
 
     def test_reserved_labels_cannot_be_overridden(self) -> None:
         labels = self.platform._labels("safe", "sandbox", {"sandbox.platform/name": "bad"})

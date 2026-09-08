@@ -195,7 +195,7 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:04d57db4c73e7921d15836dbd4360e287477a90dbbb2e068ca8df178bc398ad0
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:59ed87eb1c044041e0b3ffd22baa89bc28f4438894578bbbe0c61dd4d774d504
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
@@ -211,6 +211,40 @@ spec:
           value: gvisor-chatgpt-artifacts-045064753427-us-east-1
         - name: GVISOR_APP_USER_TABLE
           value: gvisor-chatgpt-users
+        # Stripe test-mode catalog. Entitlements change only after a signed
+        # webhook; never put either Stripe secret directly in this manifest.
+        - name: GVISOR_APP_BILLING_ENABLED
+          value: "true"
+        - name: GVISOR_APP_STRIPE_PERSONAL_PRICE_ID
+          value: price_1UD3s9GSj61RWuE0DDa6nUpQ
+        - name: GVISOR_APP_STRIPE_BUILDER_PRICE_ID
+          value: price_1UD3sAGSj61RWuE0IOeuTNyU
+        - name: GVISOR_APP_STRIPE_ADVANCED_PRICE_ID
+          value: price_1UD3sAGSj61RWuE06HaMdA6S
+        - name: GVISOR_APP_STRIPE_CREDIT_5_PRICE_ID
+          value: price_1UD3sBGSj61RWuE0U8pRoTZB
+        - name: GVISOR_APP_STRIPE_CREDIT_10_PRICE_ID
+          value: price_1UD3sCGSj61RWuE0JmMJbCnx
+        - name: GVISOR_APP_STRIPE_CREDIT_25_PRICE_ID
+          value: price_1UD3sDGSj61RWuE07j8lzQ7w
+        - name: GVISOR_APP_STRIPE_PORTAL_CONFIGURATION_ID
+          value: bpc_1UD4MUGSj61RWuE0w4uNBdNy
+        - name: GVISOR_APP_BILLING_SUCCESS_URL
+          value: https://sandbox.vizpageai.com/billing/success
+        - name: GVISOR_APP_BILLING_CANCEL_URL
+          value: https://sandbox.vizpageai.com/billing/cancel
+        - name: GVISOR_APP_BILLING_PORTAL_RETURN_URL
+          value: https://sandbox.vizpageai.com/billing/success
+        - name: STRIPE_SECRET_KEY
+          valueFrom:
+            secretKeyRef:
+              name: gvisor-chatgpt-app-secrets
+              key: stripe-secret-key
+        - name: STRIPE_WEBHOOK_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: gvisor-chatgpt-app-secrets
+              key: stripe-webhook-secret
         # One MCP operation derives tenant IDs, namespace, S3 and EBS metadata
         # several times. Cache the authenticated registry result briefly; the
         # cache key includes the OIDC identity hash and never crosses tenants.
@@ -309,11 +343,11 @@ spec:
         - name: GVISOR_APP_INSTANT_GPU_POOL_ENABLED
           value: "true"
         - name: GVISOR_APP_INSTANT_GPU_POOL_SIZE
-          value: "1"
+          value: "0"
         # Developer slots remain separate because Linux capabilities are part
         # of the immutable Pod security context and cannot change at claim.
         - name: GVISOR_APP_INSTANT_GPU_DEVELOPER_POOL_SIZE
-          value: "1"
+          value: "0"
         - name: GVISOR_APP_INSTANT_GPU_POOL_IDLE_SECONDS
           value: "900"
         - name: GVISOR_APP_INSTANT_GPU_CPU_REQUEST
@@ -323,7 +357,7 @@ spec:
         - name: GVISOR_APP_CHECKPOINT_RESTORE
           value: "true"
         - name: GVISOR_APP_CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:04d57db4c73e7921d15836dbd4360e287477a90dbbb2e068ca8df178bc398ad0
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:59ed87eb1c044041e0b3ffd22baa89bc28f4438894578bbbe0c61dd4d774d504
         - name: GVISOR_APP_MAX_INSTANT_WORKSPACE_GIB
           value: "20"
         # Common disposable CPU profiles claim one-time-use, tenant-neutral
@@ -335,7 +369,7 @@ spec:
         - name: GVISOR_APP_NEUTRAL_POOL_IMAGES
           value: python,node
         - name: GVISOR_APP_NEUTRAL_POOL_SIZE
-          value: "1"
+          value: "0"
         - name: GVISOR_APP_NEUTRAL_POOL_IDLE_SECONDS
           value: "900"
         - name: GVISOR_APP_NEUTRAL_POOL_RECONCILE_SECONDS

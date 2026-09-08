@@ -117,6 +117,8 @@ gvisor-sandbox exec gpu-agent -- `
   checkpoints, EBS snapshots, Spot recovery, and the upstream shim status.
 - [Tenant PostgreSQL databases](docs/tenant-databases.md): Aurora Serverless v2,
   passwordless per-tenant provisioning, mTLS gateways, and sandbox integration.
+- [Consumer subscriptions](docs/subscriptions.md): Stripe subscriptions,
+  prepaid compute credits, plan enforcement, and fail-closed usage metering.
 
 ## Install only the client
 

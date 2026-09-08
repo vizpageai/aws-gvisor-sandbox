@@ -1,6 +1,6 @@
 # MCP production-readiness TODO
 
-The MCP should remain a closed beta until the following production blockers are resolved. Subscription packaging and pricing are intentionally excluded.
+The MCP should remain a closed beta until the following production blockers are resolved. Consumer subscription packaging, test-mode Stripe checkout, and prepaid-credit enforcement are implemented; live-mode tax, legal, refund, and chargeback operations still require launch sign-off.
 
 ## Must fix before public launch
 

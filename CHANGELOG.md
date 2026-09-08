@@ -1,5 +1,11 @@
 # Changelog
 
+- Added Free, Personal, Builder, and Advanced consumer subscriptions with
+  Stripe-hosted checkout, signed/idempotent webhook fulfillment, prepaid credit
+  packs, plan quotas, minute-level compute metering, and hard balance stops.
+- Free sandboxes now use the Spot-preferred durable lifecycle without EBS;
+  Advanced sandboxes can run without a forced session TTL while funded.
+
 ## 0.8.0 - Unreleased
 
 - Fixed interactive sandbox creation regressing from a warm-node start to a

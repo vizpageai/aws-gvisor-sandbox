@@ -10,6 +10,17 @@ resource "aws_dynamodb_table" "chatgpt_users" {
     type = "S"
   }
 
+  attribute {
+    name = "tenant_id"
+    type = "S"
+  }
+
+  global_secondary_index {
+    name            = "tenant-id-index"
+    hash_key        = "tenant_id"
+    projection_type = "ALL"
+  }
+
   server_side_encryption {
     enabled = true
   }
@@ -83,9 +94,14 @@ data "aws_iam_policy_document" "chatgpt_user_registry" {
       "dynamodb:DeleteItem",
       "dynamodb:GetItem",
       "dynamodb:PutItem",
+      "dynamodb:Query",
+      "dynamodb:TransactWriteItems",
       "dynamodb:UpdateItem",
     ]
-    resources = [aws_dynamodb_table.chatgpt_users[0].arn]
+    resources = [
+      aws_dynamodb_table.chatgpt_users[0].arn,
+      "${aws_dynamodb_table.chatgpt_users[0].arn}/index/tenant-id-index",
+    ]
   }
 }
 
