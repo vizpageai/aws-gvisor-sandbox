@@ -123,3 +123,13 @@ output "vpc_cidr" {
   description = "VPC CIDR used by tenant NetworkPolicies for database-only private egress."
   value       = module.vpc.vpc_cidr_block
 }
+
+output "mcp_alb_hostname" {
+  description = "ALB hostname to configure as the sandbox.vizpageai.com CNAME."
+  value       = try(kubernetes_ingress_v1.mcp[0].status[0].load_balancer[0].ingress[0].hostname, null)
+}
+
+output "mcp_waf_arn" {
+  description = "Regional WAF web ACL protecting the MCP ALB."
+  value       = try(aws_wafv2_web_acl.mcp[0].arn, null)
+}

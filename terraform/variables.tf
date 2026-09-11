@@ -478,6 +478,41 @@ variable "chatgpt_app_iam_role_name" {
   default     = "gvisor-chatgpt-app"
 }
 
+variable "enable_production_alb" {
+  description = "Expose the credential-free MCP edge through an AWS ALB with modern TLS, WAF, and access logging."
+  type        = bool
+  default     = false
+}
+
+variable "chatgpt_mcp_hostname" {
+  description = "Public DNS hostname routed to the production MCP ALB."
+  type        = string
+  default     = "sandbox.vizpageai.com"
+}
+
+variable "chatgpt_mcp_certificate_arn" {
+  description = "ACM certificate ARN used by the production MCP ALB HTTPS listener."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = !var.enable_production_alb || (var.chatgpt_mcp_certificate_arn != null && startswith(var.chatgpt_mcp_certificate_arn, "arn:aws:acm:"))
+    error_message = "chatgpt_mcp_certificate_arn must be set to an ACM certificate ARN when enable_production_alb is true."
+  }
+}
+
+variable "alb_waf_requests_per_five_minutes" {
+  description = "Perimeter request ceiling per source IP over five minutes; tenant limits are enforced separately in DynamoDB."
+  type        = number
+  default     = 20000
+}
+
+variable "alb_access_log_retention_days" {
+  description = "Retention for ALB access logs and WAF logs."
+  type        = number
+  default     = 90
+}
+
 variable "enable_chatgpt_multi_tenancy" {
   description = "Create the durable ChatGPT user registry and least-privilege registry access for the MCP role."
   type        = bool

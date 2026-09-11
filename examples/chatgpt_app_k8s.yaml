@@ -168,12 +168,280 @@ spec:
     ports:
     - {protocol: TCP, port: 5432}
   - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: default
+      podSelector:
+        matchLabels:
+          app: gvisor-egress-proxy
+    ports:
+    - {protocol: TCP, port: 3128}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gvisor-egress-proxy
+  namespace: default
+data:
+  squid.conf: |
+    http_port 3128
+    acl Safe_ports port 80 443
+    acl SSL_ports port 443
+    acl CONNECT method CONNECT
+    acl private_ipv4 dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4
+    acl private_ipv6 dst ::1/128 fc00::/7 fe80::/10
+    acl blocked_domains dstdomain .minergate.com .nicehash.com .supportxmr.com .nanopool.org .2miners.com .poolin.com
+    http_access deny !Safe_ports
+    http_access deny CONNECT !SSL_ports
+    http_access deny private_ipv4
+    http_access deny private_ipv6
+    http_access deny blocked_domains
+    http_access allow all
+    request_body_max_size 256 MB
+    cache deny all
+    forwarded_for delete
+    via off
+    access_log stdio:/dev/stdout
+    cache_log /dev/stderr
+    pid_filename /tmp/squid.pid
+    coredump_dir /tmp
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gvisor-egress-proxy
+  namespace: default
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: gvisor-egress-proxy
+  template:
+    metadata:
+      labels:
+        app: gvisor-egress-proxy
+        sandbox.gvisor.dev/control-plane: "true"
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - name: squid
+        image: docker.io/ubuntu/squid@sha256:3de2e64f0ca6efdac3e98557607dc0f23050037f3885016d5d5bfcf9950501b8
+        args: ["-N", "-f", "/etc/squid/squid.conf"]
+        ports:
+        - {name: proxy, containerPort: 3128}
+        volumeMounts:
+        - {name: config, mountPath: /etc/squid/squid.conf, subPath: squid.conf, readOnly: true}
+        readinessProbe:
+          tcpSocket: {port: proxy}
+          periodSeconds: 5
+        livenessProbe:
+          tcpSocket: {port: proxy}
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        securityContext:
+          allowPrivilegeEscalation: false
+          runAsUser: 13
+          runAsGroup: 13
+          runAsNonRoot: true
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests: {cpu: 100m, memory: 256Mi}
+          limits: {cpu: "1", memory: 1Gi}
+      volumes:
+      - name: config
+        configMap:
+          name: gvisor-egress-proxy
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gvisor-egress-proxy
+  namespace: default
+spec:
+  selector:
+    app: gvisor-egress-proxy
+  ports:
+  - {name: proxy, port: 3128, targetPort: proxy}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gvisor-egress-proxy
+  namespace: default
+spec:
+  podSelector:
+    matchLabels:
+      app: gvisor-egress-proxy
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchExpressions:
+        - {key: gvisor-sandbox/tenant, operator: Exists}
+      podSelector:
+        matchLabels:
+          sandbox.platform/managed: "true"
+    - namespaceSelector:
+        matchLabels:
+          sandbox.gvisor.dev/purpose: neutral-instant-pool
+      podSelector:
+        matchLabels:
+          sandbox.platform/managed: "true"
+    ports:
+    - {protocol: TCP, port: 3128}
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    - ipBlock:
+        cidr: 172.20.0.10/32
+    ports:
+    - {protocol: UDP, port: 53}
+    - {protocol: TCP, port: 53}
+  - to:
     - ipBlock:
         cidr: 0.0.0.0/0
-        except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]
+        except: [10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4]
     ports:
     - {protocol: TCP, port: 80}
     - {protocol: TCP, port: 443}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gvisor-chatgpt-edge
+  namespace: default
+data:
+  nginx.conf: |
+    worker_processes auto;
+    pid /tmp/nginx.pid;
+    events { worker_connections 1024; }
+    http {
+      server_tokens off;
+      client_max_body_size 1m;
+      proxy_buffering off;
+      proxy_request_buffering off;
+      proxy_read_timeout 3600s;
+      proxy_send_timeout 3600s;
+      # The ALB may see many ChatGPT users behind shared OpenAI egress IPs;
+      # identity-level enforcement is performed by the DynamoDB request guard.
+      limit_req_zone $binary_remote_addr zone=per_ip:10m rate=100r/s;
+      upstream trusted_controller { server gvisor-chatgpt-storage.default.svc.cluster.local:8000; keepalive 32; }
+      server {
+        listen 8080;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy no-referrer always;
+        add_header X-Frame-Options DENY always;
+        location = /health { proxy_pass http://trusted_controller/ready; }
+        location / {
+          limit_req zone=per_ip burst=200 nodelay;
+          limit_except GET POST PUT PATCH DELETE HEAD OPTIONS { deny all; }
+          proxy_http_version 1.1;
+          proxy_set_header Host $host;
+          proxy_set_header X-Forwarded-Proto https;
+          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          proxy_set_header Connection "";
+          proxy_pass http://trusted_controller;
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gvisor-chatgpt-edge
+  namespace: default
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: gvisor-chatgpt-edge
+  template:
+    metadata:
+      labels:
+        app: gvisor-chatgpt-edge
+        sandbox.gvisor.dev/control-plane: "true"
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - name: edge
+        image: docker.io/nginxinc/nginx-unprivileged@sha256:27985295bdb22a1ef8f712863210bd5877c0f3006494a593e86b3fe0fa55467e
+        ports:
+        - {name: http, containerPort: 8080}
+        volumeMounts:
+        - {name: config, mountPath: /etc/nginx/nginx.conf, subPath: nginx.conf, readOnly: true}
+        readinessProbe:
+          httpGet: {path: /health, port: http}
+          periodSeconds: 5
+        livenessProbe:
+          httpGet: {path: /health, port: http}
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        securityContext:
+          allowPrivilegeEscalation: false
+          runAsNonRoot: true
+          capabilities:
+            drop: ["ALL"]
+          seccompProfile:
+            type: RuntimeDefault
+        resources:
+          requests: {cpu: 50m, memory: 64Mi}
+          limits: {cpu: 500m, memory: 256Mi}
+      volumes:
+      - name: config
+        configMap:
+          name: gvisor-chatgpt-edge
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gvisor-chatgpt-edge
+  namespace: default
+spec:
+  type: ClusterIP
+  selector:
+    app: gvisor-chatgpt-edge
+  ports:
+  - {name: http, port: 8080, targetPort: http}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gvisor-chatgpt-edge
+  namespace: default
+spec:
+  podSelector:
+    matchLabels:
+      app: gvisor-chatgpt-edge
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - ports:
+    - {protocol: TCP, port: 8080}
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    - ipBlock:
+        cidr: 172.20.0.10/32
+    ports:
+    - {protocol: UDP, port: 53}
+    - {protocol: TCP, port: 53}
+  - to:
+    - podSelector:
+        matchLabels:
+          app: gvisor-chatgpt-app
+    ports:
+    - {protocol: TCP, port: 8000}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -195,7 +463,7 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:59ed87eb1c044041e0b3ffd22baa89bc28f4438894578bbbe0c61dd4d774d504
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:633ced825d7259a9cdf094e301b54c9dde9adbea3ef1cfb8ce17588ff0477038
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
@@ -254,6 +522,12 @@ spec:
           value: gvisor-sandbox-automations
         - name: GVISOR_APP_AUTOMATION_WORKER_ENABLED
           value: "true"
+        - name: GVISOR_APP_DISTRIBUTED_GUARD_ENABLED
+          value: "true"
+        - name: GVISOR_APP_READ_REQUESTS_PER_MINUTE
+          value: "240"
+        - name: GVISOR_APP_WRITE_REQUESTS_PER_MINUTE
+          value: "60"
         - name: GVISOR_APP_CAPABILITY_SIGNING_SECRET
           valueFrom:
             secretKeyRef:
@@ -315,6 +589,8 @@ spec:
           value: "86400"
         - name: GVISOR_APP_SANDBOX_STORAGE_ENDPOINT
           value: http://gvisor-chatgpt-storage.default.svc.cluster.local:8000/storage/v1
+        - name: GVISOR_APP_SANDBOX_EGRESS_PROXY
+          value: http://gvisor-egress-proxy.default.svc.cluster.local:3128
         - name: GVISOR_APP_STORAGE_CLASS
           value: gvisor-gp3-encrypted
         - name: GVISOR_APP_STORAGE_RECONCILE_TIMEOUT_SECONDS
@@ -357,7 +633,7 @@ spec:
         - name: GVISOR_APP_CHECKPOINT_RESTORE
           value: "true"
         - name: GVISOR_APP_CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:59ed87eb1c044041e0b3ffd22baa89bc28f4438894578bbbe0c61dd4d774d504
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:633ced825d7259a9cdf094e301b54c9dde9adbea3ef1cfb8ce17588ff0477038
         - name: GVISOR_APP_MAX_INSTANT_WORKSPACE_GIB
           value: "20"
         # Common disposable CPU profiles claim one-time-use, tenant-neutral
@@ -383,9 +659,16 @@ spec:
           value: https://sandbox.vizpageai.com/mcp/read
         - name: GVISOR_APP_WRITE_SCOPE
           value: https://sandbox.vizpageai.com/mcp/write
+        startupProbe:
+          httpGet: {path: /health, port: 8000}
+          periodSeconds: 2
+          failureThreshold: 30
         readinessProbe:
-          tcpSocket:
-            port: 8000
+          httpGet: {path: /ready, port: 8000}
+          periodSeconds: 5
+        livenessProbe:
+          httpGet: {path: /health, port: 8000}
+          initialDelaySeconds: 10
           periodSeconds: 10
         securityContext:
           allowPrivilegeEscalation: false
@@ -398,6 +681,39 @@ spec:
           limits:
             cpu: "1"
             memory: 512Mi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gvisor-chatgpt-controller-ingress
+  namespace: default
+spec:
+  podSelector:
+    matchLabels:
+      app: gvisor-chatgpt-app
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: gvisor-chatgpt-edge
+    ports:
+    - {protocol: TCP, port: 8000}
+  - from:
+    - namespaceSelector:
+        matchExpressions:
+        - {key: gvisor-sandbox/tenant, operator: Exists}
+      podSelector:
+        matchLabels:
+          sandbox.platform/managed: "true"
+    - namespaceSelector:
+        matchLabels:
+          sandbox.gvisor.dev/purpose: neutral-instant-pool
+      podSelector:
+        matchLabels:
+          sandbox.platform/managed: "true"
+    ports:
+    - {protocol: TCP, port: 8000}
 ---
 apiVersion: v1
 kind: Service
@@ -418,16 +734,11 @@ kind: Service
 metadata:
   name: gvisor-chatgpt-app
   namespace: default
-  annotations:
-    service.beta.kubernetes.io/aws-load-balancer-ssl-cert: arn:aws:acm:us-east-1:045064753427:certificate/8bfa5c59-8c07-428d-aea2-aa59749c7aac
-    service.beta.kubernetes.io/aws-load-balancer-backend-protocol: http
-    service.beta.kubernetes.io/aws-load-balancer-ssl-ports: "443"
-    service.beta.kubernetes.io/aws-load-balancer-connection-idle-timeout: "3600"
 spec:
-  type: LoadBalancer
+  type: ClusterIP
   selector:
     app: gvisor-chatgpt-app
   ports:
-  - name: https
-    port: 443
+  - name: http
+    port: 8000
     targetPort: 8000

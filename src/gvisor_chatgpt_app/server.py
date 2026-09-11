@@ -75,6 +75,7 @@ from .database_gateway import (
     reconcile_database_gateway,
 )
 from .database_gateway_migration import cleanup_retired_legacy_gateways
+from .request_guard import DistributedRequestGuard, operation_is_write
 
 LOGGER = logging.getLogger(__name__)
 
@@ -106,7 +107,7 @@ DEFAULT_GPU_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox
 DEFAULT_CODEX_IMAGE = (
     "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:ca7ee2bcd059fbeac67d706502611a1a1754f5668973b2b2e0f6e3a04bb1350f"
 )
-TENANT_RESOURCES_VERSION = "20260903.1"
+TENANT_RESOURCES_VERSION = "20260909.1"
 NEUTRAL_POOL_NAMESPACE_DEFAULT = "gvisor-instant-pool"
 INSTANT_NODE_SELECTOR = {"karpenter.sh/capacity-type": "on-demand"}
 _TENANT_RECORD_CACHE: ContextVar[tuple[str, str, float, dict[str, str]] | None] = ContextVar(
@@ -203,7 +204,11 @@ def _offload(function: Callable[P, R]) -> Callable[P, Awaitable[R]]:
 
     @functools.wraps(function)
     async def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
-        return await asyncio.to_thread(function, *args, **kwargs)
+        def guarded_call() -> R:
+            _enforce_request_guard(function.__name__)
+            return function(*args, **kwargs)
+
+        return await asyncio.to_thread(guarded_call)
 
     return wrapped
 
@@ -605,6 +610,26 @@ def _automation_store() -> ControlPlaneStore:
     return ControlPlaneStore.from_environment()
 
 
+@functools.lru_cache(maxsize=1)
+def _request_guard() -> DistributedRequestGuard | None:
+    table_name = os.getenv("GVISOR_APP_AUTOMATION_TABLE")
+    enabled = os.getenv("GVISOR_APP_DISTRIBUTED_GUARD_ENABLED", "true").lower()
+    if not table_name or enabled not in {"1", "true", "yes"}:
+        return None
+    import boto3
+
+    table = boto3.resource("dynamodb", region_name=os.getenv("AWS_REGION", "us-east-1")).Table(table_name)
+    return DistributedRequestGuard(table)
+
+
+def _enforce_request_guard(operation: str) -> None:
+    guard = _request_guard()
+    if guard is None:
+        return
+    _, _, identity_hash = _identity()
+    guard.enforce(identity_hash, operation, write=operation_is_write(operation))
+
+
 def _capability_secret() -> bytes:
     value = os.getenv("GVISOR_APP_CAPABILITY_SIGNING_SECRET", "")
     if len(value.encode()) < 32:
@@ -790,6 +815,11 @@ def _sandbox_s3_env(alias: str) -> dict[str, str]:
         "http://gvisor-chatgpt-storage:8000/storage/v1",
     ).rstrip("/")
     region = os.getenv("AWS_REGION", "us-east-1")
+    proxy = os.getenv(
+        "GVISOR_APP_SANDBOX_EGRESS_PROXY",
+        "http://gvisor-egress-proxy.default.svc.cluster.local:3128",
+    )
+    no_proxy = "127.0.0.1,localhost,gvisor-chatgpt-storage.default.svc.cluster.local"
     return {
         "AWS_REGION": region,
         "AWS_DEFAULT_REGION": region,
@@ -800,6 +830,12 @@ def _sandbox_s3_env(alias: str) -> dict[str, str]:
         "SANDBOX_ARTIFACT_S3_PREFIX": artifact_prefix,
         "SANDBOX_ARTIFACT_STORAGE_ENDPOINT": f"{endpoint}/{internal_name}/objects",
         "SANDBOX_STORAGE_TOKEN": _storage_token(internal_name),
+        "HTTP_PROXY": proxy,
+        "HTTPS_PROXY": proxy,
+        "http_proxy": proxy,
+        "https_proxy": proxy,
+        "NO_PROXY": no_proxy,
+        "no_proxy": no_proxy,
     }
 
 
@@ -1638,16 +1674,13 @@ def _ensure_tenant_resources(
             client.V1NetworkPolicyEgressRule(
                 to=[
                     client.V1NetworkPolicyPeer(
-                        ip_block=client.V1IPBlock(
-                            cidr="0.0.0.0/0",
-                            _except=["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"],
-                        )
+                        namespace_selector=client.V1LabelSelector(
+                            match_labels={"kubernetes.io/metadata.name": "default"}
+                        ),
+                        pod_selector=client.V1LabelSelector(match_labels={"app": "gvisor-egress-proxy"}),
                     )
                 ],
-                ports=[
-                    client.V1NetworkPolicyPort(port=80, protocol="TCP"),
-                    client.V1NetworkPolicyPort(port=443, protocol="TCP"),
-                ],
+                ports=[client.V1NetworkPolicyPort(port=3128, protocol="TCP")],
             ),
         ]
         if database_enabled():
@@ -2026,6 +2059,18 @@ def create_app() -> FastMCP:
 
     def storage_error(message: str, status_code: int) -> JSONResponse:
         return JSONResponse({"error": message}, status_code=status_code)
+
+    @app.custom_route("/health", methods=["GET"], name="health", include_in_schema=False)
+    async def health(_: Request) -> Response:
+        return JSONResponse({"status": "ok", "version": APP_VERSION})
+
+    @app.custom_route("/ready", methods=["GET"], name="ready", include_in_schema=False)
+    async def ready(_: Request) -> Response:
+        required = ("GVISOR_APP_RESOURCE_URL", "GVISOR_APP_S3_BUCKET", "GVISOR_APP_USER_TABLE")
+        missing = [name for name in required if not os.getenv(name)]
+        if missing:
+            return JSONResponse({"status": "not-ready", "missing": missing}, status_code=503)
+        return JSONResponse({"status": "ready", "version": APP_VERSION})
 
     @app.custom_route(
         "/billing/success",
@@ -2512,6 +2557,10 @@ def create_app() -> FastMCP:
             payment_intent_data={"metadata": metadata},
             success_url=os.environ["GVISOR_APP_BILLING_SUCCESS_URL"],
             cancel_url=os.environ["GVISOR_APP_BILLING_CANCEL_URL"],
+            idempotency_key=(
+                f"sandbox-credit-checkout-{record['identity_hash']}-{amount_usd}-"
+                f"{int(time.time()) // 300}"
+            ),
         )
         return {
             "credit_usd": amount_usd,
