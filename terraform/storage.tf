@@ -219,9 +219,10 @@ resource "kubernetes_storage_class_v1" "gp3" {
   allow_volume_expansion = true
 
   parameters = {
-    type      = "gp3"
-    encrypted = "true"
-    fsType    = "ext4"
+    type               = "gp3"
+    encrypted          = "true"
+    fsType             = "ext4"
+    tagSpecification_1 = "sandbox.gvisor.dev/managed=true"
   }
 
   depends_on = [aws_eks_addon.ebs_csi]

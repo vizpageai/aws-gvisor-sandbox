@@ -138,6 +138,19 @@ def _runtime_release_digest() -> str:
     on what is really on disk instead of on an advertised label.
     """
 
+    bundle_marker = RUNTIME_BIN_ROOT / "gvisor-bin" / ".bundle-sha256"
+    try:
+        bundle_sha256 = bundle_marker.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        bundle_sha256 = ""
+    if bundle_sha256:
+        if not re.fullmatch(r"[0-9a-f]{64}", bundle_sha256):
+            raise ValueError("installed gVisor bundle marker is not a SHA-256 digest")
+        return bundle_sha256[:12]
+
+    # Compatibility fallback for nodes installed before gVisor split its
+    # runtime into independently executed sidecars. New checkpoint-capable
+    # nodes always carry the immutable full-bundle marker above.
     shim = _digest(RUNTIME_BIN_ROOT / "containerd-shim-runsc-v1")
     runsc = _digest(RUNTIME_BIN_ROOT / "runsc")
     return hashlib.sha256(f"{shim}:{runsc}".encode()).hexdigest()[:12]

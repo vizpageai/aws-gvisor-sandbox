@@ -77,6 +77,7 @@ class ControllerConfig:
     helper_progress_grace_seconds: int = 900
     spot_retire_grace_seconds: int = 30
     request_retention_seconds: int = 86400
+    runtime_migrations: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def from_env(cls) -> ControllerConfig:
@@ -85,6 +86,17 @@ class ControllerConfig:
         if not bucket or not image:
             raise RuntimeError("CHECKPOINT_S3_BUCKET and CHECKPOINT_HELPER_IMAGE are required")
         regions = tuple(filter(None, (item.strip() for item in os.getenv("CHECKPOINT_COPY_REGIONS", "").split(","))))
+        migrations_value = os.getenv("CHECKPOINT_RUNTIME_MIGRATIONS", "{}").strip()
+        try:
+            migrations_object = json.loads(migrations_value)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("CHECKPOINT_RUNTIME_MIGRATIONS must be a JSON object") from exc
+        if not isinstance(migrations_object, dict) or not all(
+            isinstance(source, str) and isinstance(destination, str)
+            for source, destination in migrations_object.items()
+        ):
+            raise RuntimeError("CHECKPOINT_RUNTIME_MIGRATIONS must map runtime release strings")
+        migrations = tuple(sorted(migrations_object.items()))
         return cls(
             bucket=bucket,
             image=image,
@@ -119,6 +131,7 @@ class ControllerConfig:
                 os.getenv("CHECKPOINT_SPOT_RETIRE_GRACE_SECONDS", "30")
             ),
             request_retention_seconds=int(os.getenv("CHECKPOINT_REQUEST_RETENTION_SECONDS", "86400")),
+            runtime_migrations=migrations,
         )
 
 
@@ -911,14 +924,18 @@ class CheckpointController:
         current_image = deployment.spec.template.spec.containers[0].image
         expected_runtime = annotations.get(f"{LATEST_PREFIX}runtimeClass", "")
         current_runtime = deployment.spec.template.spec.runtime_class_name or ""
-        runtime_release = annotations.get(f"{LATEST_PREFIX}runtimeRelease")
+        source_runtime_release = annotations.get(f"{LATEST_PREFIX}runtimeRelease")
         restore_format = annotations.get(f"{LATEST_PREFIX}restoreFormat")
         if not expected_image or current_image != expected_image:
             raise RuntimeError("sandbox image changed after checkpoint; refusing incompatible restore")
         if current_runtime != expected_runtime:
             raise RuntimeError("sandbox runtime class changed after checkpoint; refusing incompatible restore")
-        if not runtime_release or restore_format != "directory-v1":
+        if not source_runtime_release or restore_format != "directory-v1":
             raise RuntimeError("checkpoint has no compatible gVisor runtime metadata")
+        runtime_release = dict(getattr(self.settings, "runtime_migrations", ())).get(
+            source_runtime_release,
+            source_runtime_release,
+        )
         workspace = self._workspace_binding(deployment, namespace)
         source_zone = workspace["zone"] if workspace else None
         gpu = self._deployment_uses_gpu(deployment)
@@ -1018,7 +1035,11 @@ class CheckpointController:
             "sha256": sha256,
             "nodeName": staged["nodeName"],
             "podName": pod.metadata.name,
+            "runtimeRelease": runtime_release,
         }
+        if runtime_release != source_runtime_release:
+            result["sourceRuntimeRelease"] = source_runtime_release
+            result["runtimeMigration"] = "allowlisted"
         if migration:
             result.update(
                 {
@@ -1248,7 +1269,12 @@ class CheckpointController:
                 tolerations.append(
                     client.V1Toleration(key="nvidia.com/gpu", operator="Exists", effect="NoSchedule")
                 )
-        helper_requests: dict[str, str] = {"cpu": "100m", "memory": "256Mi"}
+        # Upload helpers must run on the sandbox's existing node because the
+        # kubelet checkpoint archive is host-local. Keep the CPU reservation
+        # below the platform's node headroom so a nearly full sandbox cannot
+        # make its own recovery point unschedulable. The limit still permits a
+        # burst while hashing/compressing the archive.
+        helper_requests: dict[str, str] = {"cpu": "10m", "memory": "256Mi"}
         helper_limits: dict[str, str] = {"cpu": "1", "memory": "2Gi"}
         if gpu and operation == "download":
             # Requiring the device resource gates staging on a fully initialized
@@ -1303,7 +1329,21 @@ class CheckpointController:
         self.core.create_namespaced_pod(self.settings.helper_namespace, pod)
         try:
             completed = self._wait_helper(helper_name, timeout or 900)
-            logs = self.core.read_namespaced_pod_log(helper_name, self.settings.helper_namespace, container="helper")
+            try:
+                logs = self.core.read_namespaced_pod_log(
+                    helper_name,
+                    self.settings.helper_namespace,
+                    container="helper",
+                )
+            except Exception:
+                if completed.status.phase == "Succeeded":
+                    raise
+                # A pod can fail admission or scheduling before Kubernetes
+                # creates its container, in which case the log endpoint
+                # returns 400 and would otherwise hide the useful pod reason.
+                reason = getattr(completed.status, "reason", None) or "Unknown"
+                message = getattr(completed.status, "message", None) or "no container logs available"
+                logs = f"{reason}: {message}"
             if completed.status.phase != "Succeeded":
                 raise RuntimeError(f"checkpoint helper failed: {logs[-1500:]}")
             result = _parse_helper_result(logs)
@@ -1417,6 +1457,10 @@ class CheckpointController:
         self._wait_snapshot_completed(snapshot_id)
         source = self.ec2.describe_volumes(VolumeIds=[binding["volumeId"]])["Volumes"][0]
         token = hashlib.sha256(f"{namespace}:{sandbox}:{request_uid}:{target_zone}".encode()).hexdigest()
+        suffix = token[:10]
+        namespace_hash = hashlib.sha256(namespace.encode()).hexdigest()[:8]
+        pv_name = f"gvisor-xaz-{namespace_hash}-{sandbox[:31].rstrip('-')}-{suffix}".lower()
+        pvc_name = f"{sandbox[:41].rstrip('-')}-xaz-{suffix}".lower()
         create_args: dict[str, Any] = {
             "AvailabilityZone": target_zone,
             "SnapshotId": snapshot_id,
@@ -1427,6 +1471,13 @@ class CheckpointController:
                 {
                     "ResourceType": "volume",
                     "Tags": [
+                        # AmazonEBSCSIDriverPolicy intentionally permits volume
+                        # deletion only when one of the CSI ownership tags is
+                        # present. Cross-AZ volumes are controller-created, so
+                        # add the same ownership marker used by dynamic CSI
+                        # volumes or the PV remains stuck in Released forever.
+                        {"Key": "ebs.csi.aws.com/cluster", "Value": "true"},
+                        {"Key": "CSIVolumeName", "Value": pvc_name},
                         {"Key": "sandbox.gvisor.dev/managed", "Value": "true"},
                         {"Key": "sandbox.gvisor.dev/namespace", "Value": namespace},
                         {"Key": "sandbox.gvisor.dev/sandbox", "Value": sandbox},
@@ -1442,10 +1493,6 @@ class CheckpointController:
         new_volume_id = self.ec2.create_volume(**create_args)["VolumeId"]
         self._wait_volume_available(new_volume_id)
 
-        suffix = token[:10]
-        namespace_hash = hashlib.sha256(namespace.encode()).hexdigest()[:8]
-        pv_name = f"gvisor-xaz-{namespace_hash}-{sandbox[:31].rstrip('-')}-{suffix}".lower()
-        pvc_name = f"{sandbox[:41].rstrip('-')}-xaz-{suffix}".lower()
         capacity = f"{source['Size']}Gi"
         access_modes = list(binding["pvc"].spec.access_modes or ["ReadWriteOnce"])
         storage_class = binding["pvc"].spec.storage_class_name or ""

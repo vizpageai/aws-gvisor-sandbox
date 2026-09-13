@@ -133,3 +133,8 @@ output "mcp_waf_arn" {
   description = "Regional WAF web ACL protecting the MCP ALB."
   value       = try(aws_wafv2_web_acl.mcp[0].arn, null)
 }
+
+output "operations_sns_topic_arn" {
+  description = "SNS topic used by actionable production alarms."
+  value       = try(aws_sns_topic.operations[0].arn, null)
+}

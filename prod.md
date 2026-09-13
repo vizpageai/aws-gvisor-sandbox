@@ -97,6 +97,16 @@ The custom checkpoint-enabled `runsc` and containerd shim remain higher-risk, no
 
 ### 8. Add production observability
 
+Status: the minimal-cost operational baseline is implemented and deployed. It uses the
+built-in EKS Fargate log router with 14-day retention, a management-events-only
+multi-Region CloudTrail with 90-day S3 retention, SNS delivery for the existing
+checkpoint alarms, and seven daily recovery points for explicitly tagged durable EBS
+workspaces. Instant/disposable sandboxes are excluded from backups. The alarm email
+subscription has been created and is pending recipient confirmation.
+
+Higher-cost managed detection products and always-on observability compute remain
+disabled until usage or risk justifies them.
+
 - Centralize application, Kubernetes, ALB/WAF, CloudTrail, and audit logs.
 - Add metrics and alarms for MCP latency and errors, queue depth, sandbox startup, Karpenter failures, Spot interruptions, GPU availability, database health, billing failures, and spending anomalies.
 - Enable GuardDuty and Security Hub where appropriate.
@@ -104,7 +114,11 @@ The custom checkpoint-enabled `runsc` and containerd shim remain higher-risk, no
 
 ## ChatGPT publication requirements
 
-- Publish working privacy, terms, and support pages. The tested `/privacy`, `/terms`, and `/support` URLs currently return 404.
+Status: public privacy, terms, acceptable-use, and support endpoints and corrected MCP
+tool annotations are implemented and deployed. The policies still require owner/legal review, the
+support mailbox must exist, and the deployed connector must be refreshed before review.
+
+- Keep the deployed `/privacy`, `/terms`, `/acceptable-use`, and `/support` pages available and have their content reviewed by the service owner/legal counsel.
 - Complete OpenAI business or individual verification.
 - Supply reliable review credentials that need no MFA, email verification, or additional setup.
 - Correct MCP annotations:
@@ -126,7 +140,7 @@ Reference: [OpenAI remote MCP review requirements](https://developers.openai.com
   - Image signing and admission verification.
   - Deployment and canary automation.
   - Meaningful integration, load, and failure testing.
-- Python dependencies are range-based without a deployment lock file, while container builds install packages from the public package index. Make builds reproducible.
+- The MCP production image now resolves through `requirements-chatgpt.lock`; update and review that lock deliberately with dependency upgrades.
 - Static websites belonging to different tenants currently share a browser origin. Use tenant-specific hostnames or a deliberately isolated content domain with CSP and abuse/takedown controls.
 
 The broader backlog remains in `todo.md`.

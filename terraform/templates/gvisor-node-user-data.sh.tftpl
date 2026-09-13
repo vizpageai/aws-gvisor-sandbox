@@ -21,6 +21,10 @@ install -o root -g root -m 0755 runsc /usr/local/bin/runsc
 install -o root -g root -m 0755 containerd-shim-runsc-v1 /usr/local/bin/containerd-shim-runsc-v1
 install -o root -g root -d /usr/local/bin/gvisor-bin
 find gvisor-bin -maxdepth 1 -type f -exec install -o root -g root -m 0755 '{}' /usr/local/bin/gvisor-bin/ \;
+%{ if custom_bundle_s3_uri != "" ~}
+printf '%s\n' "${custom_bundle_sha256}" > /usr/local/bin/gvisor-bin/.bundle-sha256
+chmod 0444 /usr/local/bin/gvisor-bin/.bundle-sha256
+%{ endif ~}
 
 %{ if restore_shim_s3_uri != "" ~}
 # Kubernetes restore support is not in a stable gVisor release yet. Replace

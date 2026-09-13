@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 PlanName = Literal["free", "personal", "builder", "advanced"]
+CreditAction = Literal["none", "reset", "upgrade"]
 
 
 @dataclass(frozen=True)
@@ -99,6 +100,7 @@ class BillingStore:
                 UpdateExpression=(
                     "SET billing_plan=:plan, billing_subscription_status=:status, "
                     "billing_credit_period=:period, billing_included_microusd=:credit, "
+                    "billing_period_consumed_microusd=:zero, "
                     "billing_purchased_microusd=if_not_exists(billing_purchased_microusd,:zero), "
                     "billing_version=if_not_exists(billing_version,:zero)+:one"
                 ),
@@ -121,13 +123,34 @@ class BillingStore:
         selected = plan(str(item.get("billing_plan", "free")))
         included = int(item.get("billing_included_microusd", 0))
         purchased = int(item.get("billing_purchased_microusd", 0))
+        allocation = int(
+            item.get(
+                "billing_plan_credit_allocation_microusd",
+                selected.included_credit_cents * MICRO_USD_PER_CENT,
+            )
+        )
+        consumed = int(
+            item.get(
+                "billing_period_consumed_microusd",
+                max(0, allocation - included),
+            )
+        )
         return {
             "plan": selected.public(),
             "subscription_status": str(item.get("billing_subscription_status", "none")),
             "included_credit_usd": round(included / 1_000_000, 6),
             "purchased_credit_usd": round(purchased / 1_000_000, 6),
             "available_credit_usd": round((included + purchased) / 1_000_000, 6),
+            "remaining_credit_usd": round((included + purchased) / 1_000_000, 6),
+            "used_credit_usd": round(consumed / 1_000_000, 6),
+            "included_credit_remaining_usd": round(included / 1_000_000, 6),
+            "purchased_credit_remaining_usd": round(purchased / 1_000_000, 6),
             "credit_period": item.get("billing_credit_period"),
+            "can_manage_subscription": bool(item.get("stripe_customer_id")),
+            "has_active_subscription": str(
+                item.get("billing_subscription_status", "none")
+            )
+            in ACTIVE_SUBSCRIPTION_STATUSES,
             "overage_enabled": False,
         }
 
@@ -216,6 +239,8 @@ class BillingStore:
                     Key={"identity_hash": item["identity_hash"]},
                     UpdateExpression=(
                         "SET billing_included_microusd=:included, billing_purchased_microusd=:purchased, "
+                        "billing_period_consumed_microusd="
+                        "if_not_exists(billing_period_consumed_microusd,:zero)+:charged, "
                         "billing_version=:next, billing_metered_through.#sandbox=:through"
                     ),
                     ConditionExpression="attribute_not_exists(billing_version) OR billing_version=:version",
@@ -223,6 +248,8 @@ class BillingStore:
                     ExpressionAttributeValues={
                         ":included": new_included,
                         ":purchased": new_purchased,
+                        ":zero": 0,
+                        ":charged": charged,
                         ":next": version + 1,
                         ":version": version,
                         ":through": through,
@@ -241,6 +268,7 @@ class BillingStore:
         update_expression: str,
         values: dict[str, Any],
         names: dict[str, str] | None = None,
+        condition_expression: str = "attribute_exists(identity_hash)",
     ) -> bool:
         from botocore.exceptions import ClientError
 
@@ -258,7 +286,7 @@ class BillingStore:
             # update expressions.
             "Key": {"identity_hash": identity_hash},
             "UpdateExpression": update_expression,
-            "ConditionExpression": "attribute_exists(identity_hash)",
+            "ConditionExpression": condition_expression,
             "ExpressionAttributeValues": values,
         }
         if names:
@@ -317,18 +345,29 @@ class BillingStore:
         requested_plan: str,
         status: str,
         *,
-        grant_monthly_credit: bool,
+        credit_action: CreditAction = "none",
         period: str | None = None,
     ) -> bool:
         selected = plan(requested_plan)
         if selected.name == "free":
             raise ValueError("free does not have a Stripe subscription")
         effective = selected.name if status in ACTIVE_SUBSCRIPTION_STATUSES else "free"
-        included = (
-            selected.included_credit_cents * MICRO_USD_PER_CENT
-            if grant_monthly_credit and effective != "free"
-            else 0
-        )
+        if credit_action not in {"none", "reset", "upgrade"}:
+            raise ValueError("unknown subscription credit action")
+        if effective == "free":
+            credit_action = "none"
+        if credit_action == "upgrade":
+            return self._apply_paid_upgrade(
+                identity_hash,
+                event_id,
+                customer,
+                subscription,
+                selected,
+                status,
+                period or _month(),
+            )
+
+        included = selected.included_credit_cents * MICRO_USD_PER_CENT
         expression = (
             "SET stripe_customer_id=:customer, stripe_subscription_id=:subscription, "
             "billing_plan=:plan, billing_subscription_status=:status, "
@@ -342,14 +381,107 @@ class BillingStore:
             ":zero": 0,
             ":one": 1,
         }
-        if grant_monthly_credit:
-            expression += ", billing_included_microusd=:credit, billing_credit_period=:period"
+        if credit_action == "reset":
+            expression += (
+                ", billing_included_microusd=:credit, billing_credit_period=:period, "
+                "billing_plan_credit_allocation_microusd=:credit, "
+                "billing_period_consumed_microusd=:zero"
+            )
             values[":credit"] = included
             values[":period"] = period or _month()
         elif effective == "free":
-            expression += ", billing_included_microusd=:credit"
+            expression += (
+                ", billing_included_microusd=:credit, "
+                "billing_plan_credit_allocation_microusd=:credit"
+            )
             values[":credit"] = 0
         return self._event_transaction(identity_hash, event_id, expression, values)
+
+    def _apply_paid_upgrade(
+        self,
+        identity_hash: str,
+        event_id: str,
+        customer: str,
+        subscription: str,
+        selected: Plan,
+        status: str,
+        period: str,
+    ) -> bool:
+        """Top up only a paid plan's allowance difference for the current period.
+
+        The allocation is a high-water mark. A downgrade followed by another
+        upgrade in one billing period therefore cannot mint the same credit
+        twice, and metering can continue updating the remaining balance without
+        racing this additive grant.
+        """
+
+        from botocore.exceptions import ClientError
+
+        target = selected.included_credit_cents * MICRO_USD_PER_CENT
+        for _ in range(5):
+            account = self.table.get_item(
+                Key={"identity_hash": identity_hash}, ConsistentRead=True
+            ).get("Item", {})
+            if not account:
+                raise KeyError("billing tenant does not exist")
+            stored_allocation = account.get("billing_plan_credit_allocation_microusd")
+            if stored_allocation is None:
+                current_name = str(account.get("billing_plan", "free"))
+                try:
+                    current = plan(current_name)
+                except ValueError:
+                    current = PLANS["free"]
+                previous = (
+                    current.included_credit_cents * MICRO_USD_PER_CENT
+                    if account.get("billing_credit_period") == period
+                    else 0
+                )
+                allocation_condition = "attribute_not_exists(#allocation)"
+            else:
+                previous = int(stored_allocation)
+                allocation_condition = "#allocation=:previous_allocation"
+            allocation = max(previous, target)
+            delta = allocation - previous
+            values: dict[str, Any] = {
+                ":customer": customer,
+                ":subscription": subscription,
+                ":plan": selected.name,
+                ":status": status,
+                ":zero": 0,
+                ":one": 1,
+                ":delta": delta,
+                ":allocation": allocation,
+                ":period": period,
+            }
+            if stored_allocation is not None:
+                values[":previous_allocation"] = previous
+            try:
+                return self._event_transaction(
+                    identity_hash,
+                    event_id,
+                    (
+                        "SET stripe_customer_id=:customer, stripe_subscription_id=:subscription, "
+                        "billing_plan=:plan, billing_subscription_status=:status, "
+                        "billing_included_microusd=if_not_exists(billing_included_microusd,:zero)+:delta, "
+                        "billing_plan_credit_allocation_microusd=:allocation, "
+                        "billing_credit_period=:period, "
+                        "billing_version=if_not_exists(billing_version,:zero)+:one"
+                    ),
+                    values,
+                    names={"#allocation": "billing_plan_credit_allocation_microusd"},
+                    condition_expression=(
+                        f"attribute_exists(identity_hash) AND ({allocation_condition})"
+                    ),
+                )
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") != "TransactionCanceledException":
+                    raise
+                marker = self.table.get_item(
+                    Key={"identity_hash": f"stripe_event#{event_id}"}, ConsistentRead=True
+                ).get("Item")
+                if marker:
+                    return False
+        raise RuntimeError("subscription credit allocation changed too frequently; retry webhook")
 
 
 def hourly_rate_microusd(*, cpu: int = 1, memory_gib: int = 2, gpu_type: str | None = None) -> int:
@@ -456,7 +588,12 @@ def process_stripe_event(store: BillingStore, event: Any) -> bool:
             if period_start
             else _month()
         )
-        grant = obj.get("billing_reason") in {"subscription_create", "subscription_cycle"}
+        billing_reason = str(obj.get("billing_reason") or "")
+        credit_action: CreditAction = "none"
+        if billing_reason in {"subscription_create", "subscription_cycle"}:
+            credit_action = "reset"
+        elif billing_reason == "subscription_update":
+            credit_action = "upgrade"
         return store.apply_subscription(
             identity_hash,
             event_id,
@@ -464,7 +601,7 @@ def process_stripe_event(store: BillingStore, event: Any) -> bool:
             str(subscription["id"]),
             requested_plan,
             str(subscription["status"]),
-            grant_monthly_credit=grant,
+            credit_action=credit_action,
             period=period,
         )
 
@@ -478,6 +615,12 @@ def process_stripe_event(store: BillingStore, event: Any) -> bool:
         metadata = dict(subscription.get("metadata") or {})
         if metadata.get("service") != "sandbox":
             return False
+        # An active subscription update can precede payment of its upgrade
+        # invoice. Entitlements and included credit are changed only by the
+        # corresponding signed invoice.paid event. Inactive states are applied
+        # immediately so canceled or unpaid accounts cannot retain access.
+        if str(subscription["status"]) in ACTIVE_SUBSCRIPTION_STATUSES:
+            return False
         return store.apply_subscription(
             metadata["identity_hash"],
             event_id,
@@ -485,6 +628,6 @@ def process_stripe_event(store: BillingStore, event: Any) -> bool:
             str(subscription["id"]),
             subscription_plan(subscription),
             str(subscription["status"]),
-            grant_monthly_credit=False,
+            credit_action="none",
         )
     return False

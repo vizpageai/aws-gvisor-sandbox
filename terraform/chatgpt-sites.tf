@@ -104,7 +104,14 @@ resource "aws_cloudfront_distribution" "chatgpt_static_sites" {
 
   viewer_certificate {
     cloudfront_default_certificate = true
-    minimum_protocol_version       = "TLSv1.2_2021"
+  }
+
+  # CloudFront normalizes the empty OAI required for OAC-only S3 origins to
+  # null. The provider models origins as a set, so it cannot ignore only that
+  # nested value; ignore the immutable origin block to prevent endless no-op
+  # distribution updates. OAC and bucket-policy resources remain managed.
+  lifecycle {
+    ignore_changes = [origin]
   }
 
   tags = local.tags

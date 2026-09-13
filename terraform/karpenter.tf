@@ -72,6 +72,7 @@ resource "aws_iam_role_policy" "checkpoint_restore_shim" {
       Resource = [
         "arn:aws:s3:::${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_shim_s3_key}",
         "arn:aws:s3:::${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_runsc_s3_key}",
+        "arn:aws:s3:::${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_bundle_s3_key}",
         "arn:aws:s3:::${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_criu_bundle_s3_key}",
       ]
     }]
@@ -164,20 +165,22 @@ resource "helm_release" "karpenter_resources" {
   timeout   = 600
 
   values = [yamlencode({
-    clusterName     = module.eks.cluster_name
-    nodeRole        = module.karpenter[0].node_iam_role_name
-    amiID           = data.aws_ami.ubuntu_eks.id
-    fractionalAmiID = var.g6f_prebaked_ami_id
-    rootDeviceName  = data.aws_ami.ubuntu_eks.root_device_name
-    subnetIDs       = module.vpc.private_subnets
-    gpuSubnetIDs    = concat(module.vpc.private_subnets, aws_subnet.karpenter_gpu_overflow[*].id)
-    securityGroupID = module.eks.node_security_group_id
-    tags            = local.tags
+    clusterName       = module.eks.cluster_name
+    nodeRole          = module.karpenter[0].node_iam_role_name
+    amiID             = data.aws_ami.ubuntu_eks.id
+    gpuAmiID          = data.aws_ami.ubuntu_eks_gpu.id
+    fractionalAmiID   = var.g6f_prebaked_ami_id
+    rootDeviceName    = data.aws_ami.ubuntu_eks.root_device_name
+    gpuRootDeviceName = data.aws_ami.ubuntu_eks_gpu.root_device_name
+    subnetIDs         = module.vpc.private_subnets
+    gpuSubnetIDs      = concat(module.vpc.private_subnets, aws_subnet.karpenter_gpu_overflow[*].id)
+    securityGroupID   = module.eks.node_security_group_id
+    tags              = local.tags
     # Checkpoints are compatible with the exact patched runsc build, not merely
     # its upstream release. Including the reviewed binary digest in the node
     # label prevents an old checkpoint from being restored by a different local
     # patch revision while still downloading the pinned upstream release below.
-    gvisorRelease           = var.enable_checkpoint_restore ? "${var.gvisor_release_version}-restore-${substr(sha256(join(":", [var.checkpoint_restore_shim_sha256, var.checkpoint_restore_runsc_sha256])), 0, 12)}" : var.gvisor_release_version
+    gvisorRelease           = var.enable_checkpoint_restore ? "${var.gvisor_release_version}-restore-${substr(var.checkpoint_restore_bundle_sha256, 0, 12)}" : var.gvisor_release_version
     fractionalGvisorRelease = "${local.g6f_grid_driver.gvisor_version}-vgpu-${substr(var.g6f_nvproxy_bundle_sha256 != null ? var.g6f_nvproxy_bundle_sha256 : sha256("disabled"), 0, 12)}"
     restoreEnabled          = var.enable_checkpoint_restore
     cpu = {
@@ -205,8 +208,8 @@ resource "helm_release" "karpenter_resources" {
         restore_shim_sha256    = var.enable_checkpoint_restore ? var.checkpoint_restore_shim_sha256 : ""
         restore_runsc_s3_uri   = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_runsc_s3_key}" : ""
         restore_runsc_sha256   = var.enable_checkpoint_restore ? var.checkpoint_restore_runsc_sha256 : ""
-        custom_bundle_s3_uri   = ""
-        custom_bundle_sha256   = ""
+        custom_bundle_s3_uri   = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_bundle_s3_key}" : ""
+        custom_bundle_sha256   = var.enable_checkpoint_restore ? var.checkpoint_restore_bundle_sha256 : ""
         nvproxy_capabilities   = "utility,compute"
         criu_bundle_s3_uri     = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_criu_bundle_s3_key}" : ""
         criu_bundle_sha256     = var.enable_checkpoint_restore ? var.checkpoint_criu_bundle_sha256 : ""
@@ -232,8 +235,8 @@ resource "helm_release" "karpenter_resources" {
         restore_shim_sha256    = var.enable_checkpoint_restore ? var.checkpoint_restore_shim_sha256 : ""
         restore_runsc_s3_uri   = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_runsc_s3_key}" : ""
         restore_runsc_sha256   = var.enable_checkpoint_restore ? var.checkpoint_restore_runsc_sha256 : ""
-        custom_bundle_s3_uri   = ""
-        custom_bundle_sha256   = ""
+        custom_bundle_s3_uri   = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_bundle_s3_key}" : ""
+        custom_bundle_sha256   = var.enable_checkpoint_restore ? var.checkpoint_restore_bundle_sha256 : ""
         nvproxy_capabilities   = "utility,compute"
         criu_bundle_s3_uri     = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_criu_bundle_s3_key}" : ""
         criu_bundle_sha256     = var.enable_checkpoint_restore ? var.checkpoint_criu_bundle_sha256 : ""

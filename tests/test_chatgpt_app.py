@@ -5,6 +5,7 @@ import inspect
 import os
 import threading
 import unittest
+import urllib.parse
 from unittest.mock import MagicMock, patch
 
 from mcp.server.auth.provider import AccessToken
@@ -459,6 +460,301 @@ class ChatGptAppTests(unittest.TestCase):
         self.assertEqual(server._content_type("asset.unknown-extension"), "application/octet-stream")
         with self.assertRaises(ValueError):
             server._content_type("index.html", "text/html\r\nX-Evil: true")
+
+    def test_public_policy_and_support_pages_are_available_without_auth(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "GVISOR_APP_RESOURCE_URL": "https://sandbox.example/mcp",
+                "GVISOR_APP_DEV_TOKEN": "secret",
+                "GVISOR_APP_SUPPORT_EMAIL": "help@example.com",
+            },
+            clear=True,
+        ):
+            app = server.create_app()
+            with TestClient(app.streamable_http_app()) as client:
+                for path in ("/privacy", "/terms", "/acceptable-use", "/support"):
+                    with self.subTest(path=path):
+                        response = client.get(path)
+                        self.assertEqual(response.status_code, 200)
+                        self.assertEqual(response.headers["x-content-type-options"], "nosniff")
+                        self.assertIn("help@example.com", response.text)
+
+    def test_product_home_is_public_but_dashboard_data_requires_login(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "GVISOR_APP_RESOURCE_URL": "https://sandbox.example/mcp",
+                "GVISOR_APP_DEV_TOKEN": "secret",
+                "GVISOR_APP_DASHBOARD_SESSION_SECRET": "d" * 32,
+            },
+            clear=True,
+        ):
+            app = server.create_app()
+            with TestClient(app.streamable_http_app(), base_url="https://sandbox.example") as client:
+                home = client.get("/")
+                dashboard = client.get("/dashboard", follow_redirects=False)
+                api = client.get("/dashboard/api/overview")
+
+        self.assertEqual(home.status_code, 200)
+        self.assertIn("Give your AI agent", home.text)
+        self.assertIn('id="pricing"', home.text)
+        self.assertIn("$0.80 compute credit", home.text)
+        self.assertIn("$7 compute credit", home.text)
+        self.assertIn("$20 compute credit", home.text)
+        self.assertIn("$35 compute credit", home.text)
+        self.assertIn("Unlimited single-run duration", home.text)
+        self.assertIn('data-panel="billing-panel"', server._dashboard_html())
+        self.assertIn("Manage subscription", server._dashboard_html())
+        self.assertIn("default-src 'none'", home.headers["content-security-policy"])
+        self.assertEqual(dashboard.status_code, 303)
+        self.assertEqual(dashboard.headers["location"], "/dashboard/login")
+        self.assertEqual(api.status_code, 401)
+        self.assertEqual(api.json(), {"error": "authentication required"})
+
+    def test_dashboard_login_uses_authorization_code_pkce_and_secure_cookie(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "GVISOR_APP_RESOURCE_URL": "https://sandbox.example/mcp",
+                "GVISOR_APP_DEV_TOKEN": "secret",
+                "GVISOR_APP_DASHBOARD_SESSION_SECRET": "d" * 32,
+                "GVISOR_APP_COGNITO_DOMAIN": "login.example.com",
+                "GVISOR_APP_COGNITO_CLIENT_ID": "public-client",
+                "GVISOR_APP_DASHBOARD_CALLBACK_URL": "https://sandbox.example/dashboard/callback",
+            },
+            clear=True,
+        ):
+            app = server.create_app()
+            with TestClient(app.streamable_http_app(), base_url="https://sandbox.example") as client:
+                response = client.get("/dashboard/login", follow_redirects=False)
+
+        self.assertEqual(response.status_code, 302)
+        location = response.headers["location"]
+        self.assertTrue(location.startswith("https://login.example.com/oauth2/authorize?"))
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(location).query)
+        self.assertEqual(query["response_type"], ["code"])
+        self.assertEqual(query["code_challenge_method"], ["S256"])
+        self.assertIn("code_challenge", query)
+        self.assertNotIn("client_secret", query)
+        cookie = response.headers["set-cookie"]
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("Secure", cookie)
+        self.assertIn("SameSite=lax", cookie)
+
+    def test_dashboard_session_is_encrypted_and_tenant_data_uses_verified_token(self) -> None:
+        platform = MagicMock(namespace="tenant-test")
+        platform.list.return_value = []
+        claim = MagicMock()
+        claim.metadata.name = "storage-default"
+        claim.metadata.labels = {"gvisor-sandbox/storage": "default"}
+        claim.spec.resources.requests = {"storage": "8Gi"}
+        claim.spec.access_modes = ["ReadWriteOncePod"]
+        claim.status.phase = "Bound"
+        platform._core_api.return_value.list_namespaced_persistent_volume_claim.return_value.items = [claim]
+        platform.storage_consumers.return_value = [f"cgpt-{'a' * 24}-demo"]
+        record = {"tenant_id": "a" * 24, "namespace": "tenant-" + "a" * 24, "status": "active"}
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example/mcp",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_DASHBOARD_SESSION_SECRET": "d" * 32,
+                },
+                clear=True,
+            ),
+            patch.object(server, "_tenant_record", return_value=record),
+            patch.object(server, "_platform", return_value=platform),
+        ):
+            sealed = server._dashboard_seal({"access_token": "secret"})
+            self.assertNotIn("secret", sealed)
+            app = server.create_app()
+            with TestClient(app.streamable_http_app(), base_url="https://sandbox.example") as client:
+                client.cookies.set(server._DASHBOARD_SESSION_COOKIE, sealed, path="/dashboard")
+                response = client.get("/dashboard/api/overview")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["sandboxes"], [])
+        self.assertEqual(response.json()["storage"][0]["active_sandboxes"], ["demo"])
+        self.assertNotIn("tenant_id", response.text)
+        self.assertNotIn("a" * 24, response.text)
+
+    def test_dashboard_billing_portal_requires_same_origin_and_uses_authenticated_customer(self) -> None:
+        record = {
+            "identity_hash": "identity",
+            "tenant_id": "a" * 24,
+            "namespace": "tenant-" + "a" * 24,
+            "stripe_customer_id": "cus_live",
+        }
+        stripe = MagicMock()
+        stripe.billing_portal.Session.create.return_value = {
+            "url": "https://billing.stripe.com/session/live"
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example/mcp",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_DASHBOARD_SESSION_SECRET": "d" * 32,
+                    "GVISOR_APP_BILLING_ENABLED": "true",
+                    "GVISOR_APP_STRIPE_PORTAL_CONFIGURATION_ID": "bpc_live",
+                    "GVISOR_APP_BILLING_PORTAL_RETURN_URL": "https://sandbox.example/billing/success",
+                    "STRIPE_SECRET_KEY": "rk_live_secret",
+                },
+                clear=True,
+            ),
+            patch.object(server, "_tenant_record", return_value=record),
+            patch.object(server, "stripe_client_module", return_value=stripe),
+        ):
+            app = server.create_app()
+            sealed = server._dashboard_seal({"access_token": "secret"})
+            with TestClient(app.streamable_http_app(), base_url="https://sandbox.example") as client:
+                client.cookies.set(server._DASHBOARD_SESSION_COOKIE, sealed, path="/dashboard")
+                rejected = client.post("/dashboard/api/billing/portal", json={})
+                response = client.post(
+                    "/dashboard/api/billing/portal",
+                    json={},
+                    headers={"Origin": "https://sandbox.example"},
+                )
+
+        self.assertEqual(rejected.status_code, 403)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json()["portal_url"],
+            "https://billing.stripe.com/session/live",
+        )
+        stripe.billing_portal.Session.create.assert_called_once_with(
+            customer="cus_live",
+            configuration="bpc_live",
+            return_url="https://sandbox.example/billing/success",
+        )
+
+    def test_dashboard_advanced_promotion_is_preapplied_server_side(self) -> None:
+        record = {
+            "identity_hash": "identity",
+            "tenant_id": "a" * 24,
+            "namespace": "tenant-" + "a" * 24,
+            "stripe_customer_id": "cus_live",
+        }
+        stripe = MagicMock()
+        stripe.checkout.Session.create.return_value = {
+            "url": "https://checkout.stripe.com/live",
+            "expires_at": 123,
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example/mcp",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_DASHBOARD_SESSION_SECRET": "d" * 32,
+                    "GVISOR_APP_BILLING_ENABLED": "true",
+                    "GVISOR_APP_STRIPE_ADVANCED_PRICE_ID": "price_advanced",
+                    "GVISOR_APP_STRIPE_ADVANCED_PROMOTION_CODE": "ADVANCED-FREE",
+                    "GVISOR_APP_STRIPE_ADVANCED_PROMOTION_CODE_ID": "promo_advanced",
+                    "GVISOR_APP_BILLING_SUCCESS_URL": "https://sandbox.example/billing/success",
+                    "GVISOR_APP_BILLING_CANCEL_URL": "https://sandbox.example/billing/cancel",
+                    "STRIPE_SECRET_KEY": "rk_live_secret",
+                },
+                clear=True,
+            ),
+            patch.object(server, "_tenant_record", return_value=record),
+            patch.object(server, "stripe_client_module", return_value=stripe),
+        ):
+            app = server.create_app()
+            sealed = server._dashboard_seal({"access_token": "secret"})
+            with TestClient(app.streamable_http_app(), base_url="https://sandbox.example") as client:
+                client.cookies.set(server._DASHBOARD_SESSION_COOKIE, sealed, path="/dashboard")
+                response = client.post(
+                    "/dashboard/api/billing/checkout",
+                    json={"plan": "advanced", "promotion_code": " advanced-free "},
+                    headers={"Origin": "https://sandbox.example"},
+                )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["checkout_url"], "https://checkout.stripe.com/live")
+        checkout = stripe.checkout.Session.create.call_args.kwargs
+        self.assertEqual(checkout["discounts"], [{"promotion_code": "promo_advanced"}])
+        self.assertNotIn("allow_promotion_codes", checkout)
+        self.assertIn("-advanced-", checkout["idempotency_key"])
+
+    def test_dashboard_promotion_code_is_rejected_for_other_plans(self) -> None:
+        record = {
+            "identity_hash": "identity",
+            "tenant_id": "a" * 24,
+            "namespace": "tenant-" + "a" * 24,
+            "stripe_customer_id": "cus_live",
+        }
+        stripe = MagicMock()
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example/mcp",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_DASHBOARD_SESSION_SECRET": "d" * 32,
+                    "GVISOR_APP_BILLING_ENABLED": "true",
+                    "GVISOR_APP_STRIPE_PERSONAL_PRICE_ID": "price_personal",
+                    "GVISOR_APP_STRIPE_ADVANCED_PROMOTION_CODE": "ADVANCED-FREE",
+                    "GVISOR_APP_STRIPE_ADVANCED_PROMOTION_CODE_ID": "promo_advanced",
+                    "GVISOR_APP_BILLING_SUCCESS_URL": "https://sandbox.example/billing/success",
+                    "GVISOR_APP_BILLING_CANCEL_URL": "https://sandbox.example/billing/cancel",
+                    "STRIPE_SECRET_KEY": "rk_live_secret",
+                },
+                clear=True,
+            ),
+            patch.object(server, "_tenant_record", return_value=record),
+            patch.object(server, "stripe_client_module", return_value=stripe),
+        ):
+            app = server.create_app()
+            sealed = server._dashboard_seal({"access_token": "secret"})
+            with TestClient(app.streamable_http_app(), base_url="https://sandbox.example") as client:
+                client.cookies.set(server._DASHBOARD_SESSION_COOKIE, sealed, path="/dashboard")
+                response = client.post(
+                    "/dashboard/api/billing/checkout",
+                    json={"plan": "personal", "promotion_code": "ADVANCED-FREE"},
+                    headers={"Origin": "https://sandbox.example"},
+                )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "promotion code is not valid for this plan")
+        stripe.checkout.Session.create.assert_not_called()
+
+    def test_dashboard_s3_preview_is_bounded_to_authenticated_home_prefix(self) -> None:
+        s3 = MagicMock()
+        s3.get_object.return_value = {"Body": MagicMock()}
+        s3.get_object.return_value["Body"].read.return_value = b"hello"
+        record = {"tenant_id": "a" * 24, "namespace": "tenant-" + "a" * 24, "status": "active"}
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example/mcp",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_DASHBOARD_SESSION_SECRET": "d" * 32,
+                    "GVISOR_APP_S3_BUCKET": "artifacts",
+                },
+                clear=True,
+            ),
+            patch.object(server, "_tenant_record", return_value=record),
+            patch.object(server, "_s3_client", return_value=s3),
+        ):
+            app = server.create_app()
+            sealed = server._dashboard_seal({"access_token": "secret"})
+            with TestClient(app.streamable_http_app(), base_url="https://sandbox.example") as client:
+                client.cookies.set(server._DASHBOARD_SESSION_COOKIE, sealed, path="/dashboard")
+                response = client.get("/dashboard/api/s3/text", params={"path": "notes/readme.txt"})
+                traversal = client.get("/dashboard/api/s3/text", params={"path": "../victim/secret"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["content"], "hello")
+        self.assertEqual(
+            s3.get_object.call_args.kwargs["Key"],
+            f"users/{'a' * 24}/home/notes/readme.txt",
+        )
+        self.assertEqual(traversal.status_code, 400)
 
     def test_sandbox_gateway_put_is_token_and_prefix_scoped(self) -> None:
         s3 = MagicMock()

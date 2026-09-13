@@ -12,6 +12,27 @@ The app does not disable or replace OpenAI's internal tools globally. When a
 conversation enables this app, its tool descriptions tell ChatGPT to use the
 AWS gVisor tools for code execution and persistent artifacts.
 
+## Product dashboard
+
+The same service hosts a product landing page at `/` and an authenticated
+dashboard at `/dashboard`. Browser sign-in uses the existing Cognito public
+client with Authorization Code and PKCE. Access tokens are kept in encrypted,
+`HttpOnly`, `Secure`, `SameSite=Lax` cookies and are verified by the same JWT
+verifier used by MCP before every dashboard API request.
+
+The dashboard lists only sandboxes and EBS claims derived from the authenticated
+tenant identity. It can browse and preview bounded UTF-8 objects in the user's
+S3 home prefix. EBS content is read through a running tenant-owned sandbox, so
+the dashboard never mounts a volume independently or receives Kubernetes or AWS
+credentials. The Subscription tab displays the authenticated account's plan,
+subscription status, billing period, metered compute usage, and remaining
+included and purchased credit. It creates Checkout and customer-portal sessions
+from server-controlled Stripe IDs. Billing POST routes require both the
+encrypted session cookie and an exact same-origin JSON request; the browser
+cannot supply tenant, customer, or price IDs. Configure `GVISOR_APP_COGNITO_DOMAIN`,
+`GVISOR_APP_COGNITO_CLIENT_ID`, `GVISOR_APP_DASHBOARD_CALLBACK_URL`, and a
+separate random `GVISOR_APP_DASHBOARD_SESSION_SECRET` of at least 32 bytes.
+
 ## Security model
 
 - OAuth `issuer + subject` is hashed into a DynamoDB registry key. Registration

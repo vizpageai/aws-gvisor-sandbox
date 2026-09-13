@@ -4,6 +4,7 @@ import asyncio
 import base64
 import functools
 import hashlib
+import json
 import logging
 import mimetypes
 import os
@@ -11,6 +12,9 @@ import re
 import secrets
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
@@ -19,14 +23,16 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal, ParamSpec, TypeVar
 
 import jwt
-from mcp.server.auth.middleware.auth_context import get_access_token
+from cryptography.fernet import Fernet, InvalidToken
+from mcp.server.auth.middleware.auth_context import auth_context_var, get_access_token
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl, TypeAdapter
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 
 from gvisor_sandbox import (
     GPU,
@@ -57,6 +63,8 @@ from .control_plane import (
     Action,
     AutomationKind,
     ControlPlaneStore,
+    ShutdownPolicy,
+    StartupPolicy,
     build_automation,
     issue_capability_token,
     safe_name,
@@ -86,6 +94,7 @@ APP_VERSION = "0.8.0"
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
+OPEN_WORLD_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True)
 MAX_CODE_BYTES = 256_000
 MAX_TEXT_BYTES = 1_000_000
 MAX_OUTPUT_CHARS = 100_000
@@ -604,6 +613,133 @@ def _write_scope() -> str:
     return os.getenv("GVISOR_APP_WRITE_SCOPE", "sandbox:write")
 
 
+_DASHBOARD_SESSION_COOKIE = "vizpage_sandbox_session"
+_DASHBOARD_OAUTH_COOKIE = "vizpage_sandbox_oauth"
+
+
+def _dashboard_fernet() -> Fernet:
+    secret = os.getenv("GVISOR_APP_DASHBOARD_SESSION_SECRET", "").encode()
+    if len(secret) < 32:
+        raise RuntimeError("GVISOR_APP_DASHBOARD_SESSION_SECRET must contain at least 32 bytes")
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(secret).digest()))
+
+
+def _dashboard_seal(payload: dict[str, Any]) -> str:
+    return _dashboard_fernet().encrypt(json.dumps(payload, separators=(",", ":")).encode()).decode()
+
+
+def _dashboard_open(value: str | None, *, ttl: int | None = None) -> dict[str, Any] | None:
+    if not value:
+        return None
+    try:
+        decoded = _dashboard_fernet().decrypt(value.encode(), ttl=ttl)
+        payload = json.loads(decoded)
+        return payload if isinstance(payload, dict) else None
+    except (InvalidToken, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+
+def _dashboard_asset(name: str) -> bytes:
+    if name not in {"dashboard.css", "dashboard.js"}:
+        raise KeyError(name)
+    return (Path(__file__).with_name("static") / name).read_bytes()
+
+
+def _dashboard_headers(*, html_response: bool = False) -> dict[str, str]:
+    headers = {
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "same-origin",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    }
+    if html_response:
+        headers["Content-Security-Policy"] = (
+            "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; "
+            "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        )
+    return headers
+
+
+def _landing_html() -> str:
+    return """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VizPageAI Sandbox — secure compute for AI agents</title><meta name="description" content="Run AI-generated Python, Node, C++, Rust and CUDA code in isolated AWS gVisor sandboxes.">
+<link rel="stylesheet" href="/assets/dashboard.css?v=20260912-pricing1"></head><body>
+<header class="shell nav"><a class="brand" href="/"><span class="mark"></span>VizPageAI Sandbox</a><nav class="navlinks"><a href="#platform">Platform</a><a href="#pricing">Pricing</a><a href="/terms">Terms</a><a href="/support">Support</a><a class="button secondary" href="/dashboard/login">Sign in</a></nav></header>
+<main><section class="shell hero"><div><span class="eyebrow">AWS gVisor compute</span><h1>Give your AI agent a <span class="gradient">real workspace.</span></h1><p class="lede">Run generated code, build applications, use GPUs, and keep the files that matter—with tenant-isolated compute, EBS workspaces, S3 objects, and PostgreSQL.</p><div class="actions"><a class="button" href="/dashboard/login">Open your dashboard</a><a class="button secondary" href="#platform">Explore the platform</a></div><div class="proof"><span>Python, Node, C++, Rust</span><span>CUDA GPU profiles</span><span>Passwordless database</span></div></div>
+<div class="terminal" aria-label="Example sandbox session"><div class="terminal-bar"><i class="dot"></i><i class="dot"></i><i class="dot"></i><span class="terminal-label">agent / secure sandbox</span></div><pre><span class="comment"># ChatGPT asks VizPageAI to run generated code</span>
+<span class="prompt">›</span> create sandbox <span class="value">web-studio</span> --instant
+  runtime   <span class="value">gVisor</span>
+  compute   <span class="value">2 vCPU · 4 GiB</span>
+  database  <span class="value">connected</span>
+  status    <span class="value">ready</span>
+
+<span class="prompt">›</span> run <span class="value">npm test && npm run build</span>
+  42 tests passed
+  output saved to <span class="value">/workspace/dist</span>
+
+<span class="prompt">›</span> publish artifacts to S3
+  <span class="warn">https://…cloudfront.net/…/index.html</span></pre></div></section>
+<section id="platform" class="section"><div class="shell"><span class="eyebrow">One connected workspace</span><h2>Built for people who create with AI, not cluster operators.</h2><div class="grid3"><article class="card"><span class="card-index">01 / COMPUTE</span><h3>Run the whole stack</h3><p>Execute Python, Node, C++, Rust, CUDA, terminals, builds, tests, and long-running agent tasks.</p></article><article class="card"><span class="card-index">02 / STORAGE</span><h3>Keep what matters</h3><p>Choose disposable speed or durable EBS. Move artifacts through a credential-free, tenant-scoped S3 gateway.</p></article><article class="card"><span class="card-index">03 / ISOLATION</span><h3>Private by default</h3><p>gVisor, Kubernetes policy, opaque tenant identity, scoped storage, and a database gateway form the security boundary.</p></article></div></div></section>
+<section id="pricing" class="section pricing-section"><div class="shell"><span class="eyebrow">Simple monthly plans</span><div class="pricing-heading"><h2>Start free. Add power when your projects need it.</h2><p>Compute is prepaid with no surprise overages. Small CPU usage is $0.08 per hour; GPU and larger CPU profiles consume credit at current service rates.</p></div><div class="pricing-grid">
+<article class="price-card"><div class="price-top"><span class="plan-name">Free</span><p><strong>$0</strong><span>/month</span></p></div><div class="credit">$0.80 compute credit <span>10 small CPU hours</span></div><ul><li>1 concurrent sandbox</li><li>1-hour maximum run</li><li>1 GB S3 storage</li><li>250 MB PostgreSQL</li><li>Public static site</li></ul><a class="button secondary price-action" href="/dashboard/login">Start free</a></article>
+<article class="price-card featured"><div class="popular">Most popular</div><div class="price-top"><span class="plan-name">Personal</span><p><strong>$10</strong><span>/month</span></p></div><div class="credit">$7 compute credit <span>87.5 small CPU hours</span></div><ul><li>3 concurrent sandboxes</li><li>Instant and durable compute</li><li>GPU access and 5 schedules</li><li>8 GB EBS and 10 GB S3</li><li>2 GB PostgreSQL</li><li>12-hour maximum run</li></ul><a class="button price-action" href="/dashboard/login">Choose Personal</a></article>
+<article class="price-card"><div class="price-top"><span class="plan-name">Builder</span><p><strong>$25</strong><span>/month</span></p></div><div class="credit">$20 compute credit <span>250 small CPU hours</span></div><ul><li>10 concurrent sandboxes</li><li>GPU access and 25 schedules</li><li>25 GB EBS and 50 GB S3</li><li>5 GB PostgreSQL</li><li>5 published sites</li><li>24-hour maximum run</li></ul><a class="button secondary price-action" href="/dashboard/login">Choose Builder</a></article>
+<article class="price-card"><div class="price-top"><span class="plan-name">Advanced</span><p><strong>$40</strong><span>/month</span></p></div><div class="credit">$35 compute credit <span>437.5 small CPU hours</span></div><ul><li>20 concurrent sandboxes</li><li>Unlimited single-run duration</li><li>Unlimited schedules</li><li>50 GB EBS and 100 GB S3</li><li>20 GB PostgreSQL</li><li>20 published sites</li></ul><a class="button secondary price-action" href="/dashboard/login">Choose Advanced</a></article>
+</div><p class="pricing-note">Credits are metered in 60-second increments. Purchased $5, $10, and $25 credit packs do not expire. Advanced removes the run-duration limit; compute still stops when available credit is exhausted.</p></div></section></main>
+<footer class="shell footer"><span>© 2026 VizPageAI</span><div><a href="/privacy">Privacy</a><a href="/acceptable-use">Acceptable use</a><a href="/support">Support</a></div></footer></body></html>"""
+
+
+def _dashboard_html() -> str:
+    return """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Your sandboxes — VizPageAI</title><link rel="stylesheet" href="/assets/dashboard.css?v=20260913-promo1"><script src="/assets/dashboard.js?v=20260913-promo1" defer></script></head><body>
+<header class="shell nav"><a class="brand" href="/"><span class="mark"></span>VizPageAI Sandbox</a><nav class="navlinks"><a href="/support">Support</a><a class="button secondary" href="/dashboard/logout">Sign out</a></nav></header>
+<main class="shell"><div class="dash-title"><div><span class="eyebrow">Account workspace</span><h1>Your sandboxes</h1></div><p>Inspect compute and storage assigned to your authenticated account. Infrastructure credentials and tenant identifiers never enter the browser.</p></div>
+<section class="stats"><div class="stat"><span>Sandboxes</span><strong id="sandbox-count">—</strong></div><div class="stat"><span>EBS volumes</span><strong id="storage-count">—</strong></div><div class="stat"><span>Current plan</span><strong id="plan-name">—</strong></div><div class="stat"><span>Credit remaining</span><strong id="credit-remaining">—</strong></div></section>
+<div class="tabs" role="tablist"><button class="tab active" data-panel="sandboxes-panel">Sandboxes</button><button class="tab" data-panel="billing-panel">Subscription</button><button class="tab" data-panel="ebs-panel">EBS storage</button><button class="tab" data-panel="s3-panel">S3 files</button></div>
+<section id="sandboxes-panel" class="panel active"><div class="toolbar"><h2>Compute</h2><span class="eyebrow">Live account view</span></div><div class="table-wrap"><table><thead><tr><th>Name</th><th>State</th><th>Runtime</th><th>Accelerator</th><th>Availability</th></tr></thead><tbody id="sandbox-rows"><tr><td colspan="5" class="empty">Loading sandboxes…</td></tr></tbody></table></div></section>
+<section id="billing-panel" class="panel"><div class="toolbar"><div><h2>Subscription and usage</h2><p class="lede">Compute stops when remaining prepaid credit reaches zero. No automatic overage charges.</p></div><button id="manage-subscription" class="button secondary" hidden>Manage subscription</button></div><div class="billing-grid"><article class="billing-card"><span class="eyebrow">Plan</span><strong id="billing-plan">—</strong><p id="billing-status">Loading subscription status…</p></article><article class="billing-card"><span class="eyebrow">Used this period</span><strong id="billing-used">—</strong><p id="billing-period">Current billing period</p></article><article class="billing-card"><span class="eyebrow">Remaining credit</span><strong id="billing-remaining">—</strong><p><span id="billing-included">—</span> included + <span id="billing-purchased">—</span> purchased</p></article></div><div class="usage-track" role="meter" aria-label="Compute credit used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="usage-fill"></span></div><p id="billing-message" class="lede"></p><div id="plan-actions"><div class="promo-entry"><label for="promotion-code">Promo code <span>(optional)</span></label><input id="promotion-code" maxlength="80" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Enter code before choosing Advanced"></div><div class="plan-actions"><button class="button secondary subscribe-plan" data-plan="personal">Personal · $10/mo</button><button class="button secondary subscribe-plan" data-plan="builder">Builder · $25/mo</button><button class="button subscribe-plan" data-plan="advanced">Advanced · $40/mo</button></div></div></section>
+<section id="ebs-panel" class="panel"><div class="toolbar"><div><h2>Persistent EBS</h2><p class="lede">Volumes are visible only through sandboxes that currently own the attachment.</p></div></div><div class="table-wrap"><table><thead><tr><th>Storage</th><th>Size</th><th>State</th><th>Attached sandbox</th></tr></thead><tbody id="storage-rows"></tbody></table></div><div class="toolbar spaced"><h2>Read workspace text</h2><div class="controls"><select id="workspace-sandbox"><option value="">Select a sandbox</option></select><input id="workspace-path" value="README.md" aria-label="Workspace path"><button id="workspace-open" class="button">Open</button></div></div><pre id="workspace-viewer" class="viewer">Choose a running sandbox and enter a relative path inside /workspace.</pre></section>
+<section id="s3-panel" class="panel"><div class="toolbar"><div><h2>S3 home</h2><p class="lede">Browse the private S3 directory derived from your signed-in identity.</p></div><div class="controls"><input id="s3-prefix" placeholder="Optional prefix" aria-label="S3 prefix"><button id="s3-refresh" class="button">Browse</button></div></div><div class="table-wrap"><table><thead><tr><th>Object</th><th>Size</th><th>Modified</th></tr></thead><tbody id="s3-rows"><tr><td colspan="3" class="empty">Loading S3 objects…</td></tr></tbody></table></div><pre id="s3-viewer" class="viewer">Select a UTF-8 text object to preview up to 1 MB.</pre></section></main>
+<footer class="shell footer"><span>Tenant-isolated AWS storage</span><div><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/support">Support</a></div></footer></body></html>"""
+
+
+def _cognito_url(path: str) -> str:
+    domain = os.environ["GVISOR_APP_COGNITO_DOMAIN"].strip().removesuffix("/")
+    if not domain.startswith("https://"):
+        domain = f"https://{domain}"
+    return f"{domain}/{path.lstrip('/')}"
+
+
+def _exchange_dashboard_code(code: str, verifier: str) -> dict[str, Any]:
+    body = urllib.parse.urlencode(
+        {
+            "grant_type": "authorization_code",
+            "client_id": os.environ["GVISOR_APP_COGNITO_CLIENT_ID"],
+            "redirect_uri": os.environ["GVISOR_APP_DASHBOARD_CALLBACK_URL"],
+            "code": code,
+            "code_verifier": verifier,
+            "resource": os.environ["GVISOR_APP_RESOURCE_URL"],
+        }
+    ).encode()
+    request = urllib.request.Request(
+        _cognito_url("oauth2/token"),
+        data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read(64_000))
+    except (urllib.error.URLError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Cognito token exchange failed") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("access_token"), str):
+        raise RuntimeError("Cognito did not return an access token")
+    return payload
+
+
 def _automation_store() -> ControlPlaneStore:
     if not os.getenv("GVISOR_APP_AUTOMATION_TABLE"):
         raise RuntimeError("sandbox automation is not enabled")
@@ -673,6 +809,9 @@ def _create_automation(
     timezone_name: str,
     interval_seconds: int | None,
     timeout_seconds: int,
+    startup_policy: StartupPolicy = "require-running",
+    shutdown_policy: ShutdownPolicy = "leave-running",
+    startup_timeout_seconds: int = 600,
 ) -> dict[str, Any]:
     store = _automation_store()
     maximum = int(os.getenv("GVISOR_APP_MAX_AUTOMATIONS_PER_TENANT", "50"))
@@ -694,6 +833,9 @@ def _create_automation(
         timezone_name=timezone_name,
         interval_seconds=interval_seconds,
         timeout_seconds=timeout_seconds,
+        startup_policy=startup_policy,
+        shutdown_policy=shutdown_policy,
+        startup_timeout_seconds=startup_timeout_seconds,
     )
     return store.put(automation, max_count=maximum).public()
 
@@ -804,12 +946,19 @@ def _storage_request_allowed(sandbox_name: str, authorization: str | None) -> bo
 
 
 def _sandbox_s3_env(alias: str) -> dict[str, str]:
+    return _sandbox_s3_env_for_tenant(_tenant_id(), alias)
+
+
+def _sandbox_s3_env_for_tenant(tenant_id: str, alias: str) -> dict[str, str]:
     bucket = os.getenv("GVISOR_APP_S3_BUCKET")
     if not bucket:
         return {}
-    internal_name = _sandbox_name(alias)
-    prefix = _user_s3_prefix()
-    artifact_prefix = _s3_prefix(alias)
+    if not re.fullmatch(r"[0-9a-f]{16}|[0-9a-f]{24}", tenant_id):
+        raise ValueError("invalid tenant identifier")
+    alias = _safe_alias(alias)
+    internal_name = f"cgpt-{tenant_id}-{alias}"
+    prefix = f"users/{tenant_id}/home"
+    artifact_prefix = f"users/{tenant_id}/sandboxes/{alias}"
     endpoint = os.getenv(
         "GVISOR_APP_SANDBOX_STORAGE_ENDPOINT",
         "http://gvisor-chatgpt-storage:8000/storage/v1",
@@ -2060,6 +2209,411 @@ def create_app() -> FastMCP:
     def storage_error(message: str, status_code: int) -> JSONResponse:
         return JSONResponse({"error": message}, status_code=status_code)
 
+    def policy_response(title: str, content: str) -> Response:
+        support = os.getenv("GVISOR_APP_SUPPORT_EMAIL", "support@vizpageai.com")
+        body = f"{title}\n\nLast updated: September 10, 2026\n\n{content.strip()}\n\nContact: {support}\n"
+        return Response(
+            body,
+            media_type="text/plain",
+            headers={"Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff"},
+        )
+
+    def dashboard_sandboxes() -> list[dict[str, Any]]:
+        prefix = f"cgpt-{_tenant_id()}-"
+        sandboxes: list[dict[str, Any]] = []
+        platforms = [_platform()]
+        if _neutral_pool_enabled():
+            platforms.append(_neutral_platform())
+        seen: set[str] = set()
+        for platform in platforms:
+            try:
+                statuses = platform.list()
+            except Exception as exc:
+                if getattr(exc, "status", None) == 404:
+                    continue
+                raise
+            for status in statuses:
+                if status.name.startswith(prefix) and status.name not in seen:
+                    sandboxes.append(_status_payload(status, status.name.removeprefix(prefix)))
+                    seen.add(status.name)
+        return sandboxes
+
+    def dashboard_ebs_storage() -> list[dict[str, Any]]:
+        platform = _platform()
+        sandbox_prefix = f"cgpt-{_tenant_id()}-"
+        try:
+            claims = platform._core_api().list_namespaced_persistent_volume_claim(
+                platform.namespace,
+                label_selector=f"gvisor-sandbox/owner={_tenant_id()},gvisor-sandbox/kind=user-storage",
+            )
+        except Exception as exc:
+            if getattr(exc, "status", None) == 404:
+                return []
+            raise
+        items = []
+        for claim in claims.items:
+            consumers = platform.storage_consumers(claim.metadata.name)
+            items.append(
+                {
+                    "storage": (claim.metadata.labels or {}).get("gvisor-sandbox/storage"),
+                    "size": str(claim.spec.resources.requests["storage"]),
+                    "phase": claim.status.phase,
+                    "access_mode": claim.spec.access_modes[0],
+                    "active_sandboxes": [
+                        name.removeprefix(sandbox_prefix)
+                        for name in consumers
+                        if name.startswith(sandbox_prefix)
+                    ],
+                }
+            )
+        return items
+
+    def dashboard_s3_objects(prefix: str) -> dict[str, Any]:
+        clean = _artifact_prefix(prefix)
+        base = _user_s3_prefix()
+        response = _s3_client().list_objects_v2(
+            Bucket=os.environ["GVISOR_APP_S3_BUCKET"], Prefix=f"{base}/{clean}", MaxKeys=100
+        )
+        return {
+            "objects": [
+                {
+                    "path": item["Key"].removeprefix(f"{base}/"),
+                    "bytes": item["Size"],
+                    "modified": item["LastModified"].isoformat(),
+                }
+                for item in response.get("Contents", [])
+                if item["Key"] != f"{base}/"
+            ],
+            "truncated": bool(response.get("IsTruncated", False)),
+        }
+
+    def dashboard_s3_text(path: str) -> dict[str, Any]:
+        relative = _artifact_prefix(path)
+        if not relative:
+            raise ValueError("path must name an object")
+        response = _s3_client().get_object(
+            Bucket=os.environ["GVISOR_APP_S3_BUCKET"], Key=f"{_user_s3_prefix()}/{relative}"
+        )
+        content = response["Body"].read(MAX_TEXT_BYTES + 1)
+        if len(content) > MAX_TEXT_BYTES:
+            raise ValueError("object exceeds 1 MB text-read limit")
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("object is not UTF-8 text and cannot be previewed") from exc
+        return {"path": relative, "content": text, "bytes": len(content)}
+
+    def dashboard_workspace_text(sandbox: str, path: str) -> dict[str, Any]:
+        alias = _assert_owned_sandbox(sandbox)
+        remote_path = _workspace_path(path)
+        content = _sandbox_platform(alias).sandbox(_sandbox_name(alias)).get_text(remote_path)
+        if len(content.encode()) > MAX_TEXT_BYTES:
+            raise ValueError("file exceeds 1 MB text-read limit")
+        return {"sandbox": alias, "path": remote_path, "content": content}
+
+    def create_subscription_session(
+        selected_name: str, promotion_code: str = ""
+    ) -> dict[str, Any]:
+        record = _tenant_record()
+        selected = billing_plan(selected_name)
+        if selected.name == "free":
+            raise ValueError("free does not use Stripe Checkout")
+        if record.get("stripe_subscription_id") and record.get(
+            "billing_subscription_status"
+        ) in {"active", "trialing", "past_due"}:
+            raise PermissionError("an existing subscription must be changed in the billing portal")
+        customer = _stripe_customer(record)
+        normalized_code = promotion_code.strip().upper()
+        checkout_discount: dict[str, Any]
+        offer_key = "standard"
+        if normalized_code:
+            configured_code = os.environ.get(
+                "GVISOR_APP_STRIPE_ADVANCED_PROMOTION_CODE", ""
+            ).strip().upper()
+            configured_id = os.environ.get(
+                "GVISOR_APP_STRIPE_ADVANCED_PROMOTION_CODE_ID", ""
+            ).strip()
+            if (
+                selected.name != "advanced"
+                or not configured_code
+                or not secrets.compare_digest(normalized_code, configured_code)
+                or not configured_id.startswith("promo_")
+            ):
+                raise ValueError("promotion code is not valid for this plan")
+            checkout_discount = {"discounts": [{"promotion_code": configured_id}]}
+            offer_key = hashlib.sha256(normalized_code.encode()).hexdigest()[:12]
+        else:
+            checkout_discount = {"allow_promotion_codes": True}
+        session = stripe_client_module().checkout.Session.create(
+            mode="subscription",
+            customer=customer,
+            client_reference_id=record["identity_hash"],
+            line_items=[{"price": subscription_price_id(selected.name), "quantity": 1}],
+            metadata={
+                "service": "sandbox",
+                "kind": "subscription",
+                "identity_hash": record["identity_hash"],
+                "plan": selected.name,
+            },
+            subscription_data={
+                "metadata": {
+                    "service": "sandbox",
+                    "identity_hash": record["identity_hash"],
+                    "plan": selected.name,
+                }
+            },
+            success_url=os.environ["GVISOR_APP_BILLING_SUCCESS_URL"],
+            cancel_url=os.environ["GVISOR_APP_BILLING_CANCEL_URL"],
+            **checkout_discount,
+            idempotency_key=(
+                f"sandbox-subscription-checkout-{record['identity_hash']}-{selected.name}-"
+                f"{offer_key}-{datetime.now(timezone.utc).strftime('%Y%m%d')}"
+            ),
+        )
+        return {
+            "plan": selected.name,
+            "checkout_url": str(session["url"]),
+            "expires_at": session.get("expires_at"),
+            "fulfilled_only_after_signed_webhook": True,
+        }
+
+    def create_portal_session() -> dict[str, Any]:
+        record = _tenant_record()
+        customer = record.get("stripe_customer_id")
+        if not customer:
+            raise PermissionError("choose a paid plan before opening subscription management")
+        session = stripe_client_module().billing_portal.Session.create(
+            customer=customer,
+            configuration=os.environ["GVISOR_APP_STRIPE_PORTAL_CONFIGURATION_ID"],
+            return_url=os.environ["GVISOR_APP_BILLING_PORTAL_RETURN_URL"],
+        )
+        return {"portal_url": str(session["url"])}
+
+    def dashboard_write_is_same_origin(request: Request) -> bool:
+        configured = urllib.parse.urlsplit(os.environ["GVISOR_APP_RESOURCE_URL"])
+        expected = f"{configured.scheme}://{configured.netloc}"
+        origin = request.headers.get("origin", "").rstrip("/")
+        content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        return origin == expected and content_type == "application/json"
+
+    async def dashboard_access(request: Request) -> AccessToken | None:
+        session = _dashboard_open(request.cookies.get(_DASHBOARD_SESSION_COOKIE))
+        if session is None or not isinstance(session.get("access_token"), str):
+            return None
+        access = await verifier.verify_token(session["access_token"])
+        if access is None or _read_scope() not in access.scopes:
+            return None
+        return access
+
+    async def dashboard_call(
+        request: Request, function: Callable[[], dict[str, Any]]
+    ) -> JSONResponse:
+        access = await dashboard_access(request)
+        if access is None:
+            return JSONResponse({"error": "authentication required"}, status_code=401, headers=_dashboard_headers())
+        context = auth_context_var.set(AuthenticatedUser(access))
+        try:
+            return JSONResponse(await asyncio.to_thread(function), headers=_dashboard_headers())
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403, headers=_dashboard_headers())
+        except (KeyError, FileNotFoundError):
+            return JSONResponse({"error": "the requested item was not found"}, status_code=404, headers=_dashboard_headers())
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400, headers=_dashboard_headers())
+        except Exception:
+            LOGGER.exception("Dashboard read operation failed")
+            return JSONResponse({"error": "the dashboard request failed"}, status_code=500, headers=_dashboard_headers())
+        finally:
+            auth_context_var.reset(context)
+
+    @app.custom_route("/", methods=["GET"], name="product-home", include_in_schema=False)
+    async def product_home(_: Request) -> Response:
+        return Response(_landing_html(), media_type="text/html", headers=_dashboard_headers(html_response=True))
+
+    @app.custom_route("/assets/dashboard.css", methods=["GET"], name="dashboard-css", include_in_schema=False)
+    async def dashboard_css(_: Request) -> Response:
+        return Response(
+            _dashboard_asset("dashboard.css"),
+            media_type="text/css",
+            headers={"Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.custom_route("/assets/dashboard.js", methods=["GET"], name="dashboard-js", include_in_schema=False)
+    async def dashboard_js(_: Request) -> Response:
+        return Response(
+            _dashboard_asset("dashboard.js"),
+            media_type="application/javascript",
+            headers={"Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.custom_route("/dashboard/login", methods=["GET"], name="dashboard-login", include_in_schema=False)
+    async def dashboard_login(_: Request) -> Response:
+        state = secrets.token_urlsafe(32)
+        code_verifier = secrets.token_urlsafe(64)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode()).digest()).decode().rstrip("=")
+        query = urllib.parse.urlencode(
+            {
+                "client_id": os.environ["GVISOR_APP_COGNITO_CLIENT_ID"],
+                "response_type": "code",
+                "redirect_uri": os.environ["GVISOR_APP_DASHBOARD_CALLBACK_URL"],
+                "scope": f"openid email profile {_read_scope()}",
+                "resource": os.environ["GVISOR_APP_RESOURCE_URL"],
+                "state": state,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+            }
+        )
+        response = RedirectResponse(f"{_cognito_url('oauth2/authorize')}?{query}", status_code=302)
+        response.set_cookie(
+            _DASHBOARD_OAUTH_COOKIE,
+            _dashboard_seal({"state": state, "code_verifier": code_verifier}),
+            max_age=600,
+            secure=True,
+            httponly=True,
+            samesite="lax",
+            path="/dashboard/callback",
+        )
+        return response
+
+    @app.custom_route(
+        "/dashboard/callback", methods=["GET"], name="dashboard-callback", include_in_schema=False
+    )
+    async def dashboard_callback(request: Request) -> Response:
+        pending = _dashboard_open(request.cookies.get(_DASHBOARD_OAUTH_COOKIE), ttl=600)
+        state = request.query_params.get("state")
+        code = request.query_params.get("code")
+        if (
+            pending is None
+            or not isinstance(state, str)
+            or not secrets.compare_digest(str(pending.get("state", "")), state)
+            or not isinstance(code, str)
+        ):
+            return Response("Invalid or expired sign-in response.", status_code=400, headers=_dashboard_headers())
+        token_payload = await asyncio.to_thread(_exchange_dashboard_code, code, str(pending["code_verifier"]))
+        access_token = str(token_payload["access_token"])
+        access = await verifier.verify_token(access_token)
+        if access is None or _read_scope() not in access.scopes:
+            return Response("The sign-in token is not authorized for this dashboard.", status_code=403)
+        max_age = min(3600, max(60, int(token_payload.get("expires_in", 3600))))
+        response = RedirectResponse("/dashboard", status_code=303)
+        response.delete_cookie(_DASHBOARD_OAUTH_COOKIE, path="/dashboard/callback")
+        response.set_cookie(
+            _DASHBOARD_SESSION_COOKIE,
+            _dashboard_seal({"access_token": access_token}),
+            max_age=max_age,
+            secure=True,
+            httponly=True,
+            samesite="lax",
+            path="/dashboard",
+        )
+        return response
+
+    @app.custom_route("/dashboard/logout", methods=["GET"], name="dashboard-logout", include_in_schema=False)
+    async def dashboard_logout(_: Request) -> Response:
+        logout_uri = os.getenv("GVISOR_APP_DASHBOARD_LOGOUT_URL", "https://sandbox.vizpageai.com/")
+        query = urllib.parse.urlencode(
+            {"client_id": os.environ["GVISOR_APP_COGNITO_CLIENT_ID"], "logout_uri": logout_uri}
+        )
+        response = RedirectResponse(f"{_cognito_url('logout')}?{query}", status_code=302)
+        response.delete_cookie(_DASHBOARD_SESSION_COOKIE, path="/dashboard")
+        return response
+
+    @app.custom_route("/dashboard", methods=["GET"], name="dashboard", include_in_schema=False)
+    async def dashboard(request: Request) -> Response:
+        if await dashboard_access(request) is None:
+            return RedirectResponse("/dashboard/login", status_code=303)
+        return Response(_dashboard_html(), media_type="text/html", headers=_dashboard_headers(html_response=True))
+
+    @app.custom_route(
+        "/dashboard/api/overview", methods=["GET"], name="dashboard-overview", include_in_schema=False
+    )
+    async def dashboard_overview(request: Request) -> Response:
+        def payload() -> dict[str, Any]:
+            record = _tenant_record()
+            account = _billing_store().public_account(record) if billing_enabled() else {"plan": "advanced"}
+            return {"sandboxes": dashboard_sandboxes(), "storage": dashboard_ebs_storage(), "account": account}
+
+        return await dashboard_call(request, payload)
+
+    @app.custom_route(
+        "/dashboard/api/billing/checkout",
+        methods=["POST"],
+        name="dashboard-billing-checkout",
+        include_in_schema=False,
+    )
+    async def dashboard_billing_checkout(request: Request) -> Response:
+        if not dashboard_write_is_same_origin(request):
+            return JSONResponse(
+                {"error": "same-origin JSON request required"},
+                status_code=403,
+                headers=_dashboard_headers(),
+            )
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            body = None
+        if (
+            not isinstance(body, dict)
+            or not set(body).issubset({"plan", "promotion_code"})
+            or set(body) == set()
+            or body.get("plan") not in {
+            "personal",
+            "builder",
+            "advanced",
+            }
+            or not isinstance(body.get("promotion_code", ""), str)
+            or len(body.get("promotion_code", "")) > 80
+        ):
+            return JSONResponse(
+                {"error": "plan must be personal, builder, or advanced"},
+                status_code=400,
+                headers=_dashboard_headers(),
+            )
+        return await dashboard_call(
+            request,
+            lambda: create_subscription_session(
+                str(body["plan"]), str(body.get("promotion_code", ""))
+            ),
+        )
+
+    @app.custom_route(
+        "/dashboard/api/billing/portal",
+        methods=["POST"],
+        name="dashboard-billing-portal",
+        include_in_schema=False,
+    )
+    async def dashboard_billing_portal(request: Request) -> Response:
+        if not dashboard_write_is_same_origin(request):
+            return JSONResponse(
+                {"error": "same-origin JSON request required"},
+                status_code=403,
+                headers=_dashboard_headers(),
+            )
+        return await dashboard_call(request, create_portal_session)
+
+    @app.custom_route("/dashboard/api/s3", methods=["GET"], name="dashboard-s3", include_in_schema=False)
+    async def dashboard_s3(request: Request) -> Response:
+        prefix = request.query_params.get("prefix", "")
+        return await dashboard_call(request, lambda: dashboard_s3_objects(prefix))
+
+    @app.custom_route(
+        "/dashboard/api/s3/text", methods=["GET"], name="dashboard-s3-text", include_in_schema=False
+    )
+    async def dashboard_s3_preview(request: Request) -> Response:
+        path = request.query_params.get("path", "")
+        return await dashboard_call(request, lambda: dashboard_s3_text(path))
+
+    @app.custom_route(
+        "/dashboard/api/workspace/text",
+        methods=["GET"],
+        name="dashboard-workspace-text",
+        include_in_schema=False,
+    )
+    async def dashboard_workspace_preview(request: Request) -> Response:
+        sandbox = request.query_params.get("sandbox", "")
+        path = request.query_params.get("path", "")
+        return await dashboard_call(request, lambda: dashboard_workspace_text(sandbox, path))
+
     @app.custom_route("/health", methods=["GET"], name="health", include_in_schema=False)
     async def health(_: Request) -> Response:
         return JSONResponse({"status": "ok", "version": APP_VERSION})
@@ -2071,6 +2625,66 @@ def create_app() -> FastMCP:
         if missing:
             return JSONResponse({"status": "not-ready", "missing": missing}, status_code=503)
         return JSONResponse({"status": "ready", "version": APP_VERSION})
+
+    @app.custom_route("/privacy", methods=["GET"], name="privacy", include_in_schema=False)
+    async def privacy(_: Request) -> Response:
+        return policy_response(
+            "VizPageAI Sandbox Privacy Policy",
+            """
+We process account identifiers, subscription and usage records, sandbox configuration, logs, and content you
+choose to store so we can authenticate users, operate and secure sandboxes, meter usage, and provide support.
+Sandbox files may be stored in encrypted AWS EBS, S3, DynamoDB, and PostgreSQL resources assigned to your account.
+Stripe processes payment information; VizPageAI does not store complete payment-card details.
+
+We use service providers only to operate the service, comply with law, prevent abuse, and protect users. We do
+not sell personal information. Operational and security logs have bounded retention; backup copies expire under
+the configured backup lifecycle. You may request access, export, correction, or deletion using the contact below.
+Do not place secrets or regulated personal data in generated code or public websites unless you have configured
+appropriate safeguards. Public website publishing intentionally makes selected artifacts available to anyone.
+""",
+        )
+
+    @app.custom_route("/terms", methods=["GET"], name="terms", include_in_schema=False)
+    async def terms(_: Request) -> Response:
+        return policy_response(
+            "VizPageAI Sandbox Terms of Service",
+            """
+You must be legally able to accept these terms and are responsible for code, data, agents, and websites run under
+your account. The service is provided with resource, runtime, and usage limits and may stop workloads when limits,
+credits, or safety controls are reached. Spot-backed workloads may be interrupted and experimental checkpoint
+features do not guarantee preservation of live process or GPU state.
+
+You retain rights to your content and grant VizPageAI only the permission needed to host, process, secure, and
+deliver it. You must have rights to uploaded content and must not use the service unlawfully or contrary to the
+Acceptable Use Policy. Availability is not guaranteed. To the extent permitted by law, the service is provided
+without implied warranties and liability is limited to amounts paid for the service during the prior three months.
+""",
+        )
+
+    @app.custom_route("/acceptable-use", methods=["GET"], name="acceptable-use", include_in_schema=False)
+    async def acceptable_use(_: Request) -> Response:
+        return policy_response(
+            "VizPageAI Sandbox Acceptable Use Policy",
+            """
+Do not use the service for malware, credential theft, unauthorized access or scanning, denial of service, spam,
+cryptocurrency mining, evasion of security controls, exploitation, illegal content, privacy violations, or harm to
+people or systems. Do not attempt to reach cloud metadata, private platform services, other tenants, or Kubernetes.
+We may block traffic, suspend workloads, preserve evidence, and terminate accounts to prevent abuse or comply with
+law. Report suspected abuse or security vulnerabilities using the contact below.
+""",
+        )
+
+    @app.custom_route("/support", methods=["GET"], name="support", include_in_schema=False)
+    async def support(_: Request) -> Response:
+        return policy_response(
+            "VizPageAI Sandbox Support",
+            """
+Contact us for account access, billing, privacy, deletion, security, abuse, or service reliability issues. Include
+the sandbox name and approximate event time, but never send passwords, access tokens, private keys, or payment-card
+details. Security and abuse reports are prioritized. Response times are best effort until a paid support SLA is
+explicitly included in your subscription.
+""",
+        )
 
     @app.custom_route(
         "/billing/success",
@@ -2357,7 +2971,7 @@ def create_app() -> FastMCP:
                 raise ValueError("metadata must contain only name")
             accepted = {
                 "sandbox", "action", "command", "schedule", "timezone", "reconcileEverySeconds",
-                "timeoutSeconds",
+                "timeoutSeconds", "startupPolicy", "shutdownPolicy", "startupTimeoutSeconds",
             }
             if not isinstance(spec, dict) or set(spec) - accepted:
                 raise ValueError("spec contains unsupported fields")
@@ -2375,6 +2989,9 @@ def create_app() -> FastMCP:
                 timezone_name=spec.get("timezone", "UTC"),
                 interval_seconds=spec.get("reconcileEverySeconds"),
                 timeout_seconds=int(spec.get("timeoutSeconds", 300)),
+                startup_policy=spec.get("startupPolicy", "require-running"),
+                shutdown_policy=spec.get("shutdownPolicy", "leave-running"),
+                startup_timeout_seconds=int(spec.get("startupTimeoutSeconds", 600)),
             )
             return JSONResponse(resource, status_code=201)
         except PermissionError as exc:
@@ -2493,46 +3110,7 @@ def create_app() -> FastMCP:
     ) -> dict[str, Any]:
         """Create a Stripe-hosted checkout URL for a paid monthly sandbox plan."""
         _require_scope(_write_scope())
-        record = _tenant_record()
-        selected = billing_plan(selected_plan)
-        if record.get("stripe_subscription_id") and record.get(
-            "billing_subscription_status"
-        ) in {"active", "trialing", "past_due"}:
-            raise PermissionError("an existing subscription must be changed in the billing portal")
-        customer = _stripe_customer(record)
-        stripe = stripe_client_module()
-        session = stripe.checkout.Session.create(
-            mode="subscription",
-            customer=customer,
-            client_reference_id=record["identity_hash"],
-            line_items=[{"price": subscription_price_id(selected.name), "quantity": 1}],
-            metadata={
-                "service": "sandbox",
-                "kind": "subscription",
-                "identity_hash": record["identity_hash"],
-                "plan": selected.name,
-            },
-            subscription_data={
-                "metadata": {
-                    "service": "sandbox",
-                    "identity_hash": record["identity_hash"],
-                    "plan": selected.name,
-                }
-            },
-            success_url=os.environ["GVISOR_APP_BILLING_SUCCESS_URL"],
-            cancel_url=os.environ["GVISOR_APP_BILLING_CANCEL_URL"],
-            allow_promotion_codes=True,
-            idempotency_key=(
-                f"sandbox-subscription-checkout-{record['identity_hash']}-{selected.name}-"
-                f"{datetime.now(timezone.utc).strftime('%Y%m%d')}"
-            ),
-        )
-        return {
-            "plan": selected.name,
-            "checkout_url": str(session["url"]),
-            "expires_at": session.get("expires_at"),
-            "fulfilled_only_after_signed_webhook": True,
-        }
+        return create_subscription_session(selected_plan)
 
     @app.tool(title="Purchase compute credits", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
@@ -2574,16 +3152,7 @@ def create_app() -> FastMCP:
     def create_billing_portal() -> dict[str, Any]:
         """Create a short-lived Stripe portal URL for subscription and payment management."""
         _require_scope(_write_scope())
-        record = _tenant_record()
-        customer = record.get("stripe_customer_id")
-        if not customer:
-            raise PermissionError("this account has no Stripe billing profile")
-        session = stripe_client_module().billing_portal.Session.create(
-            customer=customer,
-            configuration=os.environ["GVISOR_APP_STRIPE_PORTAL_CONFIGURATION_ID"],
-            return_url=os.environ["GVISOR_APP_BILLING_PORTAL_RETURN_URL"],
-        )
-        return {"portal_url": str(session["url"])}
+        return create_portal_session()
 
     @app.tool(title="Register user storage", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
@@ -2679,25 +3248,7 @@ def create_app() -> FastMCP:
         """List only the authenticated user's persistent EBS claims and attachment state."""
         _require_scope(_read_scope())
         _ensure_tenant_resources()
-        platform = _platform()
-        claims = platform._core_api().list_namespaced_persistent_volume_claim(
-            platform.namespace,
-            label_selector=f"gvisor-sandbox/owner={_tenant_id()},gvisor-sandbox/kind=user-storage",
-        )
-        items = []
-        for claim in claims.items:
-            alias = (claim.metadata.labels or {}).get("gvisor-sandbox/storage")
-            requested = str(claim.spec.resources.requests["storage"])
-            items.append(
-                {
-                    "storage": alias,
-                    "size": requested,
-                    "phase": claim.status.phase,
-                    "access_mode": claim.spec.access_modes[0],
-                    "active_sandboxes": platform.storage_consumers(claim.metadata.name),
-                }
-            )
-        return {"storage": items}
+        return {"storage": dashboard_ebs_storage()}
 
     @app.tool(title="Delete EBS storage", annotations=DELETE, meta=write_auth, structured_output=True)
     @_offload
@@ -2747,33 +3298,15 @@ def create_app() -> FastMCP:
     def list_user_s3_home(prefix: str = "") -> dict[str, Any]:
         """List the authenticated user's default S3 home directory."""
         _require_scope(_read_scope())
-        clean = _artifact_prefix(prefix)
-        base = _user_s3_prefix()
-        response = _s3_client().list_objects_v2(
-            Bucket=os.environ["GVISOR_APP_S3_BUCKET"], Prefix=f"{base}/{clean}", MaxKeys=100
-        )
-        objects = [
-            {"path": item["Key"].removeprefix(f"{base}/"), "bytes": item["Size"], "modified": item["LastModified"]}
-            for item in response.get("Contents", [])
-            if item["Key"] != f"{base}/"
-        ]
-        return {"s3_uri": f"s3://{os.environ['GVISOR_APP_S3_BUCKET']}/{base}", "objects": objects}
+        result = dashboard_s3_objects(prefix)
+        return {"s3_uri": f"s3://{os.environ['GVISOR_APP_S3_BUCKET']}/{_user_s3_prefix()}", **result}
 
     @app.tool(title="Read user S3 text", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
     def read_user_s3_text(path: str) -> dict[str, Any]:
         """Read a bounded UTF-8 object from the authenticated user's default S3 home directory."""
         _require_scope(_read_scope())
-        relative = _artifact_prefix(path)
-        if not relative:
-            raise ValueError("path must name an object")
-        response = _s3_client().get_object(
-            Bucket=os.environ["GVISOR_APP_S3_BUCKET"], Key=f"{_user_s3_prefix()}/{relative}"
-        )
-        content = response["Body"].read(MAX_TEXT_BYTES + 1)
-        if len(content) > MAX_TEXT_BYTES:
-            raise ValueError("object exceeds 1 MB text-read limit")
-        return {"path": relative, "content": content.decode(), "bytes": len(content)}
+        return dashboard_s3_text(path)
 
     @app.tool(title="Issue sandbox control capability", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
@@ -2821,9 +3354,14 @@ def create_app() -> FastMCP:
         timezone_name: str = "UTC",
         reconcile_every_seconds: int | None = None,
         timeout_seconds: int = 300,
+        startup_policy: StartupPolicy = "require-running",
+        shutdown_policy: ShutdownPolicy = "leave-running",
+        startup_timeout_seconds: int = 600,
     ) -> dict[str, Any]:
         """Create a restricted SandboxSchedule or desired-state SandboxController.
 
+        Exec schedules may start a stopped sandbox, wait for readiness, and clean it up after the run.
+        Durable sandboxes retain EBS; instant sandboxes delete their disposable runtime Pod.
         No Kubernetes image, service account, volume, node, network, or security fields are accepted.
         """
         _require_scope(_write_scope())
@@ -2839,6 +3377,9 @@ def create_app() -> FastMCP:
             timezone_name=timezone_name,
             interval_seconds=reconcile_every_seconds,
             timeout_seconds=timeout_seconds,
+            startup_policy=startup_policy,
+            shutdown_policy=shutdown_policy,
+            startup_timeout_seconds=startup_timeout_seconds,
         )
 
     @app.tool(title="List sandbox automations", annotations=READ_ONLY, meta=read_auth, structured_output=True)
@@ -2891,18 +3432,7 @@ def create_app() -> FastMCP:
     def list_sandboxes() -> dict[str, Any]:
         """List this user's AWS gVisor sandboxes and their lifecycle state."""
         _require_scope(_read_scope())
-        prefix = f"cgpt-{_tenant_id()}-"
-        sandboxes = []
-        platforms = [_platform()]
-        if _neutral_pool_enabled():
-            platforms.append(_neutral_platform())
-        seen: set[str] = set()
-        for platform in platforms:
-            for status in platform.list():
-                if status.name.startswith(prefix) and status.name not in seen:
-                    sandboxes.append(_status_payload(status, status.name.removeprefix(prefix)))
-                    seen.add(status.name)
-        return {"sandboxes": sandboxes}
+        return {"sandboxes": dashboard_sandboxes()}
 
     @app.tool(title="Get sandbox status", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
@@ -3510,7 +4040,7 @@ def create_app() -> FastMCP:
             **status,
         }
 
-    @app.tool(title="Run Python code", annotations=WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Run Python code", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
     @_offload
     def run_python(sandbox: str, code: str, timeout_seconds: int = 300) -> dict[str, Any]:
         """Run AI-generated Python inside the user's gVisor sandbox and return bounded stdout, stderr, and exit status."""
@@ -3526,7 +4056,7 @@ def create_app() -> FastMCP:
         truncated = len(output) > MAX_OUTPUT_CHARS
         return {"exit_code": result.exit_code, "output": output[:MAX_OUTPUT_CHARS], "truncated": truncated}
 
-    @app.tool(title="Run command", annotations=WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Run command", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
     @_offload
     def run_command(sandbox: str, argv: list[str], timeout_seconds: int = 300) -> dict[str, Any]:
         """Run an argument-vector command without a shell inside the user's gVisor sandbox."""
@@ -3551,7 +4081,7 @@ def create_app() -> FastMCP:
         handle = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox))
         return {"terminals": [asdict(item) for item in handle.list_terminals()]}
 
-    @app.tool(title="Start terminal session", annotations=WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Start terminal session", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
     @_offload
     def start_terminal_session(
         sandbox: str,
@@ -3583,7 +4113,7 @@ def create_app() -> FastMCP:
         handle = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox))
         return _terminal_payload(handle.terminal_status(terminal), handle.read_terminal(terminal, lines=lines))
 
-    @app.tool(title="Write terminal session", annotations=WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Write terminal session", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
     @_offload
     def write_terminal_session(
         sandbox: str,
@@ -3640,7 +4170,7 @@ def create_app() -> FastMCP:
             "truncated": len(output) > MAX_OUTPUT_CHARS,
         }
 
-    @app.tool(title="Start Codex device login", annotations=WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Start Codex device login", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
     @_offload
     def start_codex_device_login(sandbox: str, terminal: str = "codex-login") -> dict[str, Any]:
         """Start the official headless Codex device-code login and return its browser URL and one-time code.
@@ -3682,7 +4212,7 @@ def create_app() -> FastMCP:
             "truncated": len(result.output) > MAX_OUTPUT_CHARS,
         }
 
-    @app.tool(title="Start interactive Codex", annotations=WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Start interactive Codex", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
     @_offload
     def start_codex_session(sandbox: str, terminal: str = "codex") -> dict[str, Any]:
         """Start Codex in a durable PTY after device login; use terminal read/write tools to interact with it."""
@@ -3716,11 +4246,7 @@ def create_app() -> FastMCP:
     def read_workspace_file(sandbox: str, path: str) -> dict[str, Any]:
         """Read a UTF-8 artifact from the user's persistent EBS workspace."""
         _require_scope(_read_scope())
-        remote_path = _workspace_path(path)
-        content = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).get_text(remote_path)
-        if len(content.encode()) > MAX_TEXT_BYTES:
-            raise ValueError("file exceeds 1 MB; store large artifacts in S3")
-        return {"path": remote_path, "content": content}
+        return dashboard_workspace_text(sandbox, path)
 
     @app.tool(title="List S3 artifacts", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
@@ -3835,7 +4361,7 @@ def create_app() -> FastMCP:
         )
         return {"artifact_key": relative_key, "url": url, "expires_seconds": expires_seconds, "private": True}
 
-    @app.tool(title="Publish static website", annotations=WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Publish static website", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
     @_offload
     def publish_static_website(sandbox: str, source_prefix: str, site: str) -> dict[str, Any]:
         """Publish an S3 artifact directory as an immutable public CloudFront static website release.
@@ -3902,7 +4428,7 @@ def create_app() -> FastMCP:
             "bytes": total_bytes,
         }
 
-    @app.tool(title="Delete sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Delete sandbox", annotations=DELETE, meta=write_auth, structured_output=True)
     @_offload
     def delete_sandbox(sandbox: str) -> dict[str, Any]:
         """Delete sandbox compute. Instant workspace data is discarded with its Pod."""

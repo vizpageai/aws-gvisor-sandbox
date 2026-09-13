@@ -36,6 +36,14 @@ Monthly included credit is replaced, rather than accumulated, after each
 successful subscription invoice. Overage is disabled: an exhausted account is
 stopped instead of receiving an open-ended bill.
 
+Plan upgrades are invoiced immediately. The paid upgrade adds only the
+difference between the old and new plan's monthly compute allowances; it does
+not restore credit that was already consumed. A per-period allocation
+high-water mark prevents a downgrade followed by another upgrade from granting
+the same credit twice. Plan decreases are scheduled for the next billing
+period. Neither upgraded entitlements nor their credit are activated before a
+signed `invoice.paid` event is processed.
+
 ## Security and fulfillment
 
 Checkout URLs are created server-side for the authenticated tenant. A client
@@ -79,10 +87,18 @@ GVISOR_APP_BILLING_CANCEL_URL
 GVISOR_APP_BILLING_PORTAL_RETURN_URL
 ```
 
-The checked-in Kubernetes example contains test-mode price IDs but no Stripe
-secret. Replace every price and both secret values with live-mode resources as
-one release. Never combine a live secret key with test price IDs or a test
-webhook signing secret.
+The checked-in Kubernetes example contains the live Sandbox price and portal
+IDs but no Stripe secret. Rotate both secret values and every catalog ID as one
+release when changing Stripe accounts or modes. Never combine a live secret
+key with test price IDs or a test webhook signing secret. Reset test-only
+customer and subscription IDs during a test-to-live cutover because Stripe
+objects cannot be reused across modes or accounts.
+
+Do not use the Stripe CLI's expiring authentication key as a permanent
+credential. After validating a new live deployment, replace it with a
+production restricted key that grants only the customer, Checkout Session,
+Subscription-read, and customer-portal operations used by the application,
+then establish a documented rotation procedure.
 
 Before accepting live payments, configure the Stripe customer portal, tax
 treatment, refund/chargeback operations, customer-facing terms, receipts, and

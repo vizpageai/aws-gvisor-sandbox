@@ -132,13 +132,13 @@ spec:
       serviceAccountName: gvisor-checkpoint-controller
       containers:
       - name: controller
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:7b657ddd31c9f12fc27a1d7ffbe42b7a102ad768db03b8d9581f07d5ee281e3e
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:ab57e02f7d7857cdc79937fa6732b1062d11ceed6b3b13e8015b15a4a72017b5
         command: [gvisor-checkpoint-controller]
         env:
         - name: CHECKPOINT_S3_BUCKET
           value: gvisor-chatgpt-artifacts-045064753427-us-east-1
         - name: CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:7b657ddd31c9f12fc27a1d7ffbe42b7a102ad768db03b8d9581f07d5ee281e3e
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:ab57e02f7d7857cdc79937fa6732b1062d11ceed6b3b13e8015b15a4a72017b5
         - name: CHECKPOINT_SERVICE_ACCOUNT
           value: gvisor-checkpoint-controller
         - name: CHECKPOINT_MAX_BYTES
@@ -183,6 +183,11 @@ spec:
           value: "600"
         - name: CHECKPOINT_REQUEST_RETENTION_SECONDS
           value: "86400"
+        # Runtime migrations are one-way and exact. Add an entry only after the
+        # successor build passes checkpoint/restore compatibility tests; all
+        # unlisted transitions remain fail-closed.
+        - name: CHECKPOINT_RUNTIME_MIGRATIONS
+          value: '{"20260817.0-restore-7bbe47557ab2":"20260817.0-restore-f2af95e72fd2"}'
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:

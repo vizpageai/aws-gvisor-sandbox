@@ -79,7 +79,7 @@ spec:
   amiFamily: Custom
   role: {{ .Values.nodeRole | quote }}
   amiSelectorTerms:
-    - id: {{ .Values.amiID | quote }}
+    - id: {{ .Values.gpuAmiID | quote }}
   subnetSelectorTerms:
 {{- range .Values.gpuSubnetIDs }}
     - id: {{ . | quote }}
@@ -92,7 +92,7 @@ spec:
     httpPutResponseHopLimit: 1
     httpTokens: required
   blockDeviceMappings:
-    - deviceName: {{ .Values.rootDeviceName | quote }}
+    - deviceName: {{ .Values.gpuRootDeviceName | quote }}
       rootVolume: true
       ebs:
         encrypted: true

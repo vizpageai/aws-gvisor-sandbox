@@ -25,6 +25,26 @@ data "aws_ami" "ubuntu_eks" {
   }
 }
 
+# GPU Operator compiles the pinned nvproxy-qualified driver against the node
+# kernel. Pin GPU nodes to a tested Canonical EKS image build so a new `stable`
+# AMI cannot silently introduce an incompatible kernel and strand GPU pods.
+data "aws_ami" "ubuntu_eks_gpu" {
+  most_recent = true
+  owners      = ["099720109477"] # Canonical in the standard AWS partition.
+
+  filter {
+    name = "name"
+    values = [
+      "ubuntu-eks/k8s_${var.cluster_version}/images/hvm-ssd-gp3/ubuntu-noble-${var.ubuntu_release}-amd64-server-${var.gpu_ubuntu_eks_ami_build}",
+    ]
+  }
+
+  filter {
+    name   = "state"
+    values = ["available"]
+  }
+}
+
 module "vpc" {
   source  = "terraform-aws-modules/vpc/aws"
   version = "~> 5.0"

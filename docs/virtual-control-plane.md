@@ -34,7 +34,32 @@ spec:
   action: exec
   command: [python, /workspace/train.py]
   timeoutSeconds: 900
+  startupPolicy: start-if-stopped
+  startupTimeoutSeconds: 900
+  shutdownPolicy: stop-after-run
 ```
+
+The default lifecycle remains `require-running` plus `leave-running`. For a
+durable sandbox, `start-if-stopped` refreshes billing, S3, and database-gateway
+configuration, starts the sandbox, and waits until it is ready before command
+dispatch. `stop-after-run` stops it only when that run started it, including
+after command failure or cancellation. It performs a clean batch shutdown, not
+a process checkpoint; `/workspace` remains on EBS.
+
+For an instant sandbox, the same policies recreate a fresh disposable runtime,
+run the command, and delete the runtime Pod when the run finishes, fails, or is
+canceled. The sandbox definition remains so a recurring schedule can create the
+next fresh runtime. Instant `/workspace` data is never restored or uploaded;
+write anything durable to the automatically connected S3 home or PostgreSQL
+database. `stop-after-run` also deletes an instant runtime that was already
+running when the scheduled run began.
+
+Auto-stop runs for one sandbox are serialized with an expiring tenant-scoped
+DynamoDB lease so one run cannot stop another. Use separate sandboxes for
+concurrent auto-stop jobs. Do not run unrelated interactive work in an instant
+sandbox configured for `stop-after-run`, because its runtime is intentionally
+deleted when the scheduled command ends. Schedules that leave an already-running
+sandbox running can execute concurrently and share that sandbox's resource limits.
 
 `SandboxController` periodically reconciles desired state:
 

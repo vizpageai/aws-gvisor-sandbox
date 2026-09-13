@@ -10,9 +10,10 @@ asynchronous progress.
 > [!CAUTION]
 > Kubernetes-driven restore is based on the still-unmerged gVisor shim change
 > in upstream PR 13326. It is disabled by default. The build keeps stable
-> `runsc` 20260817.0 and patches both `runsc` and
-> `containerd-shim-runsc-v1`. Both artifacts require immutable private S3
-> objects plus SHA-256. Re-review the patch whenever gVisor,
+> `runsc` 20260817.0 and builds the complete patched gVisor release bundle,
+> including `runsc`, `containerd-shim-runsc-v1`, and the `gvisor-bin`
+> sidecars. The bundle requires an immutable private S3 object plus SHA-256.
+> Re-review the patch whenever gVisor,
 > containerd, Kubernetes, or the NVIDIA driver changes. GPU restore also needs
 > the checkpoint-compatible CUDA workload behavior documented by gVisor.
 
@@ -42,10 +43,8 @@ Build the reviewed shim on an x86-64 Docker host:
 ```powershell
 .\scripts\build-gvisor-restore-shim.ps1
 .\scripts\build-checkpoint-criu-bundle.ps1
-aws s3 cp .\dist\gvisor-restore-shim\containerd-shim-runsc-v1 `
-  s3://YOUR-PRIVATE-BUCKET/platform/gvisor/20260817.0/containerd-shim-runsc-v1
-aws s3 cp .\dist\gvisor-restore-shim\runsc `
-  s3://YOUR-PRIVATE-BUCKET/platform/gvisor/20260817.0/runsc
+aws s3 cp .\dist\gvisor-restore-shim\gvisor.tar.bz2 `
+  s3://YOUR-PRIVATE-BUCKET/platform/gvisor/20260817.0/gvisor-restore-<sha256-prefix>.tar.bz2
 aws s3 cp .\dist\checkpoint-criu-bundle\checkpoint-criu-3.16.1-noble-amd64.tar.gz `
   s3://YOUR-PRIVATE-BUCKET/platform/gvisor/20260817.0/checkpoint-criu-3.16.1-noble-amd64.tar.gz
 ```
@@ -55,20 +54,31 @@ Set these values in `terraform/terraform.tfvars`, then apply Terraform:
 ```hcl
 enable_checkpoint_restore            = true
 checkpoint_restore_shim_s3_bucket    = "YOUR-PRIVATE-BUCKET"
-checkpoint_restore_shim_s3_key       = "platform/gvisor/20260817.0/containerd-shim-runsc-v1-spot-v3"
-checkpoint_restore_shim_sha256       = "SHA256_FROM_BUILD"
-checkpoint_restore_runsc_s3_key      = "platform/gvisor/20260817.0/runsc"
-checkpoint_restore_runsc_sha256      = "RUNSC_SHA256_FROM_BUILD"
+checkpoint_restore_bundle_s3_key     = "platform/gvisor/20260817.0/gvisor-restore-<sha256-prefix>.tar.bz2"
+checkpoint_restore_bundle_sha256     = "GVISOR_BUNDLE_SHA256_FROM_BUILD"
 checkpoint_criu_bundle_s3_key        = "platform/gvisor/20260817.0/checkpoint-criu-3.16.1-noble-amd64-<sha256-prefix>.tar.gz"
 checkpoint_criu_bundle_sha256        = "BUNDLE_SHA256_FROM_BUILD"
 chatgpt_artifact_bucket_name         = "YOUR-CHECKPOINT-BUCKET"
 ```
 
-The Karpenter node label used for restore compatibility includes a digest of
-both reviewed shim and `runsc` SHA-256 values. A checkpoint therefore only
-schedules onto nodes bootstrapped with the exact patched runtime that created
-it, even when several platform revisions share the same upstream gVisor
-release.
+The Karpenter node label used for restore compatibility includes the reviewed
+full-bundle SHA-256. A checkpoint therefore only schedules onto nodes
+bootstrapped with the exact patched runtime that created it, even when several
+platform revisions share the same upstream gVisor release.
+
+Do not deploy only the launcher and shim. Current gVisor releases execute the
+sandbox through separately installed `gvisor-bin` sidecars, including the
+sentry that applies restore policy. Node bootstrap verifies and installs the
+complete release bundle atomically and writes its digest marker only after all
+binaries are in place. This follows the full-bundle layout described by the
+[gVisor installation guide](https://gvisor.dev/docs/user_guide/install/).
+
+Runtime migrations are fail-closed. During a reviewed bundle rollout, add only
+the exact old-to-new identity pair to `CHECKPOINT_RUNTIME_MIGRATIONS` in the
+controller deployment. The controller records the source and destination
+identities on migrated operations; all unlisted runtime transitions remain
+rejected. Remove the mapping after old recovery points have expired or been
+replaced.
 
 Checkpoint-enabled node bootstrap installs the complete checksum-pinned CRIU
 3.16.1 dependency bundle from private S3, without waiting for APT mirrors. It

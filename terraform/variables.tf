@@ -249,6 +249,28 @@ variable "checkpoint_restore_runsc_sha256" {
   }
 }
 
+variable "checkpoint_restore_bundle_s3_key" {
+  description = "Exact private S3 object key for the complete restore-compatible gVisor release bundle."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = !var.enable_checkpoint_restore || (var.checkpoint_restore_bundle_s3_key != null && startswith(var.checkpoint_restore_bundle_s3_key, "platform/gvisor/"))
+    error_message = "checkpoint_restore_bundle_s3_key must use the platform/gvisor/ prefix when checkpoint restore is enabled."
+  }
+}
+
+variable "checkpoint_restore_bundle_sha256" {
+  description = "SHA-256 of the complete restore-compatible gVisor release bundle."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = !var.enable_checkpoint_restore || (var.checkpoint_restore_bundle_sha256 != null && can(regex("^[0-9a-f]{64}$", var.checkpoint_restore_bundle_sha256)))
+    error_message = "checkpoint_restore_bundle_sha256 must be a lowercase SHA-256 when checkpoint restore is enabled."
+  }
+}
+
 variable "checkpoint_criu_bundle_s3_key" {
   description = "Exact private S3 object key for the offline CRIU package bundle used by checkpoint workers."
   type        = string
@@ -397,6 +419,17 @@ variable "gpu_operator_chart_version" {
   default     = "v26.3.3"
 }
 
+variable "gpu_ubuntu_eks_ami_build" {
+  description = "Exact Canonical Ubuntu EKS AMI build date validated with the pinned NVIDIA driver and gVisor nvproxy runtime."
+  type        = string
+  default     = "20260714"
+
+  validation {
+    condition     = can(regex("^[0-9]{8}$", var.gpu_ubuntu_eks_ami_build))
+    error_message = "gpu_ubuntu_eks_ami_build must be an immutable YYYYMMDD Canonical image build."
+  }
+}
+
 variable "gpu_driver_version" {
   description = "NVIDIA driver version pinned to an ABI supported by the selected gVisor nvproxy release."
   type        = string
@@ -511,6 +544,41 @@ variable "alb_access_log_retention_days" {
   description = "Retention for ALB access logs and WAF logs."
   type        = number
   default     = 90
+}
+
+variable "enable_production_operations" {
+  description = "Enable bounded-retention Fargate logs, management-event auditing, and tagged durable-EBS backups."
+  type        = bool
+  default     = false
+}
+
+variable "fargate_log_retention_days" {
+  description = "CloudWatch retention for trusted Fargate control-plane container logs."
+  type        = number
+  default     = 14
+}
+
+variable "durable_ebs_backup_retention_days" {
+  description = "Retention for daily AWS Backup recovery points of platform-managed durable EBS workspaces."
+  type        = number
+  default     = 7
+
+  validation {
+    condition     = var.durable_ebs_backup_retention_days >= 1
+    error_message = "durable_ebs_backup_retention_days must be at least one day."
+  }
+}
+
+variable "operations_alert_email" {
+  description = "Optional email subscribed to actionable production alarms. The recipient must confirm the SNS subscription."
+  type        = string
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.operations_alert_email == null || can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.operations_alert_email))
+    error_message = "operations_alert_email must be null or a valid email address."
+  }
 }
 
 variable "enable_chatgpt_multi_tenancy" {

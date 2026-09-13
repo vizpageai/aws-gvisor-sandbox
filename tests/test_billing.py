@@ -47,6 +47,34 @@ class BillingPlanTests(unittest.TestCase):
 
         self.assertEqual(account["billing_included_microusd"], 800_000)
         table.update_item.assert_called_once()
+        self.assertIn(
+            "billing_period_consumed_microusd=:zero",
+            table.update_item.call_args.kwargs["UpdateExpression"],
+        )
+
+    def test_public_account_reports_period_usage_and_remaining_credit(self) -> None:
+        table = MagicMock()
+        item = {
+            "identity_hash": "identity",
+            "billing_plan": "personal",
+            "billing_subscription_status": "active",
+            "billing_credit_period": "2026-09",
+            "billing_included_microusd": 4_000_000,
+            "billing_purchased_microusd": 2_000_000,
+            "billing_plan_credit_allocation_microusd": 7_000_000,
+            "billing_period_consumed_microusd": 3_000_000,
+            "stripe_customer_id": "cus_live",
+        }
+        table.get_item.return_value = {"Item": item}
+
+        account = billing.BillingStore(table).public_account(item)
+
+        self.assertEqual(account["used_credit_usd"], 3.0)
+        self.assertEqual(account["remaining_credit_usd"], 6.0)
+        self.assertEqual(account["included_credit_remaining_usd"], 4.0)
+        self.assertEqual(account["purchased_credit_remaining_usd"], 2.0)
+        self.assertTrue(account["can_manage_subscription"])
+        self.assertTrue(account["has_active_subscription"])
 
     def test_free_plan_rejects_instant_and_gpu_sandboxes(self) -> None:
         record = {"identity_hash": "identity", "tenant_id": "tenant"}
@@ -89,6 +117,67 @@ class BillingPlanTests(unittest.TestCase):
         self.assertIsNone(server._plan_ttl(billing.PLANS["advanced"], 3600))
         self.assertEqual(server._plan_ttl(billing.PLANS["personal"], 86400), 43200)
 
+    def test_paid_upgrade_only_adds_plan_allowance_difference(self) -> None:
+        table = MagicMock()
+        table.name = "tenants"
+        table.get_item.return_value = {
+            "Item": {
+                "identity_hash": "identity",
+                "billing_plan": "personal",
+                "billing_credit_period": "2026-09",
+                "billing_included_microusd": 0,
+            }
+        }
+
+        applied = billing.BillingStore(table).apply_subscription(
+            "identity",
+            "evt_upgrade",
+            "cus_test",
+            "sub_test",
+            "advanced",
+            "active",
+            credit_action="upgrade",
+            period="2026-09",
+        )
+
+        self.assertTrue(applied)
+        update = table.meta.client.transact_write_items.call_args.kwargs[
+            "TransactItems"
+        ][1]["Update"]
+        values = update["ExpressionAttributeValues"]
+        self.assertEqual(values[":delta"], 28_000_000)
+        self.assertEqual(values[":allocation"], 35_000_000)
+        self.assertIn("attribute_not_exists(#allocation)", update["ConditionExpression"])
+
+    def test_plan_credit_high_water_mark_prevents_duplicate_top_up(self) -> None:
+        table = MagicMock()
+        table.name = "tenants"
+        table.get_item.return_value = {
+            "Item": {
+                "identity_hash": "identity",
+                "billing_plan": "builder",
+                "billing_credit_period": "2026-09",
+                "billing_included_microusd": 0,
+                "billing_plan_credit_allocation_microusd": 35_000_000,
+            }
+        }
+
+        billing.BillingStore(table).apply_subscription(
+            "identity",
+            "evt_repeat",
+            "cus_test",
+            "sub_test",
+            "advanced",
+            "active",
+            credit_action="upgrade",
+            period="2026-09",
+        )
+
+        update = table.meta.client.transact_write_items.call_args.kwargs[
+            "TransactItems"
+        ][1]["Update"]
+        self.assertEqual(update["ExpressionAttributeValues"][":delta"], 0)
+
     def test_meter_is_idempotent_and_reports_exhaustion(self) -> None:
         table = MagicMock()
         table.query.return_value = {"Items": [{"identity_hash": "identity"}]}
@@ -122,6 +211,11 @@ class BillingPlanTests(unittest.TestCase):
         self.assertEqual(charged[":included"], 0)
         self.assertEqual(charged[":purchased"], 0)
         self.assertEqual(charged[":through"], 1060)
+        self.assertEqual(charged[":charged"], 1000)
+        self.assertIn(
+            "billing_period_consumed_microusd",
+            table.update_item.call_args.kwargs["UpdateExpression"],
+        )
 
 
 class StripeEventTests(unittest.TestCase):
@@ -219,7 +313,68 @@ class StripeEventTests(unittest.TestCase):
 
         kwargs = store.apply_subscription.call_args
         self.assertEqual(kwargs.args[:6], ("identity", "evt_invoice", "cus_test", "sub_test", "personal", "active"))
-        self.assertTrue(kwargs.kwargs["grant_monthly_credit"])
+        self.assertEqual(kwargs.kwargs["credit_action"], "reset")
+
+    def test_paid_upgrade_invoice_grants_upgrade_difference(self) -> None:
+        store = MagicMock()
+        store.apply_subscription.return_value = True
+        stripe = MagicMock()
+        stripe.Subscription.retrieve.return_value = {
+            "id": "sub_test",
+            "customer": "cus_test",
+            "status": "active",
+            "metadata": {"service": "sandbox", "identity_hash": "identity"},
+            "items": {"data": [{"price": {"id": "price_advanced"}}]},
+        }
+        event = {
+            "id": "evt_upgrade_invoice",
+            "type": "invoice.paid",
+            "data": {
+                "object": {
+                    "billing_reason": "subscription_update",
+                    "period_start": 1_789_000_000,
+                    "parent": {
+                        "subscription_details": {
+                            "subscription": "sub_test",
+                            "metadata": {"service": "sandbox"},
+                        }
+                    },
+                }
+            },
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {"GVISOR_APP_STRIPE_ADVANCED_PRICE_ID": "price_advanced"},
+                clear=True,
+            ),
+            patch.object(billing, "stripe_client_module", return_value=stripe),
+        ):
+            self.assertTrue(billing.process_stripe_event(store, event))
+
+        self.assertEqual(
+            store.apply_subscription.call_args.kwargs["credit_action"], "upgrade"
+        )
+
+    def test_active_subscription_update_waits_for_paid_invoice(self) -> None:
+        store = MagicMock()
+        stripe = MagicMock()
+        stripe.Subscription.retrieve.return_value = {
+            "id": "sub_test",
+            "customer": "cus_test",
+            "status": "active",
+            "metadata": {"service": "sandbox", "identity_hash": "identity"},
+            "items": {"data": [{"price": {"id": "price_advanced"}}]},
+        }
+        event = {
+            "id": "evt_subscription_update",
+            "type": "customer.subscription.updated",
+            "data": {"object": {"id": "sub_test"}},
+        }
+        with patch.object(billing, "stripe_client_module", return_value=stripe):
+            self.assertFalse(billing.process_stripe_event(store, event))
+
+        store.apply_subscription.assert_not_called()
 
 
 if __name__ == "__main__":

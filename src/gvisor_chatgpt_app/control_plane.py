@@ -19,6 +19,8 @@ from croniter import croniter  # type: ignore[import-untyped]
 
 AutomationKind = Literal["SandboxSchedule", "SandboxController"]
 Action = Literal["exec", "start", "stop"]
+StartupPolicy = Literal["require-running", "start-if-stopped"]
+ShutdownPolicy = Literal["leave-running", "stop-after-run"]
 NAME_RE = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,62}[a-z0-9])?")
 ALLOWED_CAPABILITIES = frozenset(
     {
@@ -133,6 +135,9 @@ class Automation:
     timezone: str
     interval_seconds: int | None
     timeout_seconds: int
+    startup_policy: StartupPolicy
+    shutdown_policy: ShutdownPolicy
+    startup_timeout_seconds: int
     next_run: int
     version: int
 
@@ -152,7 +157,15 @@ class Automation:
         if self.command:
             result["spec"]["command"] = self.command
         if self.kind == "SandboxSchedule":
-            result["spec"].update({"schedule": self.schedule, "timezone": self.timezone})
+            result["spec"].update(
+                {
+                    "schedule": self.schedule,
+                    "timezone": self.timezone,
+                    "startupPolicy": self.startup_policy,
+                    "shutdownPolicy": self.shutdown_policy,
+                    "startupTimeoutSeconds": self.startup_timeout_seconds,
+                }
+            )
         else:
             result["spec"]["reconcileEverySeconds"] = self.interval_seconds
         return result
@@ -194,6 +207,9 @@ class ControlPlaneStore:
             "timezone": automation.timezone,
             "interval_seconds": automation.interval_seconds or 0,
             "timeout_seconds": automation.timeout_seconds,
+            "startup_policy": automation.startup_policy,
+            "shutdown_policy": automation.shutdown_policy,
+            "startup_timeout_seconds": automation.startup_timeout_seconds,
             "next_run": automation.next_run,
             "dispatch_partition": dispatch_partition(automation.tenant_id),
             "version": automation.version,
@@ -445,6 +461,56 @@ class ControlPlaneStore:
         )
         return self.get_run(tenant_id, run_id)
 
+    def acquire_sandbox_lifecycle(
+        self,
+        tenant_id: str,
+        sandbox: str,
+        run_id: str,
+        lease_seconds: int,
+    ) -> bool:
+        """Serialize start/stop-managed runs so one cannot stop another."""
+
+        from botocore.exceptions import ClientError
+
+        now = int(time.time())
+        try:
+            self.table.update_item(
+                Key={
+                    "tenant_id": tenant_id,
+                    "resource_key": f"LIFECYCLE#{safe_name(sandbox, 'sandbox')}",
+                },
+                UpdateExpression=(
+                    "SET resource_type=:type, sandbox=:sandbox, lease_owner=:owner, "
+                    "lease_expires=:expires, expires_at=:ttl"
+                ),
+                ConditionExpression=(
+                    "attribute_not_exists(lease_owner) OR lease_expires < :now"
+                ),
+                ExpressionAttributeValues={
+                    ":type": "sandbox_lifecycle",
+                    ":sandbox": sandbox,
+                    ":owner": run_id,
+                    ":expires": now + lease_seconds,
+                    ":ttl": now + lease_seconds + 86400,
+                    ":now": now,
+                },
+            )
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    def release_sandbox_lifecycle(self, tenant_id: str, sandbox: str, run_id: str) -> None:
+        self.table.delete_item(
+            Key={
+                "tenant_id": tenant_id,
+                "resource_key": f"LIFECYCLE#{safe_name(sandbox, 'sandbox')}",
+            },
+            ConditionExpression="lease_owner=:owner",
+            ExpressionAttributeValues={":owner": run_id},
+        )
+
     @staticmethod
     def _next(automation: Automation, now: int) -> int:
         if automation.kind == "SandboxSchedule":
@@ -465,6 +531,9 @@ class ControlPlaneStore:
             timezone=str(item.get("timezone") or "UTC"),
             interval_seconds=int(item.get("interval_seconds") or 0) or None,
             timeout_seconds=int(item.get("timeout_seconds") or 300),
+            startup_policy=str(item.get("startup_policy") or "require-running"),  # type: ignore[arg-type]
+            shutdown_policy=str(item.get("shutdown_policy") or "leave-running"),  # type: ignore[arg-type]
+            startup_timeout_seconds=int(item.get("startup_timeout_seconds") or 600),
             next_run=int(item["next_run"]),
             version=int(item.get("version") or 1),
         )
@@ -474,6 +543,7 @@ class ControlPlaneStore:
         allowed = {
             "run_id", "automation", "sandbox", "status", "cancel_requested", "created_at", "updated_at",
             "started_at", "finished_at", "exit_code", "output", "error",
+            "sandbox_started", "sandbox_stopped",
         }
         return {
             key: int(item[key]) if isinstance(item[key], Decimal) else item[key]
@@ -494,6 +564,9 @@ def build_automation(
     timezone_name: str = "UTC",
     interval_seconds: int | None = None,
     timeout_seconds: int = 300,
+    startup_policy: StartupPolicy = "require-running",
+    shutdown_policy: ShutdownPolicy = "leave-running",
+    startup_timeout_seconds: int = 600,
 ) -> Automation:
     name = safe_name(name)
     sandbox = safe_name(sandbox, "sandbox")
@@ -503,12 +576,25 @@ def build_automation(
         raise ValueError("command is only valid for the exec action")
     if not 1 <= timeout_seconds <= int(os.getenv("GVISOR_APP_MAX_RUN_SECONDS", "900")):
         raise ValueError("timeoutSeconds is outside the configured limit")
+    if startup_policy not in {"require-running", "start-if-stopped"}:
+        raise ValueError("startupPolicy must be require-running or start-if-stopped")
+    if shutdown_policy not in {"leave-running", "stop-after-run"}:
+        raise ValueError("shutdownPolicy must be leave-running or stop-after-run")
+    if shutdown_policy == "stop-after-run" and startup_policy != "start-if-stopped":
+        raise ValueError("stop-after-run requires startupPolicy=start-if-stopped")
+    maximum_startup = int(os.getenv("GVISOR_APP_MAX_STARTUP_TIMEOUT_SECONDS", "1800"))
+    if not 30 <= startup_timeout_seconds <= maximum_startup:
+        raise ValueError(
+            f"startupTimeoutSeconds must be between 30 and {maximum_startup}"
+        )
     now = int(time.time())
     if kind == "SandboxSchedule":
         if interval_seconds is not None:
             raise ValueError("reconcileEverySeconds is only valid for SandboxController")
         next_run = next_cron_time(schedule or "", timezone_name, now)
     else:
+        if startup_policy != "require-running" or shutdown_policy != "leave-running":
+            raise ValueError("lifecycle policies are only valid for SandboxSchedule")
         if schedule is not None:
             raise ValueError("schedule is only valid for SandboxSchedule")
         minimum = int(os.getenv("GVISOR_APP_MIN_RECONCILE_SECONDS", "30"))
@@ -528,6 +614,9 @@ def build_automation(
         timezone=timezone_name,
         interval_seconds=interval_seconds,
         timeout_seconds=timeout_seconds,
+        startup_policy=startup_policy,
+        shutdown_policy=shutdown_policy,
+        startup_timeout_seconds=startup_timeout_seconds,
         next_run=next_run,
         version=1,
     )

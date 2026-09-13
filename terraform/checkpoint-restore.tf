@@ -148,6 +148,7 @@ resource "aws_cloudwatch_metric_alarm" "checkpoint_interruption_queue_age" {
   threshold           = 60
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
+  alarm_actions       = var.enable_production_operations ? [aws_sns_topic.operations[0].arn] : []
   dimensions = {
     QueueName = aws_sqs_queue.checkpoint_interruptions[0].name
   }
@@ -167,6 +168,7 @@ resource "aws_cloudwatch_metric_alarm" "checkpoint_interruption_dlq" {
   threshold           = 0
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
+  alarm_actions       = var.enable_production_operations ? [aws_sns_topic.operations[0].arn] : []
   dimensions = {
     QueueName = aws_sqs_queue.checkpoint_interruption_dlq[0].name
   }

@@ -68,6 +68,8 @@ class AutomationValidationTests(unittest.TestCase):
         public = automation.public()
         self.assertEqual(public["kind"], "SandboxSchedule")
         self.assertEqual(public["spec"]["sandbox"], "python")
+        self.assertEqual(public["spec"]["startupPolicy"], "require-running")
+        self.assertEqual(public["spec"]["shutdownPolicy"], "leave-running")
         serialized = str(public)
         for forbidden in ("serviceAccount", "hostPath", "nodeSelector", "privileged", "kubeconfig"):
             self.assertNotIn(forbidden, serialized)
@@ -97,6 +99,37 @@ class AutomationValidationTests(unittest.TestCase):
         self.assertGreater(next_cron_time("0 3 * * *", "UTC", 1_700_000_000), 1_700_000_000)
         self.assertEqual(dispatch_partition("tenant-a"), dispatch_partition("tenant-a"))
         self.assertRegex(dispatch_partition("tenant-a"), r"^due-(0[0-9]|1[0-5])$")
+
+    def test_schedule_accepts_bounded_automatic_lifecycle(self) -> None:
+        automation = build_automation(
+            tenant_id="d" * 24,
+            name="nightly-auto",
+            kind="SandboxSchedule",
+            sandbox="durable",
+            action="exec",
+            command=["python", "/workspace/job.py"],
+            schedule="0 3 * * *",
+            startup_policy="start-if-stopped",
+            shutdown_policy="stop-after-run",
+            startup_timeout_seconds=900,
+        )
+
+        self.assertEqual(automation.startup_policy, "start-if-stopped")
+        self.assertEqual(automation.shutdown_policy, "stop-after-run")
+        self.assertEqual(automation.public()["spec"]["startupTimeoutSeconds"], 900)
+
+    def test_stop_after_run_requires_automatic_start(self) -> None:
+        with self.assertRaisesRegex(ValueError, "requires startupPolicy"):
+            build_automation(
+                tenant_id="d" * 24,
+                name="unsafe-stop",
+                kind="SandboxSchedule",
+                sandbox="durable",
+                action="exec",
+                command=["true"],
+                schedule="0 3 * * *",
+                shutdown_policy="stop-after-run",
+            )
 
 
 class StoreIsolationTests(unittest.TestCase):
@@ -146,6 +179,24 @@ class StoreIsolationTests(unittest.TestCase):
         self.assertEqual(transaction[0]["Update"]["TableName"], "automations")
         self.assertIn("automation_count < :maximum", transaction[0]["Update"]["ConditionExpression"])
         self.assertEqual(transaction[1]["Put"]["ConditionExpression"], "attribute_not_exists(resource_key)")
+
+    def test_lifecycle_lease_is_tenant_and_sandbox_scoped(self) -> None:
+        table = MagicMock()
+        store = ControlPlaneStore(table)
+
+        self.assertTrue(
+            store.acquire_sandbox_lifecycle("tenant-a", "worker", "run-1", 900)
+        )
+        update = table.update_item.call_args.kwargs
+        self.assertEqual(
+            update["Key"],
+            {"tenant_id": "tenant-a", "resource_key": "LIFECYCLE#worker"},
+        )
+        self.assertIn("lease_expires < :now", update["ConditionExpression"])
+
+        store.release_sandbox_lifecycle("tenant-a", "worker", "run-1")
+        delete = table.delete_item.call_args.kwargs
+        self.assertEqual(delete["ExpressionAttributeValues"], {":owner": "run-1"})
 
 
 class VirtualApiTests(unittest.TestCase):

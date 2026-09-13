@@ -992,6 +992,15 @@ class CheckpointControllerTests(unittest.TestCase):
             with patch.object(helper, "RUNTIME_BIN_ROOT", root):
                 self.assertEqual(helper._runtime_release_digest(), expected)
 
+    def test_helper_runtime_digest_uses_complete_bundle_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "gvisor-bin").mkdir()
+            digest = "b" * 64
+            (root / "gvisor-bin" / ".bundle-sha256").write_text(digest, encoding="ascii")
+            with patch.object(helper, "RUNTIME_BIN_ROOT", root):
+                self.assertEqual(helper._runtime_release_digest(), digest[:12])
+
     def test_spot_checkpoint_reuses_last_durable_ebs_snapshot(self) -> None:
         annotations = {
             f"{LATEST_PREFIX}ebsSnapshotId": "snap-0123abc",
@@ -1127,6 +1136,7 @@ class CheckpointControllerTests(unittest.TestCase):
             helper_namespace="gvisor-checkpoint-system",
             service_account="checkpoint-controller",
             image="registry.example/checkpoint@sha256:abc",
+            max_bytes=1024,
         )
         controller.core = MagicMock()
         controller._wait_helper = MagicMock(
@@ -1168,6 +1178,8 @@ class CheckpointControllerTests(unittest.TestCase):
         )
 
         helper = controller.core.create_namespaced_pod.call_args.args[1]
+        self.assertEqual(helper.spec.containers[0].resources.requests["cpu"], "10m")
+        self.assertEqual(helper.spec.containers[0].resources.limits["cpu"], "1")
         requirement = (
             helper.spec.affinity.node_affinity.required_during_scheduling_ignored_during_execution
             .node_selector_terms[0]
@@ -1231,6 +1243,45 @@ class CheckpointControllerTests(unittest.TestCase):
         )
         self.assertTrue(driver_mount.read_only)
 
+    def test_failed_helper_without_container_logs_reports_pod_failure(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(
+            bucket="checkpoint-bucket",
+            helper_namespace="gvisor-checkpoint-system",
+            service_account="checkpoint-controller",
+            image="registry.example/checkpoint@sha256:abc",
+            max_bytes=1024,
+        )
+        controller.core = MagicMock()
+        controller._wait_helper = MagicMock(
+            return_value=SimpleNamespace(
+                status=SimpleNamespace(
+                    phase="Failed",
+                    reason="OutOfcpu",
+                    message="node did not have enough CPU",
+                ),
+                spec=SimpleNamespace(node_name=None),
+            )
+        )
+        controller.core.read_namespaced_pod_log.side_effect = RuntimeError(
+            "container is not available"
+        )
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "checkpoint helper failed: OutOfcpu: node did not have enough CPU",
+        ):
+            controller._run_helper(
+                "upload",
+                "node-a",
+                "tenant-a",
+                "demo",
+                pod_name="demo-pod",
+                key="checkpoints/demo.tar",
+            )
+
+        controller.core.delete_namespaced_pod.assert_called_once()
+
     def test_restore_allows_karpenter_spot_with_on_demand_fallback(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
         controller.settings = SimpleNamespace(
@@ -1292,6 +1343,59 @@ class CheckpointControllerTests(unittest.TestCase):
         self.assertNotIn("capacity_type", same_az)
         self.assertEqual(cross_az["excluded_zone"], "us-east-1a")
         self.assertNotIn("capacity_type", cross_az)
+
+    def test_restore_uses_only_explicit_allowlisted_runtime_migration(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(
+            bucket="checkpoint-bucket",
+            same_az_cpu_timeout_seconds=180,
+            same_az_gpu_timeout_seconds=600,
+            restore_timeout_seconds=900,
+            runtime_migrations=(("runtime-old", "runtime-reviewed"),),
+        )
+        annotations = {
+            f"{LATEST_PREFIX}s3Bucket": "checkpoint-bucket",
+            f"{LATEST_PREFIX}s3Key": "checkpoints/tenant-a/demo/checkpoint.tar",
+            f"{LATEST_PREFIX}sha256": "a" * 64,
+            f"{LATEST_PREFIX}image": "python@sha256:test",
+            f"{LATEST_PREFIX}runtimeClass": "gvisor",
+            f"{LATEST_PREFIX}runtimeRelease": "runtime-old",
+            f"{LATEST_PREFIX}restoreFormat": "directory-v1",
+        }
+        deployment = SimpleNamespace(
+            metadata=SimpleNamespace(annotations=annotations),
+            spec=SimpleNamespace(
+                replicas=0,
+                template=SimpleNamespace(
+                    spec=SimpleNamespace(
+                        runtime_class_name="gvisor",
+                        containers=[SimpleNamespace(image="python@sha256:test", resources=None)],
+                    )
+                ),
+            ),
+        )
+        controller._managed_deployment = MagicMock(return_value=deployment)
+        controller._workspace_binding = MagicMock(return_value=None)
+        controller._run_helper = MagicMock(
+            return_value={"nodeName": "node-a", "hostPath": "/var/lib/criu-dumps/checkpoint"}
+        )
+        controller.s3 = MagicMock()
+        controller.s3.head_object.return_value = {"Metadata": {"sha256": "a" * 64}}
+        controller.core = MagicMock()
+        controller.core.read_node.side_effect = RuntimeError("stop after placement assertion")
+
+        with self.assertRaisesRegex(RuntimeError, "stop after placement assertion"):
+            controller._restore(
+                {
+                    "metadata": {"namespace": "tenant-a", "uid": "restore-uid"},
+                    "spec": {"sandbox": "demo", "operation": "restore"},
+                }
+            )
+
+        self.assertEqual(
+            controller._run_helper.call_args.kwargs["runtime_release"],
+            "runtime-reviewed",
+        )
 
     def test_same_az_restore_also_reserves_the_staged_node(self) -> None:
         # The download helper exits before the sandbox pod is scheduled. Without
@@ -1443,6 +1547,13 @@ class CheckpointControllerTests(unittest.TestCase):
         self.assertEqual(create_volume["AvailabilityZone"], "us-east-1c")
         self.assertEqual(create_volume["SnapshotId"], "snap-0123abc")
         self.assertEqual(create_volume["VolumeType"], "gp3")
+        volume_tags = {
+            item["Key"]: item["Value"]
+            for item in create_volume["TagSpecifications"][0]["Tags"]
+        }
+        self.assertEqual(volume_tags["ebs.csi.aws.com/cluster"], "true")
+        self.assertTrue(volume_tags["CSIVolumeName"].startswith("demo-xaz-"))
+        self.assertEqual(volume_tags["sandbox.gvisor.dev/managed"], "true")
         pv = controller.core.create_persistent_volume.call_args.args[0]
         self.assertEqual(pv["spec"]["csi"]["volumeHandle"], "vol-0456def")
         self.assertEqual(

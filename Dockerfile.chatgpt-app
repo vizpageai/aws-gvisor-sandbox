@@ -8,10 +8,10 @@ ARG CUDA_CHECKPOINT_SHA256=707fa7f54136824d6c1d6dd724b9b1717610f831033c00d06da47
 
 USER root
 WORKDIR /build
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml requirements-chatgpt.lock README.md LICENSE ./
 COPY src ./src
 RUN python -m venv /venv && \
-    /venv/bin/pip install --no-cache-dir ".[chatgpt-app]" && \
+    /venv/bin/pip install --no-cache-dir --constraint requirements-chatgpt.lock ".[chatgpt-app]" && \
     python -c "import hashlib, pathlib, urllib.request; p=pathlib.Path('/cuda-checkpoint'); data=urllib.request.urlopen('${CUDA_CHECKPOINT_URL}', timeout=60).read(); actual=hashlib.sha256(data).hexdigest(); expected='${CUDA_CHECKPOINT_SHA256}'; actual == expected or (_ for _ in ()).throw(RuntimeError(f'cuda-checkpoint SHA-256 mismatch: {actual}')); p.write_bytes(data); p.chmod(0o755)"
 
 FROM ${RUNTIME_IMAGE}

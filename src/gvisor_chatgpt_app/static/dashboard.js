@@ -1,0 +1,115 @@
+"use strict";
+
+const state = { overview: null };
+const $ = (selector) => document.querySelector(selector);
+const escapeHtml = (value) => String(value ?? "").replace(/[&<>'"]/g, (character) => ({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"})[character]);
+const formatBytes = (bytes) => { const value=Number(bytes||0); if(value<1024)return `${value} B`; if(value<1048576)return `${(value/1024).toFixed(1)} KB`; if(value<1073741824)return `${(value/1048576).toFixed(1)} MB`; return `${(value/1073741824).toFixed(1)} GB`; };
+const formatMoney = (value) => `$${Number(value || 0).toFixed(2)}`;
+
+async function api(path, options={}) {
+  const headers={"Accept":"application/json", ...(options.headers || {})};
+  if(options.body) headers["Content-Type"]="application/json";
+  const response = await fetch(path, {...options, headers, credentials:"same-origin"});
+  if (response.status === 401) { location.assign("/dashboard/login"); throw new Error("Session expired"); }
+  const payload = await response.json();
+  if (!response.ok) throw new Error(payload.error || "Request failed");
+  return payload;
+}
+
+function statusBadge(item) {
+  const active = item.ready || (!["Stopped","Failed","Unknown"].includes(item.phase) && !item.stopped);
+  return `<span class="badge ${active ? "" : "off"}">${escapeHtml(item.phase || (active ? "Running" : "Stopped"))}</span>`;
+}
+
+function renderOverview(data) {
+  state.overview=data;
+  $("#sandbox-count").textContent=data.sandboxes.length;
+  $("#storage-count").textContent=data.storage.length;
+  $("#plan-name").textContent=data.account?.plan?.name || data.account?.plan || "Free";
+  const account=data.account || {};
+  const plan=account.plan || {};
+  const used=Number(account.used_credit_usd || 0);
+  const remaining=Number(account.remaining_credit_usd ?? account.available_credit_usd ?? 0);
+  const funded=used+remaining;
+  const percent=funded>0 ? Math.min(100, Math.max(0, used/funded*100)) : 0;
+  $("#credit-remaining").textContent=formatMoney(remaining);
+  $("#billing-plan").textContent=String(plan.name || plan || "free").replace(/^./,(value)=>value.toUpperCase());
+  $("#billing-status").textContent=`Subscription: ${account.subscription_status || "none"}`;
+  $("#billing-used").textContent=formatMoney(used);
+  $("#billing-remaining").textContent=formatMoney(remaining);
+  $("#billing-included").textContent=formatMoney(account.included_credit_remaining_usd);
+  $("#billing-purchased").textContent=formatMoney(account.purchased_credit_remaining_usd);
+  $("#billing-period").textContent=account.credit_period ? `Billing period ${account.credit_period}` : "Current billing period";
+  $("#usage-fill").style.width=`${percent}%`;
+  $(".usage-track").setAttribute("aria-valuenow", percent.toFixed(1));
+  $("#billing-message").textContent=account.overage_enabled ? "Usage beyond credit may be billed." : "No overage billing. Running compute stops when credit is exhausted.";
+  $("#manage-subscription").hidden=!account.can_manage_subscription;
+  $("#plan-actions").hidden=Boolean(account.has_active_subscription);
+  const sandboxBody=$("#sandbox-rows");
+  sandboxBody.innerHTML=data.sandboxes.length ? data.sandboxes.map((item)=>`<tr><td><strong>${escapeHtml(item.sandbox)}</strong></td><td>${statusBadge(item)}</td><td>${escapeHtml(item.runtime || "gVisor")}</td><td>${escapeHtml(item.gpu?.type || "CPU")}</td><td>${item.ready ? "Ready" : "—"}</td></tr>`).join("") : `<tr><td colspan="5" class="empty">No sandboxes yet. Create one from ChatGPT or Claude using the connected MCP app.</td></tr>`;
+  const storageBody=$("#storage-rows");
+  storageBody.innerHTML=data.storage.length ? data.storage.map((item)=>`<tr><td><strong>${escapeHtml(item.storage)}</strong></td><td>${escapeHtml(item.size)}</td><td>${escapeHtml(item.phase)}</td><td>${escapeHtml(item.active_sandboxes.join(", ") || "Not attached")}</td></tr>`).join("") : `<tr><td colspan="4" class="empty">No persistent EBS storage on this plan.</td></tr>`;
+  const select=$("#workspace-sandbox");
+  const ebsSandboxes=new Set(data.storage.flatMap((item)=>item.active_sandboxes));
+  select.innerHTML=`<option value="">Select a sandbox</option>`+data.sandboxes.filter((item)=>item.ready&&ebsSandboxes.has(item.sandbox)).map((item)=>`<option value="${escapeHtml(item.sandbox)}">${escapeHtml(item.sandbox)}</option>`).join("");
+}
+
+async function openBilling(path, body={}) {
+  const message=$("#billing-message");
+  message.classList.remove("error");
+  message.textContent="Opening Stripe…";
+  try {
+    const data=await api(path,{method:"POST",body:JSON.stringify(body)});
+    const destination=data.portal_url || data.checkout_url;
+    if(!destination) throw new Error("Stripe did not return a destination");
+    location.assign(destination);
+  } catch(error) {
+    message.textContent=error.message;
+    message.classList.add("error");
+  }
+}
+
+async function loadOverview() {
+  try { renderOverview(await api("/dashboard/api/overview")); }
+  catch(error) { $("#sandbox-rows").innerHTML=`<tr><td colspan="5" class="empty error">${escapeHtml(error.message)}</td></tr>`; }
+}
+
+async function loadS3() {
+  const prefix=$("#s3-prefix").value.trim();
+  const target=$("#s3-rows"); target.classList.add("loading");
+  try {
+    const data=await api(`/dashboard/api/s3?prefix=${encodeURIComponent(prefix)}`);
+    target.innerHTML=data.objects.length ? data.objects.map((item)=>`<tr><td><button class="link-button s3-open" data-path="${escapeHtml(item.path)}">${escapeHtml(item.path)}</button></td><td>${formatBytes(item.bytes)}</td><td>${escapeHtml(item.modified || "")}</td></tr>`).join("") : `<tr><td colspan="3" class="empty">No objects under this prefix.</td></tr>`;
+  } catch(error) { target.innerHTML=`<tr><td colspan="3" class="empty error">${escapeHtml(error.message)}</td></tr>`; }
+  finally { target.classList.remove("loading"); }
+}
+
+async function viewS3(path) {
+  const viewer=$("#s3-viewer"); viewer.textContent="Loading…";
+  try { const data=await api(`/dashboard/api/s3/text?path=${encodeURIComponent(path)}`); viewer.textContent=data.content; }
+  catch(error) { viewer.textContent=error.message; viewer.classList.add("error"); }
+}
+
+async function viewWorkspace() {
+  const sandbox=$("#workspace-sandbox").value;
+  const path=$("#workspace-path").value.trim();
+  const viewer=$("#workspace-viewer"); viewer.classList.remove("error");
+  if(!sandbox || !path){viewer.textContent="Choose a running sandbox and enter a path inside /workspace.";return;}
+  viewer.textContent="Loading…";
+  try { const data=await api(`/dashboard/api/workspace/text?sandbox=${encodeURIComponent(sandbox)}&path=${encodeURIComponent(path)}`); viewer.textContent=data.content; }
+  catch(error) { viewer.textContent=error.message; viewer.classList.add("error"); }
+}
+
+document.querySelectorAll(".tab").forEach((button)=>button.addEventListener("click",()=>{
+  document.querySelectorAll(".tab,.panel").forEach((element)=>element.classList.remove("active"));
+  button.classList.add("active"); document.getElementById(button.dataset.panel).classList.add("active");
+}));
+$("#s3-refresh")?.addEventListener("click",loadS3);
+$("#s3-rows")?.addEventListener("click",(event)=>{const button=event.target.closest(".s3-open");if(button)viewS3(button.dataset.path);});
+$("#workspace-open")?.addEventListener("click",viewWorkspace);
+$("#manage-subscription")?.addEventListener("click",()=>openBilling("/dashboard/api/billing/portal"));
+document.querySelectorAll(".subscribe-plan").forEach((button)=>button.addEventListener("click",()=>{
+  const promotionCode=$("#promotion-code")?.value.trim() || "";
+  openBilling("/dashboard/api/billing/checkout",{plan:button.dataset.plan,promotion_code:promotionCode});
+}));
+if($("#sandbox-rows")){ loadOverview(); loadS3(); }

@@ -213,6 +213,8 @@ metadata:
   namespace: default
 spec:
   replicas: 2
+  strategy:
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
   selector:
     matchLabels:
       app: gvisor-egress-proxy
@@ -223,6 +225,12 @@ spec:
         sandbox.gvisor.dev/control-plane: "true"
     spec:
       automountServiceAccountToken: false
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels: {app: gvisor-egress-proxy}
       containers:
       - name: squid
         image: docker.io/ubuntu/squid@sha256:3de2e64f0ca6efdac3e98557607dc0f23050037f3885016d5d5bfcf9950501b8
@@ -252,6 +260,16 @@ spec:
       - name: config
         configMap:
           name: gvisor-egress-proxy
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: gvisor-egress-proxy
+  namespace: default
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: gvisor-egress-proxy}
 ---
 apiVersion: v1
 kind: Service
@@ -359,6 +377,8 @@ metadata:
   namespace: default
 spec:
   replicas: 2
+  strategy:
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
   selector:
     matchLabels:
       app: gvisor-chatgpt-edge
@@ -369,6 +389,12 @@ spec:
         sandbox.gvisor.dev/control-plane: "true"
     spec:
       automountServiceAccountToken: false
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels: {app: gvisor-chatgpt-edge}
       containers:
       - name: edge
         image: docker.io/nginxinc/nginx-unprivileged@sha256:27985295bdb22a1ef8f712863210bd5877c0f3006494a593e86b3fe0fa55467e
@@ -397,6 +423,16 @@ spec:
       - name: config
         configMap:
           name: gvisor-chatgpt-edge
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: gvisor-chatgpt-edge
+  namespace: default
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: gvisor-chatgpt-edge}
 ---
 apiVersion: v1
 kind: Service
@@ -449,7 +485,9 @@ metadata:
   name: gvisor-chatgpt-app
   namespace: default
 spec:
-  replicas: 1
+  replicas: 2
+  strategy:
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
   selector:
     matchLabels:
       app: gvisor-chatgpt-app
@@ -460,10 +498,17 @@ spec:
         sandbox.gvisor.dev/control-plane: "true"
     spec:
       serviceAccountName: gvisor-chatgpt-app
+      terminationGracePeriodSeconds: 60
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels: {app: gvisor-chatgpt-app}
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:633ced825d7259a9cdf094e301b54c9dde9adbea3ef1cfb8ce17588ff0477038
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:1ec4260641a82ee715cb5be937f5ff9eab7376e887bfbfe2911b6662cd1e7ec3
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
@@ -475,28 +520,56 @@ spec:
           value: https://cognito-idp.us-east-1.amazonaws.com/us-east-1_hT4ArhIzL
         - name: GVISOR_APP_OAUTH_AUDIENCE
           value: https://sandbox.vizpageai.com/mcp
+        - name: GVISOR_APP_COGNITO_DOMAIN
+          value: https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com
+        - name: GVISOR_APP_COGNITO_CLIENT_ID
+          value: 61nhpole2i44khde5l7m6sslug
+        - name: GVISOR_APP_DASHBOARD_CALLBACK_URL
+          value: https://sandbox.vizpageai.com/dashboard/callback
+        - name: GVISOR_APP_DASHBOARD_LOGOUT_URL
+          value: https://sandbox.vizpageai.com/
+        - name: GVISOR_APP_DASHBOARD_SESSION_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: gvisor-chatgpt-app-secrets
+              key: dashboard-session-secret
         - name: GVISOR_APP_S3_BUCKET
           value: gvisor-chatgpt-artifacts-045064753427-us-east-1
         - name: GVISOR_APP_USER_TABLE
           value: gvisor-chatgpt-users
-        # Stripe test-mode catalog. Entitlements change only after a signed
+        - name: GVISOR_APP_SUPPORT_EMAIL
+          value: support@vizpageai.com
+        # Stripe live-mode catalog. Entitlements change only after a signed
         # webhook; never put either Stripe secret directly in this manifest.
         - name: GVISOR_APP_BILLING_ENABLED
           value: "true"
         - name: GVISOR_APP_STRIPE_PERSONAL_PRICE_ID
-          value: price_1UD3s9GSj61RWuE0DDa6nUpQ
+          value: price_1UF1ogKB9B2zNTSNYYIODR0l
         - name: GVISOR_APP_STRIPE_BUILDER_PRICE_ID
-          value: price_1UD3sAGSj61RWuE0IOeuTNyU
+          value: price_1UF1ohKB9B2zNTSNRgveup2M
         - name: GVISOR_APP_STRIPE_ADVANCED_PRICE_ID
-          value: price_1UD3sAGSj61RWuE06HaMdA6S
+          value: price_1UF1oiKB9B2zNTSNv48U7ES8
+        # Hosted Checkout intermittently fails when this 100%-off code is
+        # entered after the page loads. The dashboard validates this exact
+        # code and pre-applies its Stripe promotion ID when creating Checkout.
+        - name: GVISOR_APP_STRIPE_ADVANCED_PROMOTION_CODE
+          valueFrom:
+            secretKeyRef:
+              name: gvisor-chatgpt-stripe-promotion
+              key: advanced-promotion-code
+        - name: GVISOR_APP_STRIPE_ADVANCED_PROMOTION_CODE_ID
+          valueFrom:
+            secretKeyRef:
+              name: gvisor-chatgpt-stripe-promotion
+              key: advanced-promotion-code-id
         - name: GVISOR_APP_STRIPE_CREDIT_5_PRICE_ID
-          value: price_1UD3sBGSj61RWuE0U8pRoTZB
+          value: price_1UF1oiKB9B2zNTSNnhsHeFVl
         - name: GVISOR_APP_STRIPE_CREDIT_10_PRICE_ID
-          value: price_1UD3sCGSj61RWuE0JmMJbCnx
+          value: price_1UF1ojKB9B2zNTSN24Lg0fBJ
         - name: GVISOR_APP_STRIPE_CREDIT_25_PRICE_ID
-          value: price_1UD3sDGSj61RWuE07j8lzQ7w
+          value: price_1UF1okKB9B2zNTSNP2vs2iSM
         - name: GVISOR_APP_STRIPE_PORTAL_CONFIGURATION_ID
-          value: bpc_1UD4MUGSj61RWuE0w4uNBdNy
+          value: bpc_1UF1q7KB9B2zNTSNFHv1gVgA
         - name: GVISOR_APP_BILLING_SUCCESS_URL
           value: https://sandbox.vizpageai.com/billing/success
         - name: GVISOR_APP_BILLING_CANCEL_URL
@@ -633,7 +706,7 @@ spec:
         - name: GVISOR_APP_CHECKPOINT_RESTORE
           value: "true"
         - name: GVISOR_APP_CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:633ced825d7259a9cdf094e301b54c9dde9adbea3ef1cfb8ce17588ff0477038
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:dc17fcf8cc43e9676a1f013c976ce87237abbdd56b274341549043ca0534285d
         - name: GVISOR_APP_MAX_INSTANT_WORKSPACE_GIB
           value: "20"
         # Common disposable CPU profiles claim one-time-use, tenant-neutral
@@ -670,6 +743,10 @@ spec:
           httpGet: {path: /health, port: 8000}
           initialDelaySeconds: 10
           periodSeconds: 10
+        lifecycle:
+          preStop:
+            exec:
+              command: ["sh", "-c", "sleep 5"]
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -681,6 +758,16 @@ spec:
           limits:
             cpu: "1"
             memory: 512Mi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: gvisor-chatgpt-app
+  namespace: default
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: gvisor-chatgpt-app}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
