@@ -313,7 +313,7 @@ variable "gpu_node_instance_types" {
     "g5.2xlarge", "g5.4xlarge", "g5.8xlarge",
     "g6.2xlarge", "g6.4xlarge", "g6.8xlarge",
     "g7.4xlarge", "g7.8xlarge",
-    "g7e.4xlarge", "g7e.8xlarge",
+    "g7e.2xlarge", "g7e.4xlarge", "g7e.8xlarge",
   ]
 }
 
@@ -398,7 +398,7 @@ variable "gpu_spot_node_instance_types" {
     "g5.2xlarge", "g5.4xlarge", "g5.8xlarge",
     "g6.2xlarge", "g6.4xlarge", "g6.8xlarge",
     "g7.4xlarge", "g7.8xlarge",
-    "g7e.4xlarge", "g7e.8xlarge",
+    "g7e.2xlarge", "g7e.4xlarge", "g7e.8xlarge",
   ]
 
   validation {

@@ -133,6 +133,10 @@ This project follows Semantic Versioning.
 
 ## Unreleased
 
+- Added `g7e.2xlarge` to the full-GPU Karpenter allowlist so one-GPU
+  Blackwell 96 GB sandboxes can use the smallest compatible G7e capacity;
+  the public sandbox API remains limited to one GPU.
+
 - Add a discoverable, digest-pinned sandbox environment catalog with Blender
   CPU and GPU aliases backed by a private ECR mirror.
 

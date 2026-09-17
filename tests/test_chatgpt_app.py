@@ -1513,6 +1513,7 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
 
         spec = platform.create.call_args.args[1]
         self.assertEqual(spec.gpu.node_selector, {"karpenter.k8s.aws/instance-family": "g7e"})
+        self.assertEqual(spec.gpu.count, 1)
         self.assertEqual(spec.env["SANDBOX_GPU_MEMORY_GB"], "96")
 
     async def test_gpu_sandbox_rejects_unsupported_fractional_vgpu_type(self) -> None:
