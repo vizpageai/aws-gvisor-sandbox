@@ -8,6 +8,28 @@
 
 ## 0.8.0 - Unreleased
 
+- Added Spot-preferred instant CPU and fractional-GPU placement behind
+  `GVISOR_APP_INSTANT_SPOT_ENABLED`, with an immediate On-Demand-only rollback
+  switch. Scheduled instant exec actions now retry bounded infrastructure
+  failures in fresh Pods with exponential backoff, attempt metadata, and
+  at-least-once/idempotency guidance; application exits and timeouts are not
+  replayed.
+- Expanded the reviewed amd64 CPU Spot choices across C, M, and R families and
+  added the smaller compatible full-GPU xlarge shapes. Karpenter can now make a
+  price-capacity-optimized selection from at least ten CPU offerings while
+  retaining On-Demand fallback; burstable T-family instances remain excluded.
+- Made checkpoint restore fail-fast and upgrade-safe by publishing immutable
+  process-supervisor versions and recording SHA-256 identities for both the
+  supervisor script and restore-sensitive Pod/container specification. The
+  controller now rejects incompatible or legacy recovery points before S3
+  download, Karpenter provisioning, or EBS migration; Spot recovery retains
+  its EBS-preserving cold-start fallback.
+- Added a default-off public application module with temporary development
+  previews and immutable production copies. Production replicas use bounded
+  ephemeral workspaces instead of EBS, verify and restore their release from
+  tenant S3, expose only one declared port through the shared ALB, and can be
+  manually scaled within plan and operator limits while Karpenter supplies
+  node capacity.
 - Fixed interactive sandbox creation regressing from a warm-node start to a
   multi-minute cold launch after Spot rebalance recommendations. Interrupted
   nodes are now retired through Karpenter after sandbox/checkpoint helpers have
@@ -110,6 +132,9 @@
 This project follows Semantic Versioning.
 
 ## Unreleased
+
+- Add a discoverable, digest-pinned sandbox environment catalog with Blender
+  CPU and GPU aliases backed by a private ECR mirror.
 
 - Reorganized the README as a concise project landing page.
 - Added an end-to-end user guide, safe teardown helpers, issue forms, a pull

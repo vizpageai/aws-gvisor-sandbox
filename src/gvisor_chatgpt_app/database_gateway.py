@@ -109,10 +109,15 @@ def _secret_data(core: Any, namespace: str, name: str) -> dict[str, str] | None:
         if getattr(exc, "status", None) == 404:
             return None
         raise
+    decoded: dict[str, str] = {}
     try:
-        return {key: base64.b64decode(value).decode() for key, value in (secret.data or {}).items()}
-    except (ValueError, UnicodeDecodeError):
+        for key, value in (secret.data or {}).items():
+            if not isinstance(value, str) or not value:
+                return None
+            decoded[key] = base64.b64decode(value, validate=True).decode("utf-8")
+    except (TypeError, ValueError, UnicodeDecodeError):
         return None
+    return decoded
 
 
 def _new_ca() -> dict[str, str]:

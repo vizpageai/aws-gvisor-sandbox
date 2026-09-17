@@ -10,6 +10,7 @@ import re
 import threading
 import time
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -17,6 +18,8 @@ from typing import Any
 import boto3
 from kubernetes import client, config
 from kubernetes.config.config_exception import ConfigException
+
+from gvisor_sandbox.platform import PROCESS_SUPERVISOR_SCRIPTS
 
 GROUP = "sandbox.gvisor.dev"
 VERSION = "v1alpha1"
@@ -38,6 +41,40 @@ TERMINAL_PHASES = {"Completed", "Failed"}
 SPOT_REASONS = {"EC2 Spot Instance Interruption Warning", "EC2 Instance Rebalance Recommendation"}
 LOGGER = logging.getLogger("gvisor-checkpoint-controller")
 HEARTBEAT_PATH = "/tmp/gvisor-checkpoint-controller.heartbeat"
+PROCESS_SUPERVISOR_ANNOTATION = "sandbox.platform/process-supervisor"
+PROCESS_SUPERVISOR_DIGEST_ANNOTATION = "sandbox.platform/process-supervisor-sha256"
+
+# Fields that affect the OCI container specification validated by runsc during
+# restore. Node placement and volume source identity are intentionally absent:
+# a restore may move to another node/AZ and mount a replacement EBS volume.
+CONTAINER_COMPATIBILITY_FIELDS = (
+    "name",
+    "image",
+    "image_pull_policy",
+    "command",
+    "args",
+    "working_dir",
+    "env",
+    "env_from",
+    "security_context",
+    "resources",
+    "volume_mounts",
+    "volume_devices",
+    "stdin",
+    "stdin_once",
+    "tty",
+    "lifecycle",
+)
+POD_COMPATIBILITY_FIELDS = (
+    "runtime_class_name",
+    "host_network",
+    "host_pid",
+    "host_ipc",
+    "share_process_namespace",
+    "security_context",
+    "service_account_name",
+    "automount_service_account_token",
+)
 
 
 def _parse_helper_result(logs: str) -> dict[str, Any]:
@@ -136,6 +173,115 @@ class ControllerConfig:
 
 
 class CheckpointController:
+    @staticmethod
+    def _checkpoint_spec_digest(pod_spec: Any) -> str:
+        """Return a stable digest of restore-sensitive pod/container fields."""
+
+        api = client.ApiClient()
+
+        def serialized(value: Any) -> Any:
+            return api.sanitize_for_serialization(value)
+
+        payload = {
+            field: serialized(getattr(pod_spec, field, None))
+            for field in POD_COMPATIBILITY_FIELDS
+        }
+        # The API server defaults an omitted serviceAccountName to "default"
+        # when creating a Pod from a Deployment template.
+        payload["service_account_name"] = payload["service_account_name"] or "default"
+        for field in ("init_containers", "containers", "ephemeral_containers"):
+            containers = getattr(pod_spec, field, None) or []
+            payload[field] = [
+                {
+                    item: serialized(getattr(container, item, None))
+                    for item in CONTAINER_COMPATIBILITY_FIELDS
+                }
+                for container in containers
+            ]
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode()).hexdigest()
+
+    @staticmethod
+    def _supervisor_identity(pod_spec: Any, annotations: dict[str, str]) -> tuple[str, str]:
+        sandbox = next(
+            (container for container in (pod_spec.containers or []) if container.name == "sandbox"),
+            None,
+        )
+        command = list(getattr(sandbox, "command", None) or [])
+        if len(command) != 3 or command[:2] != ["sh", "-c"]:
+            raise RuntimeError("sandbox does not use a versioned process supervisor")
+        actual = hashlib.sha256(command[2].encode()).hexdigest()
+        declared = annotations.get(PROCESS_SUPERVISOR_DIGEST_ANNOTATION)
+        if declared and declared != actual:
+            raise RuntimeError("sandbox process-supervisor digest annotation is invalid")
+        annotated_version = annotations.get(PROCESS_SUPERVISOR_ANNOTATION, "unversioned")
+        registered = PROCESS_SUPERVISOR_SCRIPTS.get(annotated_version)
+        if registered is not None and hashlib.sha256(registered.encode()).hexdigest() == actual:
+            return annotated_version, actual
+        matching_versions = [
+            version
+            for version, script in PROCESS_SUPERVISOR_SCRIPTS.items()
+            if hashlib.sha256(script.encode()).hexdigest() == actual
+        ]
+        if len(matching_versions) == 1:
+            # Correct checkpoints from the short transition where the app-aware
+            # script was still annotated v1, before immutable IDs were enforced.
+            return matching_versions[0], actual
+        raise RuntimeError("sandbox uses an unknown process-supervisor implementation")
+
+    @classmethod
+    def _compatible_supervisor_script(
+        cls,
+        pod_spec: Any,
+        expected_version: str,
+        expected_supervisor_digest: str,
+        expected_spec_digest: str,
+    ) -> str | None:
+        """Return an older immutable script when it alone restores compatibility."""
+
+        current_spec_digest = cls._checkpoint_spec_digest(pod_spec)
+        current_container = next(
+            (container for container in (pod_spec.containers or []) if container.name == "sandbox"),
+            None,
+        )
+        current_command = list(getattr(current_container, "command", None) or [])
+        current_supervisor_digest = (
+            hashlib.sha256(current_command[2].encode()).hexdigest()
+            if len(current_command) == 3 and current_command[:2] == ["sh", "-c"]
+            else ""
+        )
+        if (
+            current_spec_digest == expected_spec_digest
+            and current_supervisor_digest == expected_supervisor_digest
+        ):
+            return None
+
+        script = PROCESS_SUPERVISOR_SCRIPTS.get(expected_version)
+        if script is None or hashlib.sha256(script.encode()).hexdigest() != expected_supervisor_digest:
+            matches = [
+                candidate
+                for candidate in PROCESS_SUPERVISOR_SCRIPTS.values()
+                if hashlib.sha256(candidate.encode()).hexdigest() == expected_supervisor_digest
+            ]
+            script = matches[0] if len(matches) == 1 else None
+        if script is None:
+            raise RuntimeError(
+                "checkpoint uses an unavailable process-supervisor version; create a fresh checkpoint"
+            )
+        candidate = deepcopy(pod_spec)
+        sandbox = next(
+            (container for container in (candidate.containers or []) if container.name == "sandbox"),
+            None,
+        )
+        if sandbox is None:
+            raise RuntimeError("sandbox container is missing from restore template")
+        sandbox.command = ["sh", "-c", script]
+        if cls._checkpoint_spec_digest(candidate) != expected_spec_digest:
+            raise RuntimeError(
+                "sandbox pod specification changed after checkpoint; create a fresh checkpoint"
+            )
+        return script
+
     def __init__(self, settings: ControllerConfig) -> None:
         self.settings = settings
         try:
@@ -755,6 +901,15 @@ class CheckpointController:
                 request, "sandbox pod changed or stopped before checkpoint"
             )
         pod = current_pod
+        source_spec_digest = self._checkpoint_spec_digest(pod.spec)
+        template_spec_digest = self._checkpoint_spec_digest(deployment.spec.template.spec)
+        if source_spec_digest != template_spec_digest:
+            return self._unavailable_checkpoint(
+                request, "sandbox pod specification drifted from its Deployment template"
+            )
+        supervisor_version, supervisor_sha256 = self._supervisor_identity(
+            pod.spec, dict(pod.metadata.annotations or {})
+        )
         # A stopped sandbox leaves its worker empty and eligible for immediate
         # Karpenter disruption. Reserve the source node before checkpointing so
         # the trusted uploader can retrieve the host artifact after compute is
@@ -804,6 +959,9 @@ class CheckpointController:
             "runtimeRelease": node_labels.get("sandbox.gvisor.dev/runtime-release", ""),
             "restoreFormat": node_labels.get("sandbox.gvisor.dev/restore-format", ""),
             "image": pod.spec.containers[0].image,
+            "podSpecSha256": source_spec_digest,
+            "supervisorVersion": supervisor_version,
+            "supervisorSha256": supervisor_sha256,
             "createdAt": datetime.now(timezone.utc).isoformat(),
             **snapshot,
         }
@@ -877,7 +1035,17 @@ class CheckpointController:
             for key, value in annotations.items()
             if key.startswith(LATEST_PREFIX)
         }
-        required = {"s3Bucket", "s3Key", "sha256", "runtimeRelease", "restoreFormat", "image"}
+        required = {
+            "s3Bucket",
+            "s3Key",
+            "sha256",
+            "runtimeRelease",
+            "restoreFormat",
+            "image",
+            "podSpecSha256",
+            "supervisorVersion",
+            "supervisorSha256",
+        }
         if not required.issubset(metadata):
             return None
         if metadata.get("workspaceSnapshotRequired") == "true":
@@ -917,6 +1085,21 @@ class CheckpointController:
         sha256 = annotations.get(f"{LATEST_PREFIX}sha256")
         if bucket != self.settings.bucket or not key or not sha256 or not re.fullmatch(r"[0-9a-f]{64}", sha256):
             raise RuntimeError("sandbox has no controller-verified checkpoint")
+        expected_spec_digest = annotations.get(f"{LATEST_PREFIX}podSpecSha256", "")
+        expected_supervisor_digest = annotations.get(f"{LATEST_PREFIX}supervisorSha256", "")
+        expected_supervisor_version = annotations.get(f"{LATEST_PREFIX}supervisorVersion", "")
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_spec_digest) or not re.fullmatch(
+            r"[0-9a-f]{64}", expected_supervisor_digest
+        ):
+            raise RuntimeError(
+                "checkpoint predates pod-spec compatibility metadata; create a fresh checkpoint"
+            )
+        supervisor_script = self._compatible_supervisor_script(
+            deployment.spec.template.spec,
+            expected_supervisor_version,
+            expected_supervisor_digest,
+            expected_spec_digest,
+        )
         head = self.s3.head_object(Bucket=bucket, Key=key)
         if head.get("Metadata", {}).get("sha256") != sha256:
             raise RuntimeError("S3 checkpoint metadata digest does not match")
@@ -1017,6 +1200,19 @@ class CheckpointController:
                     }
                 }
             }
+            if supervisor_script is not None:
+                patch["spec"]["template"]["metadata"]["annotations"].update(
+                    {
+                        PROCESS_SUPERVISOR_ANNOTATION: expected_supervisor_version,
+                        PROCESS_SUPERVISOR_DIGEST_ANNOTATION: expected_supervisor_digest,
+                    }
+                )
+                patch["spec"]["template"]["spec"]["containers"] = [
+                    {
+                        "name": "sandbox",
+                        "command": ["sh", "-c", supervisor_script],
+                    }
+                ]
             self.apps.patch_namespaced_deployment(sandbox, namespace, patch)
             self.apps.patch_namespaced_deployment_scale(sandbox, namespace, {"spec": {"replicas": 1}})
             pod = self._wait_pod_ready(namespace, sandbox, self.settings.restore_timeout_seconds)

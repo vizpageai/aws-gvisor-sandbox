@@ -44,6 +44,14 @@ class DatabaseGatewayTests(unittest.TestCase):
         self.assertNotIn("password", environment["DATABASE_URL"].lower())
         self.assertEqual(access.proxy().tls_secret_name, "database-gateway-client-tls")
 
+    def test_secret_data_treats_null_or_invalid_values_as_missing(self) -> None:
+        core = MagicMock()
+        core.read_namespaced_secret.return_value.data = {"client.crt": None}
+        self.assertIsNone(database_gateway._secret_data(core, "tenant-test", "tls"))
+
+        core.read_namespaced_secret.return_value.data = {"client.crt": "not base64"}
+        self.assertIsNone(database_gateway._secret_data(core, "tenant-test", "tls"))
+
     def test_shared_certificate_identity_and_gateway_config_enforce_tenant_role(self) -> None:
         tenant = "a" * 24
         role = f"tenant_{tenant}"

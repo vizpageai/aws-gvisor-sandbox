@@ -26,8 +26,11 @@ from gvisor_sandbox.client import GvisorSandbox
 from gvisor_sandbox.platform import (
     EXPIRES_ANNOTATION,
     PROCESS_SUPERVISOR_ANNOTATION,
+    PROCESS_SUPERVISOR_DIGEST_ANNOTATION,
     PROCESS_SUPERVISOR_ROOT,
+    PROCESS_SUPERVISOR_SHA256,
     PROCESS_SUPERVISOR_VERSION,
+    PUBLIC_APP_REPLICAS_LABEL,
     SPEC_ANNOTATION,
     SandboxHandle,
 )
@@ -84,6 +87,64 @@ class PlatformResourceTests(unittest.TestCase):
             {"app": "gvisor-warm-cache"},
         )
         self.assertEqual(warm.pod_affinity_term.topology_key, "kubernetes.io/hostname")
+
+    def test_replicated_application_uses_ephemeral_storage_and_health_readiness(self) -> None:
+        spec = SandboxSpec(
+            ephemeral_workspace=EphemeralWorkspace(size_gib=4),
+            env={
+                "VIZPAGE_APP_HEALTH_PORT": "3000",
+                "VIZPAGE_APP_HEALTH_PATH": "/health",
+            },
+            labels={"gvisor-sandbox/public-app-kind": "deployment"},
+        )
+        deployment = self.platform._deployment("web-app", spec, replicas=3)
+        self.assertEqual(deployment.spec.replicas, 3)
+        pod_spec = deployment.spec.template.spec
+        self.assertIsNone(pod_spec.volumes[0].persistent_volume_claim)
+        self.assertEqual(pod_spec.volumes[0].empty_dir.size_limit, "4Gi")
+        probe = pod_spec.containers[0].readiness_probe
+        self.assertEqual(probe.http_get.port, 3000)
+        self.assertEqual(probe.http_get.path, "/health")
+        self.assertIsNotNone(pod_spec.affinity.pod_anti_affinity)
+        self.assertEqual(pod_spec.topology_spread_constraints[0].topology_key, "topology.kubernetes.io/zone")
+
+    def test_create_replicated_rejects_ebs_and_creates_requested_deployment(self) -> None:
+        apps = MagicMock()
+        spec = SandboxSpec(ephemeral_workspace=EphemeralWorkspace())
+        with (
+            patch.object(self.platform, "_apps_api", return_value=apps),
+            patch.object(self.platform, "_validate_service_account"),
+            patch.object(self.platform, "_wait_for_replicas") as wait,
+        ):
+            self.platform.create_replicated("web-app", spec, replicas=3)
+        deployment = apps.create_namespaced_deployment.call_args.kwargs["body"]
+        self.assertEqual(deployment.spec.replicas, 3)
+        wait.assert_called_once_with("web-app", 3, 600)
+
+        with self.assertRaisesRegex(ValueError, "cannot use EBS"):
+            self.platform.create_replicated(
+                "web-app",
+                SandboxSpec(ebs=EBSBlockStorage(pvc_name="workspace")),
+            )
+
+    def test_scale_replicated_persists_public_application_replica_intent(self) -> None:
+        apps = MagicMock()
+        spec = SandboxSpec(
+            ephemeral_workspace=EphemeralWorkspace(),
+            labels={"gvisor-sandbox/public-app-kind": "deployment", PUBLIC_APP_REPLICAS_LABEL: "1"},
+        )
+        with (
+            patch.object(self.platform, "_apps_api", return_value=apps),
+            patch.object(self.platform, "sandbox_spec", return_value=spec),
+            patch.object(self.platform, "_wait_for_replicas") as wait,
+        ):
+            self.platform.scale_replicated("web-app", 3)
+
+        body = apps.patch_namespaced_deployment.call_args.args[2]
+        self.assertEqual(body["spec"]["replicas"], 3)
+        stored = self.platform._stored_spec(body["metadata"]["annotations"])
+        self.assertEqual(stored.labels[PUBLIC_APP_REPLICAS_LABEL], "3")
+        wait.assert_called_once_with("web-app", 3, 600)
 
     def test_developer_profile_adds_only_package_manager_capabilities(self) -> None:
         deployment = self.platform._deployment(
@@ -706,6 +767,33 @@ class PlatformResourceTests(unittest.TestCase):
         )
         sleep.assert_called_once_with(0.02)
 
+    def test_database_proxy_replacement_restores_public_application_replica_intent(self) -> None:
+        deployment = self.platform._deployment(
+            "web-app",
+            SandboxSpec(
+                ephemeral_workspace=EphemeralWorkspace(),
+                labels={
+                    "gvisor-sandbox/public-app-kind": "deployment",
+                    PUBLIC_APP_REPLICAS_LABEL: "3",
+                },
+            ),
+            replicas=1,
+        )
+        deployment.metadata.resource_version = "42"
+        apps = MagicMock()
+        apps.read_namespaced_deployment.return_value = deployment
+        proxy = DatabaseProxy(
+            image="gateway@sha256:test",
+            upstream_host="tenant.gateway.svc.cluster.local",
+            tls_secret_name="gateway-client-tls",
+        )
+
+        with patch.object(self.platform, "_apps_api", return_value=apps):
+            self.platform.configure_database_proxy("web-app", proxy, {"PGHOST": "127.0.0.1"})
+
+        rendered = apps.replace_namespaced_deployment.call_args.args[2]
+        self.assertEqual(rendered.spec.replicas, 3)
+
     def test_checkpointed_sandbox_opts_in_to_preserving_detached_exec_processes(self) -> None:
         self.platform.checkpoint_restore_enabled = True
 
@@ -720,6 +808,12 @@ class PlatformResourceTests(unittest.TestCase):
         self.assertEqual(
             deployment.spec.template.metadata.annotations[PROCESS_SUPERVISOR_ANNOTATION],
             PROCESS_SUPERVISOR_VERSION,
+        )
+        self.assertEqual(
+            deployment.spec.template.metadata.annotations[
+                PROCESS_SUPERVISOR_DIGEST_ANNOTATION
+            ],
+            PROCESS_SUPERVISOR_SHA256,
         )
         self.assertIn(PROCESS_SUPERVISOR_ROOT, deployment.spec.template.spec.containers[0].command[2])
 
@@ -773,6 +867,28 @@ class PlatformResourceTests(unittest.TestCase):
                 "gvisor-sandbox/billing-plan"
             ],
             "builder",
+        )
+
+    def test_update_node_selector_persists_operator_capacity_policy(self) -> None:
+        deployment = self.platform._deployment(
+            "stored-agent",
+            SandboxSpec(
+                ephemeral_workspace=EphemeralWorkspace(),
+                node_selector={"karpenter.sh/capacity-type": "on-demand"},
+            ),
+            replicas=0,
+        )
+        apps = MagicMock()
+        apps.read_namespaced_deployment.return_value = deployment
+        with patch.object(self.platform, "_apps_api", return_value=apps):
+            self.platform.update_node_selector("stored-agent", {})
+
+        body = apps.patch_namespaced_deployment.call_args.args[2]
+        stored = self.platform._stored_spec(body["metadata"]["annotations"])
+        self.assertEqual(stored.node_selector, {})
+        self.assertEqual(
+            body["spec"]["template"]["spec"]["nodeSelector"],
+            {"runtime.gvisor.dev/enabled": "true"},
         )
 
     def test_reserved_labels_cannot_be_overridden(self) -> None:

@@ -80,6 +80,19 @@ identities on migrated operations; all unlisted runtime transitions remain
 rejected. Remove the mapping after old recovery points have expired or been
 replaced.
 
+Sandbox process-supervisor versions are immutable for the same reason. Every
+new checkpoint records the supervisor version, the script's SHA-256, and a
+canonical SHA-256 of restore-sensitive Pod/container fields. Restore compares
+these values with the stopped Deployment before downloading the S3 artifact or
+provisioning capacity. Any change to container commands, arguments,
+environment, security context, resources, or mounts requires a fresh
+checkpoint. When supervisor behavior changes, retain the old script under its
+published version and assign a new version to newly rendered sandboxes; never
+edit a published script in place. Recovery points created before this metadata
+was introduced are rejected early. Automatic Spot recovery then uses its
+EBS-preserving cold-restart fallback instead of repeatedly staging an artifact
+that runsc cannot restore.
+
 Checkpoint-enabled node bootstrap installs the complete checksum-pinned CRIU
 3.16.1 dependency bundle from private S3, without waiting for APT mirrors. It
 forwards only the portable CPU feature annotation plus

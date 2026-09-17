@@ -55,7 +55,7 @@ variable "high_availability_nat_gateway" {
 variable "gvisor_node_instance_types" {
   description = "Diversified CPU instance types allowed by the mixed Spot/On-Demand gVisor Karpenter NodePool."
   type        = list(string)
-  default     = ["m7i.large", "m7a.large", "m6i.large", "m6a.large", "m5.large", "m5a.large"]
+  default     = ["c5.large", "c5a.large", "c6i.large", "c6a.large", "c7i.large", "c7a.large", "m5.large", "m5a.large", "m6i.large", "m6a.large", "m7i.large", "m7a.large", "r5.large", "r5a.large", "r6i.large", "r6a.large", "r7i.large", "r7a.large", "c6i.xlarge", "c6a.xlarge", "c7i.xlarge", "c7a.xlarge", "m6i.xlarge", "m6a.xlarge", "m7i.xlarge", "m7a.xlarge", "r6i.xlarge", "r6a.xlarge", "r7i.xlarge", "r7a.xlarge", "c6i.2xlarge", "c6a.2xlarge", "c7i.2xlarge", "c7a.2xlarge", "m6i.2xlarge", "m6a.2xlarge", "m7i.2xlarge", "m7a.2xlarge", "r6i.2xlarge", "r6a.2xlarge", "r7i.2xlarge", "r7a.2xlarge", "c6i.4xlarge", "c6a.4xlarge", "c7i.4xlarge", "c7a.4xlarge"]
 
   validation {
     condition     = length(var.gvisor_node_instance_types) >= 3
@@ -531,6 +531,27 @@ variable "chatgpt_mcp_certificate_arn" {
   validation {
     condition     = !var.enable_production_alb || (var.chatgpt_mcp_certificate_arn != null && startswith(var.chatgpt_mcp_certificate_arn, "arn:aws:acm:"))
     error_message = "chatgpt_mcp_certificate_arn must be set to an ACM certificate ARN when enable_production_alb is true."
+  }
+}
+
+variable "enable_public_sandbox_apps" {
+  description = "Allow the trusted MCP controller to join sandbox app routes to the shared production ALB."
+  type        = bool
+  default     = false
+}
+
+variable "public_sandbox_app_certificate_arn" {
+  description = "Optional ACM wildcard certificate ARN for *.apps.vizpageai.com."
+  type        = string
+  default     = null
+
+  validation {
+    condition = !var.enable_public_sandbox_apps || (
+      var.enable_production_alb &&
+      var.public_sandbox_app_certificate_arn != null &&
+      startswith(var.public_sandbox_app_certificate_arn, "arn:aws:acm:")
+    )
+    error_message = "public_sandbox_app_certificate_arn and enable_production_alb are required when public sandbox apps are enabled."
   }
 }
 

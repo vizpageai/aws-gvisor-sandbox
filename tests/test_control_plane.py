@@ -97,6 +97,10 @@ class AutomationValidationTests(unittest.TestCase):
 
     def test_cron_timezone_and_dispatch_sharding_are_stable(self) -> None:
         self.assertGreater(next_cron_time("0 3 * * *", "UTC", 1_700_000_000), 1_700_000_000)
+        self.assertGreater(
+            next_cron_time("0 3 * * *", "America/New_York", 1_700_000_000),
+            1_700_000_000,
+        )
         self.assertEqual(dispatch_partition("tenant-a"), dispatch_partition("tenant-a"))
         self.assertRegex(dispatch_partition("tenant-a"), r"^due-(0[0-9]|1[0-5])$")
 
@@ -117,6 +121,64 @@ class AutomationValidationTests(unittest.TestCase):
         self.assertEqual(automation.startup_policy, "start-if-stopped")
         self.assertEqual(automation.shutdown_policy, "stop-after-run")
         self.assertEqual(automation.public()["spec"]["startupTimeoutSeconds"], 900)
+
+    def test_schedule_publishes_bounded_infrastructure_retry_policy(self) -> None:
+        automation = build_automation(
+            tenant_id="d" * 24,
+            name="spot-job",
+            kind="SandboxSchedule",
+            sandbox="instant",
+            action="exec",
+            command=["python", "/workspace/job.py"],
+            schedule="0 3 * * *",
+            startup_policy="start-if-stopped",
+            shutdown_policy="stop-after-run",
+            max_attempts=3,
+            retry_backoff_seconds=10,
+        )
+
+        self.assertEqual(automation.public()["spec"]["maxAttempts"], 3)
+        self.assertEqual(automation.public()["spec"]["retryBackoffSeconds"], 10)
+
+    def test_controller_rejects_job_retry_policy(self) -> None:
+        with self.assertRaisesRegex(ValueError, "only valid for SandboxSchedule or SandboxJob exec"):
+            build_automation(
+                tenant_id="d" * 24,
+                name="controller-retry",
+                kind="SandboxController",
+                sandbox="demo",
+                action="start",
+                interval_seconds=60,
+                max_attempts=3,
+            )
+
+    def test_one_shot_job_is_immediately_due_and_requires_disposable_lifecycle(self) -> None:
+        job = build_automation(
+            tenant_id="d" * 24,
+            name="render-once",
+            kind="SandboxJob",
+            sandbox="instant",
+            action="exec",
+            command=["python", "render.py"],
+            startup_policy="start-if-stopped",
+            shutdown_policy="stop-after-run",
+            max_attempts=3,
+        )
+
+        public = job.public()
+        self.assertEqual(public["kind"], "SandboxJob")
+        self.assertEqual(public["status"]["phase"], "queued")
+        self.assertEqual(public["spec"]["maxAttempts"], 3)
+
+        with self.assertRaisesRegex(ValueError, "requires start-if-stopped"):
+            build_automation(
+                tenant_id="d" * 24,
+                name="unsafe-job",
+                kind="SandboxJob",
+                sandbox="instant",
+                action="exec",
+                command=["true"],
+            )
 
     def test_stop_after_run_requires_automatic_start(self) -> None:
         with self.assertRaisesRegex(ValueError, "requires startupPolicy"):
@@ -164,7 +226,8 @@ class StoreIsolationTests(unittest.TestCase):
     def test_create_uses_atomic_per_tenant_quota(self) -> None:
         table = MagicMock()
         table.name = "automations"
-        store = ControlPlaneStore(table)
+        transaction_client = MagicMock()
+        store = ControlPlaneStore(table, transaction_client)
         automation = build_automation(
             tenant_id="1" * 24,
             name="bounded",
@@ -174,11 +237,16 @@ class StoreIsolationTests(unittest.TestCase):
             interval_seconds=60,
         )
         store.put(automation, max_count=50)
-        transaction = table.meta.client.transact_write_items.call_args.kwargs["TransactItems"]
+        transaction = transaction_client.transact_write_items.call_args.kwargs["TransactItems"]
         self.assertEqual(len(transaction), 2)
         self.assertEqual(transaction[0]["Update"]["TableName"], "automations")
         self.assertIn("automation_count < :maximum", transaction[0]["Update"]["ConditionExpression"])
         self.assertEqual(transaction[1]["Put"]["ConditionExpression"], "attribute_not_exists(resource_key)")
+
+        store.delete(automation.tenant_id, automation.name)
+        self.assertEqual(transaction_client.transact_write_items.call_count, 2)
+        delete_transaction = transaction_client.transact_write_items.call_args.kwargs["TransactItems"]
+        self.assertEqual(delete_transaction[0]["Delete"]["TableName"], "automations")
 
     def test_lifecycle_lease_is_tenant_and_sandbox_scoped(self) -> None:
         table = MagicMock()

@@ -27,7 +27,8 @@
       ],
       "Resource": [
         "arn:aws:ecr:us-east-1:045064753427:repository/gvisor-chatgpt-app",
-        "arn:aws:ecr:us-east-1:045064753427:repository/gvisor-sandbox-environments"
+        "arn:aws:ecr:us-east-1:045064753427:repository/gvisor-sandbox-environments",
+        "arn:aws:ecr:us-east-1:045064753427:repository/gvisor-sandbox-blender"
       ]
     }
   ]

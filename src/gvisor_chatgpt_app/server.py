@@ -10,6 +10,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shlex
 import threading
 import time
 import urllib.error
@@ -45,6 +46,23 @@ from gvisor_sandbox import (
     SecurityProfile,
 )
 
+from .app_exposure import (
+    PublicApp,
+    PublicAppResources,
+    PublicAppStore,
+    deployments_enabled,
+    preview_expiration,
+    previews_enabled,
+    safe_app_name,
+    safe_health_path,
+    safe_public_port,
+    safe_source_path,
+    scaling_enabled,
+    validate_release_archive,
+)
+from .app_exposure import (
+    feature_enabled as public_apps_enabled,
+)
 from .billing import (
     PLANS,
     BillingStore,
@@ -99,11 +117,13 @@ MAX_CODE_BYTES = 256_000
 MAX_TEXT_BYTES = 1_000_000
 MAX_OUTPUT_CHARS = 100_000
 INTERNAL_SANDBOX_RE = re.compile(r"cgpt-([0-9a-f]{16}|[0-9a-f]{24})-([a-z0-9](?:[-a-z0-9]{0,28}[a-z0-9])?)")
+BLENDER_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:018a6758e3a03ab83d34046c336c1c07c9f524b7009f8f2c4879c83ba6d56ef1"
 CPU_IMAGE_ALIASES = {
     "python": "docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65",
     "node": "docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03",
     "cpp": "docker.io/library/gcc@sha256:3ae15afe768b06d0c0fe088d822ba5f8045c26630bdacc8d8e7713cf5d8e7289",
     "rust": "docker.io/library/rust@sha256:f75071363e7f4771769d4cf81b1b7b290e607f4d4459e8731f6abdcee9982dc8",
+    "blender": BLENDER_IMAGE,
 }
 CPU_IMAGE_TAG_ALIASES = {
     "python:3.12-slim": "python",
@@ -113,12 +133,14 @@ CPU_IMAGE_TAG_ALIASES = {
 }
 DEFAULT_CPU_IMAGE = CPU_IMAGE_ALIASES["python"]
 DEFAULT_GPU_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:c0002fce939def52def3d00a8bf9c3e9cd0d26f1ae89b215db64c50123b5dd2c"
-DEFAULT_CODEX_IMAGE = (
-    "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:ca7ee2bcd059fbeac67d706502611a1a1754f5668973b2b2e0f6e3a04bb1350f"
-)
+GPU_IMAGE_ALIASES = {
+    "cuda": DEFAULT_GPU_IMAGE,
+    "blender-gpu": BLENDER_IMAGE,
+}
+DEFAULT_CODEX_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:ca7ee2bcd059fbeac67d706502611a1a1754f5668973b2b2e0f6e3a04bb1350f"
 TENANT_RESOURCES_VERSION = "20260909.1"
 NEUTRAL_POOL_NAMESPACE_DEFAULT = "gvisor-instant-pool"
-INSTANT_NODE_SELECTOR = {"karpenter.sh/capacity-type": "on-demand"}
+ON_DEMAND_NODE_SELECTOR = {"karpenter.sh/capacity-type": "on-demand"}
 _TENANT_RECORD_CACHE: ContextVar[tuple[str, str, float, dict[str, str]] | None] = ContextVar(
     "gvisor_tenant_record_cache", default=None
 )
@@ -311,13 +333,16 @@ def _tenant_record() -> dict[str, str]:
         return dict(cached[3])
     legacy_id = identity_hash[:16]
     if not table_name:
-        return _remember_tenant_record(identity_hash, {
-            "identity_hash": identity_hash,
-            "tenant_id": legacy_id,
-            "namespace": os.getenv("GVISOR_APP_NAMESPACE", "default"),
-            "status": "active",
-            "default_storage": "default",
-        })
+        return _remember_tenant_record(
+            identity_hash,
+            {
+                "identity_hash": identity_hash,
+                "tenant_id": legacy_id,
+                "namespace": os.getenv("GVISOR_APP_NAMESPACE", "default"),
+                "status": "active",
+                "default_storage": "default",
+            },
+        )
 
     import boto3
     from botocore.exceptions import ClientError
@@ -327,9 +352,7 @@ def _tenant_record() -> dict[str, str]:
     if existing:
         if existing.get("status") != "active":
             raise PermissionError("user account is not active")
-        return _remember_tenant_record(
-            identity_hash, {key: str(value) for key, value in existing.items()}
-        )
+        return _remember_tenant_record(identity_hash, {key: str(value) for key, value in existing.items()})
 
     # Preserve the original S3 prefix when data already exists, but migrate the
     # user out of the shared application namespace. All other identities receive
@@ -338,9 +361,7 @@ def _tenant_record() -> dict[str, str]:
     bucket = os.getenv("GVISOR_APP_S3_BUCKET")
     if bucket:
         legacy = bool(
-            _s3_client()
-            .list_objects_v2(Bucket=bucket, Prefix=f"users/{legacy_id}/", MaxKeys=1)
-            .get("Contents")
+            _s3_client().list_objects_v2(Bucket=bucket, Prefix=f"users/{legacy_id}/", MaxKeys=1).get("Contents")
         )
     tenant_id = legacy_id if legacy else secrets.token_hex(12)
     item = {
@@ -358,9 +379,7 @@ def _tenant_record() -> dict[str, str]:
         if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
             raise
         winner = table.get_item(Key={"identity_hash": identity_hash}, ConsistentRead=True)["Item"]
-        return _remember_tenant_record(
-            identity_hash, {key: str(value) for key, value in winner.items()}
-        )
+        return _remember_tenant_record(identity_hash, {key: str(value) for key, value in winner.items()})
 
 
 def _tenant_id() -> str:
@@ -430,9 +449,7 @@ def _active_sandbox_count(exclude_alias: str | None = None) -> int:
     return count
 
 
-def _authorize_sandbox_creation(
-    record: dict[str, str], alias: str, *, instant: bool, gpu: bool
-) -> Plan:
+def _authorize_sandbox_creation(record: dict[str, str], alias: str, *, instant: bool, gpu: bool) -> Plan:
     if not billing_enabled():
         return PLANS["advanced"]
     selected = _effective_plan(record)
@@ -442,9 +459,7 @@ def _authorize_sandbox_creation(
     if gpu and not selected.gpu:
         raise PermissionError(f"GPU sandboxes require Personal or higher; current plan is {selected.name}")
     if _active_sandbox_count(exclude_alias=alias) >= selected.concurrent_sandboxes:
-        raise PermissionError(
-            f"{selected.name} permits {selected.concurrent_sandboxes} concurrent sandbox(es)"
-        )
+        raise PermissionError(f"{selected.name} permits {selected.concurrent_sandboxes} concurrent sandbox(es)")
     return selected
 
 
@@ -474,9 +489,7 @@ def _stripe_customer(record: dict[str, str]) -> str:
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
             raise
-        current = _tenant_table().get_item(
-            Key={"identity_hash": record["identity_hash"]}, ConsistentRead=True
-        )["Item"]
+        current = _tenant_table().get_item(Key={"identity_hash": record["identity_hash"]}, ConsistentRead=True)["Item"]
         return str(current["stripe_customer_id"])
 
 
@@ -522,9 +535,9 @@ def _ensure_tenant_database(record: dict[str, str]) -> TenantDatabase | None:
         if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
             raise
         for _ in range(int(os.getenv("GVISOR_APP_DATABASE_PROVISION_WAIT_SECONDS", "60")) * 2):
-            current = table.get_item(
-                Key={"identity_hash": record["identity_hash"]}, ConsistentRead=True
-            ).get("Item", {})
+            current = table.get_item(Key={"identity_hash": record["identity_hash"]}, ConsistentRead=True).get(
+                "Item", {}
+            )
             if current.get("database_status") == "active" and current.get("database_secret_arn"):
                 return load_tenant_database(record["tenant_id"], str(current["database_secret_arn"]))
             if current.get("database_status") == "failed":
@@ -585,9 +598,7 @@ def _database_environment(record: dict[str, str]) -> dict[str, str]:
     return access.environment() if access is not None else {}
 
 
-def _database_proxy(
-    record: dict[str, str], *, dynamic: bool = False
-):
+def _database_proxy(record: dict[str, str], *, dynamic: bool = False):
     access = _database_access(record)
     return (
         access.proxy(
@@ -747,6 +758,13 @@ def _automation_store() -> ControlPlaneStore:
 
 
 @functools.lru_cache(maxsize=1)
+def _public_app_store() -> PublicAppStore:
+    if not os.getenv("GVISOR_APP_PUBLIC_APP_TABLE") and not os.getenv("GVISOR_APP_AUTOMATION_TABLE"):
+        raise RuntimeError("public application storage is not configured")
+    return PublicAppStore.from_environment()
+
+
+@functools.lru_cache(maxsize=1)
 def _request_guard() -> DistributedRequestGuard | None:
     table_name = os.getenv("GVISOR_APP_AUTOMATION_TABLE")
     enabled = os.getenv("GVISOR_APP_DISTRIBUTED_GUARD_ENABLED", "true").lower()
@@ -787,13 +805,10 @@ def _cancel_tenant_run(store: ControlPlaneStore, tenant_id: str, run_id: str) ->
     sandbox = _safe_alias(str(run["sandbox"]))
     platform = _sandbox_platform_for_tenant(tenant_id, sandbox)
     script = (
-        f"test ! -f /tmp/gvisor-automation-{clean_run_id}.pid || "
-        f"kill $(cat /tmp/gvisor-automation-{clean_run_id}.pid)"
+        f"test ! -f /tmp/gvisor-automation-{clean_run_id}.pid || kill $(cat /tmp/gvisor-automation-{clean_run_id}.pid)"
     )
     platform.sandbox(f"cgpt-{tenant_id}-{sandbox}").run(["sh", "-c", script], timeout_seconds=15)
-    store.update_run(
-        tenant_id, run_id, "canceled", finished_at=datetime.now(timezone.utc).isoformat()
-    )
+    store.update_run(tenant_id, run_id, "canceled", finished_at=datetime.now(timezone.utc).isoformat())
     return store.get_run(tenant_id, run_id)
 
 
@@ -812,6 +827,8 @@ def _create_automation(
     startup_policy: StartupPolicy = "require-running",
     shutdown_policy: ShutdownPolicy = "leave-running",
     startup_timeout_seconds: int = 600,
+    max_attempts: int | None = None,
+    retry_backoff_seconds: int = 5,
 ) -> dict[str, Any]:
     store = _automation_store()
     maximum = int(os.getenv("GVISOR_APP_MAX_AUTOMATIONS_PER_TENANT", "50"))
@@ -836,7 +853,18 @@ def _create_automation(
         startup_policy=startup_policy,
         shutdown_policy=shutdown_policy,
         startup_timeout_seconds=startup_timeout_seconds,
+        max_attempts=(3 if kind in {"SandboxSchedule", "SandboxJob"} and action == "exec" else 1)
+        if max_attempts is None
+        else max_attempts,
+        retry_backoff_seconds=retry_backoff_seconds,
     )
+    if kind == "SandboxJob":
+        retained_limit = min(100, int(os.getenv("GVISOR_APP_MAX_RETAINED_JOBS_PER_TENANT", "100")))
+        if len(store.list_jobs(tenant_id)) >= retained_limit:
+            raise PermissionError(
+                f"retained job limit ({retained_limit}) reached; delete completed jobs before submitting another"
+            )
+        return store.put(automation).public()
     return store.put(automation, max_count=maximum).public()
 
 
@@ -1029,17 +1057,19 @@ def _allowed_image(image: str) -> str:
 
 
 def _allowed_gpu_image(image: str) -> str:
+    requested = image.strip().lower()
+    resolved = GPU_IMAGE_ALIASES.get(requested, image.strip())
     allowed = {
         value.strip()
         for value in os.getenv(
             "GVISOR_APP_ALLOWED_GPU_IMAGES",
-            DEFAULT_GPU_IMAGE,
+            ",".join(GPU_IMAGE_ALIASES.values()),
         ).split(",")
         if value.strip()
     }
-    if image not in allowed:
-        raise ValueError(f"GPU image is not allowed; choose one of: {', '.join(sorted(allowed))}")
-    return image
+    if resolved not in allowed:
+        raise ValueError(f"GPU image is not allowed; choose one of: {', '.join(GPU_IMAGE_ALIASES)}")
+    return resolved
 
 
 def _enabled_gpu_profiles() -> dict[str, GPUProfile]:
@@ -1094,6 +1124,18 @@ def _instant_workspace(size_gib: int) -> EphemeralWorkspace:
     return EphemeralWorkspace(size_gib=size_gib)
 
 
+def _instant_node_selector() -> dict[str, str]:
+    """Prefer Spot through Karpenter unless the operator forces On-Demand."""
+
+    enabled = os.getenv("GVISOR_APP_INSTANT_SPOT_ENABLED", "false").strip().lower()
+    if enabled in {"1", "true", "yes"}:
+        # The Karpenter NodePools admit Spot and On-Demand. Leaving capacity
+        # unconstrained lets Karpenter prefer Spot and fall back when EC2 has
+        # no suitable Spot offering.
+        return {}
+    return dict(ON_DEMAND_NODE_SELECTOR)
+
+
 def _sandbox_labels() -> dict[str, str]:
     tenant = _tenant_id()
     return {
@@ -1123,7 +1165,7 @@ def _instant_sandbox_spec(
         env={**_sandbox_s3_env(alias), **_database_environment(record)},
         database_proxy=_database_proxy(record, dynamic=dynamic_database_proxy),
         ephemeral_workspace=_instant_workspace(workspace_size_gib),
-        node_selector=dict(INSTANT_NODE_SELECTOR),
+        node_selector=_instant_node_selector(),
         labels={
             **_sandbox_labels(),
             "gvisor-sandbox/startup-class": "instant",
@@ -1173,6 +1215,7 @@ def _instant_gpu_sandbox_spec(
         },
         database_proxy=_database_proxy(record, dynamic=dynamic_database_proxy),
         ephemeral_workspace=_instant_workspace(workspace_size_gib),
+        node_selector=_instant_node_selector(),
         labels={
             **_sandbox_labels(),
             "gvisor-sandbox/accelerator": "nvidia",
@@ -1192,9 +1235,7 @@ def _replenish_instant_pool(platform: SandboxPlatform, spec: SandboxSpec) -> Non
 
     def reconcile() -> None:
         try:
-            platform.ensure_disposable_pool(
-                spec, count=count, idle_seconds=idle_seconds
-            )
+            platform.ensure_disposable_pool(spec, count=count, idle_seconds=idle_seconds)
         except Exception:
             LOGGER.exception("failed to replenish tenant instant warm pool")
 
@@ -1230,15 +1271,9 @@ def _neutral_pool_eligible(
     requested = image.strip().lower()
     requested = CPU_IMAGE_TAG_ALIASES.get(requested, requested)
     resolved = CPU_IMAGE_ALIASES.get(requested, image.strip())
-    eligible_images = {
-        CPU_IMAGE_ALIASES.get(CPU_IMAGE_TAG_ALIASES.get(value, value), value)
-        for value in aliases
-    }
+    eligible_images = {CPU_IMAGE_ALIASES.get(CPU_IMAGE_TAG_ALIASES.get(value, value), value) for value in aliases}
     return (
-        resolved in eligible_images
-        and security_profile == "restricted"
-        and memory_gib == 2
-        and workspace_size_gib == 4
+        resolved in eligible_images and security_profile == "restricted" and memory_gib == 2 and workspace_size_gib == 4
     )
 
 
@@ -1308,9 +1343,7 @@ def _bootstrap_neutral_pool() -> None:
     if database_enabled():
         if not database_gateway_enabled():
             raise RuntimeError("tenant-neutral pool requires the secure database gateway")
-        proxy = DatabaseProxy(
-            image=os.environ["GVISOR_APP_DATABASE_GATEWAY_IMAGE"], dynamic=True
-        )
+        proxy = DatabaseProxy(image=os.environ["GVISOR_APP_DATABASE_GATEWAY_IMAGE"], dynamic=True)
     platform = _neutral_platform()
     for image in aliases:
         spec = SandboxSpec(
@@ -1319,7 +1352,7 @@ def _bootstrap_neutral_pool() -> None:
             resources=ComputeResources(memory="2Gi", ephemeral_storage="5Gi"),
             database_proxy=proxy,
             ephemeral_workspace=EphemeralWorkspace(size_gib=4),
-            node_selector=dict(INSTANT_NODE_SELECTOR),
+            node_selector=_instant_node_selector(),
             labels={
                 "gvisor-sandbox/startup-class": "instant",
                 "gvisor-sandbox/storage": "disposable",
@@ -1328,18 +1361,14 @@ def _bootstrap_neutral_pool() -> None:
         _replenish_neutral_pool(platform, spec)
 
     if (
-        os.getenv("GVISOR_APP_GPU_ENABLED", "false").lower()
-        in {"1", "true", "yes"}
-        and os.getenv("GVISOR_APP_INSTANT_GPU_POOL_ENABLED", "false").lower()
-        in {"1", "true", "yes"}
+        os.getenv("GVISOR_APP_GPU_ENABLED", "false").lower() in {"1", "true", "yes"}
+        and os.getenv("GVISOR_APP_INSTANT_GPU_POOL_ENABLED", "false").lower() in {"1", "true", "yes"}
         and "l4-3gb" in _enabled_gpu_profiles()
     ):
         profile = _gpu_profile("l4-3gb")
         for security_profile in ("restricted", "developer"):
             spec = SandboxSpec(
-                image=_allowed_gpu_image(
-                    os.getenv("GVISOR_APP_INSTANT_GPU_IMAGE", DEFAULT_GPU_IMAGE)
-                ),
+                image=_allowed_gpu_image(os.getenv("GVISOR_APP_INSTANT_GPU_IMAGE", DEFAULT_GPU_IMAGE)),
                 gpu=GPU(
                     type=profile.type,
                     count=1,
@@ -1353,6 +1382,7 @@ def _bootstrap_neutral_pool() -> None:
                 ),
                 database_proxy=proxy,
                 ephemeral_workspace=EphemeralWorkspace(size_gib=4),
+                node_selector=_instant_node_selector(),
                 labels={
                     "gvisor-sandbox/accelerator": "nvidia",
                     "gvisor-sandbox/gpu-type": profile.type,
@@ -1442,6 +1472,7 @@ def _meter_running_sandboxes_once(now: int | None = None) -> int:
     ).items
     processed = 0
     store = _billing_store()
+    grouped: dict[tuple[str, str, str, str], list[Any]] = {}
     for pod in pods:
         if pod.metadata.deletion_timestamp is not None or pod.status.phase != "Running":
             continue
@@ -1449,35 +1480,43 @@ def _meter_running_sandboxes_once(now: int | None = None) -> int:
         tenant = labels.get("gvisor-sandbox/owner")
         sandbox = labels.get("sandbox.platform/name")
         rate = labels.get("gvisor-sandbox/rate-microusd-hour")
-        started_at = pod.status.start_time or pod.metadata.creation_timestamp
-        if not tenant or not sandbox or not rate or started_at is None:
+        plan_name = labels.get("gvisor-sandbox/billing-plan", "free")
+        if not tenant or not sandbox or not rate:
             continue
-        started = int(labels.get("gvisor-sandbox/billing-started", int(started_at.timestamp())))
-        selected = billing_plan(labels.get("gvisor-sandbox/billing-plan", "free"))
-        expires = (
-            started + selected.max_run_seconds
-            if selected.max_run_seconds is not None
-            else None
+        grouped.setdefault((tenant, sandbox, rate, plan_name), []).append(pod)
+
+    for (tenant, sandbox, rate, plan_name), replicas in grouped.items():
+        pod = min(
+            replicas,
+            key=lambda candidate: (
+                candidate.status.start_time or candidate.metadata.creation_timestamp
+            ).timestamp()
+            if (candidate.status.start_time or candidate.metadata.creation_timestamp) is not None
+            else float("inf"),
         )
+        started_at = pod.status.start_time or pod.metadata.creation_timestamp
+        if started_at is None:
+            continue
+        pod_labels = dict(pod.metadata.labels or {})
+        started = int(pod_labels.get("gvisor-sandbox/billing-started", int(started_at.timestamp())))
+        selected = billing_plan(plan_name)
+        expires = started + selected.max_run_seconds if selected.max_run_seconds is not None else None
         bill_through = min(through, expires) if expires is not None else through
         try:
-            funded = store.consume(tenant, sandbox, started, bill_through, int(rate))
+            funded = store.consume(tenant, sandbox, started, bill_through, int(rate) * len(replicas))
         except Exception:
             LOGGER.exception("Could not meter sandbox %s; leaving it running", sandbox)
             continue
-        processed += 1
+        processed += len(replicas)
         if funded and (expires is None or through < expires):
             continue
         try:
-            apps.patch_namespaced_deployment_scale(
-                sandbox, pod.metadata.namespace, {"spec": {"replicas": 0}}
-            )
+            apps.patch_namespaced_deployment_scale(sandbox, pod.metadata.namespace, {"spec": {"replicas": 0}})
         except Exception as exc:
             if getattr(exc, "status", None) != 404:
                 LOGGER.warning("Could not scale exhausted sandbox %s: %s", sandbox, exc)
-        core.delete_namespaced_pod(
-            pod.metadata.name, pod.metadata.namespace, grace_period_seconds=30
-        )
+        for replica in replicas:
+            core.delete_namespaced_pod(replica.metadata.name, replica.metadata.namespace, grace_period_seconds=30)
         reason = "maximum session duration" if funded else "prepaid compute credit exhaustion"
         LOGGER.info("Stopped sandbox %s because of %s", sandbox, reason)
     return processed
@@ -1562,9 +1601,7 @@ def _sandbox_platform_for_tenant(tenant_id: str, alias: str) -> SandboxPlatform:
         # Preserve the Kubernetes API's normal not-found response.
         tenant._apps_api().read_namespaced_deployment(internal_name, tenant.namespace)
     neutral = _neutral_platform()
-    deployment = neutral._apps_api().read_namespaced_deployment(
-        internal_name, neutral.namespace
-    )
+    deployment = neutral._apps_api().read_namespaced_deployment(internal_name, neutral.namespace)
     owner = (deployment.metadata.labels or {}).get("gvisor-sandbox/owner")
     if owner != tenant_id:
         raise PermissionError("sandbox ownership metadata does not match the authenticated tenant")
@@ -1584,9 +1621,7 @@ def _sandbox_platform(alias: str) -> SandboxPlatform:
     if not _neutral_pool_enabled():
         tenant._apps_api().read_namespaced_deployment(internal_name, tenant.namespace)
     neutral = _neutral_platform()
-    deployment = neutral._apps_api().read_namespaced_deployment(
-        internal_name, neutral.namespace
-    )
+    deployment = neutral._apps_api().read_namespaced_deployment(internal_name, neutral.namespace)
     owner = (deployment.metadata.labels or {}).get("gvisor-sandbox/owner")
     if owner != tenant_id:
         raise PermissionError("sandbox ownership metadata does not match the authenticated tenant")
@@ -1602,11 +1637,13 @@ def _acquire_neutral_quota(alias: str) -> str | None:
     table_name = os.getenv("GVISOR_APP_USER_TABLE")
     tenant = _tenant_id()
     if not table_name:
-        deployments = _neutral_platform()._apps_api().list_namespaced_deployment(
-            _neutral_platform().namespace,
-            label_selector=(
-                f"sandbox.platform/managed=true,gvisor-sandbox/owner={tenant}"
-            ),
+        deployments = (
+            _neutral_platform()
+            ._apps_api()
+            .list_namespaced_deployment(
+                _neutral_platform().namespace,
+                label_selector=(f"sandbox.platform/managed=true,gvisor-sandbox/owner={tenant}"),
+            )
         )
         if len(deployments.items) >= maximum:
             raise PermissionError("tenant concurrent sandbox quota is exhausted")
@@ -1629,9 +1666,7 @@ def _acquire_neutral_quota(alias: str) -> str | None:
                     "sandbox": alias,
                     "expires_at": expires,
                 },
-                ConditionExpression=(
-                    "attribute_not_exists(identity_hash) OR expires_at < :now"
-                ),
+                ConditionExpression=("attribute_not_exists(identity_hash) OR expires_at < :now"),
                 ExpressionAttributeValues={":now": now},
             )
             return slot
@@ -1683,8 +1718,7 @@ def _tenant_resources_are_current(record: dict[str, str]) -> bool:
     ):
         return False
     return not database_enabled() or (
-        record.get("database_status") == "active"
-        and bool(record.get("database_secret_arn"))
+        record.get("database_status") == "active" and bool(record.get("database_secret_arn"))
     )
 
 
@@ -1799,9 +1833,7 @@ def _ensure_tenant_resources(
                     # EKS VPC CNI can evaluate the pre-DNAT ClusterIP;
                     # explicitly allow the kube-dns service address too.
                     client.V1NetworkPolicyPeer(
-                        ip_block=client.V1IPBlock(
-                            cidr=os.getenv("GVISOR_APP_DNS_SERVICE_CIDR", "172.20.0.10/32")
-                        )
+                        ip_block=client.V1IPBlock(cidr=os.getenv("GVISOR_APP_DNS_SERVICE_CIDR", "172.20.0.10/32"))
                     ),
                 ],
                 ports=[
@@ -1835,9 +1867,7 @@ def _ensure_tenant_resources(
         if database_enabled():
             if not database_gateway_enabled():
                 raise RuntimeError("secure database gateway must be enabled before tenant databases")
-            gateway_namespace = os.getenv(
-                "GVISOR_APP_DATABASE_GATEWAY_NAMESPACE", "gvisor-database-gateway"
-            )
+            gateway_namespace = os.getenv("GVISOR_APP_DATABASE_GATEWAY_NAMESPACE", "gvisor-database-gateway")
             egress_rules.append(
                 client.V1NetworkPolicyEgressRule(
                     to=[
@@ -1890,9 +1920,7 @@ def _ensure_tenant_resources(
         actual_digest = hashlib.sha256(helper).hexdigest()
         expected_digest = os.getenv("GVISOR_APP_CUDA_CHECKPOINT_SHA256", CUDA_CHECKPOINT_SHA256)
         if actual_digest != expected_digest:
-            raise RuntimeError(
-                f"cuda-checkpoint digest mismatch: expected {expected_digest}, got {actual_digest}"
-            )
+            raise RuntimeError(f"cuda-checkpoint digest mismatch: expected {expected_digest}, got {actual_digest}")
         config_map_name = os.getenv("GVISOR_APP_CUDA_CHECKPOINT_CONFIG_MAP", CUDA_CHECKPOINT_CONFIG_MAP)
         config_map = client.V1ConfigMap(
             metadata=client.V1ObjectMeta(
@@ -1910,9 +1938,7 @@ def _ensure_tenant_resources(
                 raise
             existing = core.read_namespaced_config_map(config_map_name, namespace)
             if (existing.binary_data or {}).get("cuda-checkpoint") != config_map.binary_data["cuda-checkpoint"]:
-                raise RuntimeError(
-                    f"immutable CUDA checkpoint ConfigMap {config_map_name} has wrong content"
-                ) from exc
+                raise RuntimeError(f"immutable CUDA checkpoint ConfigMap {config_map_name} has wrong content") from exc
 
     if provision_default_storage:
         _ensure_user_storage(
@@ -1939,9 +1965,7 @@ def _ensure_tenant_resources(
         platform = _platform()
         deployments = apps.list_namespaced_deployment(
             namespace,
-            label_selector=(
-                f"sandbox.platform/managed=true,gvisor-sandbox/owner={record['tenant_id']}"
-            ),
+            label_selector=(f"sandbox.platform/managed=true,gvisor-sandbox/owner={record['tenant_id']}"),
         )
         for deployment in deployments.items:
             platform.configure_database_proxy(
@@ -1969,13 +1993,16 @@ def _storage_pvc_name(storage: str) -> str:
 def _user_storage_claims(storage: str) -> list[Any]:
     platform = _platform()
     alias = _storage_alias(storage)
-    return list(platform._core_api().list_namespaced_persistent_volume_claim(
-        platform.namespace,
-        label_selector=(
-            f"gvisor-sandbox/owner={_tenant_id()},"
-            f"gvisor-sandbox/storage={alias},gvisor-sandbox/kind=user-storage"
-        ),
-    ).items)
+    return list(
+        platform._core_api()
+        .list_namespaced_persistent_volume_claim(
+            platform.namespace,
+            label_selector=(
+                f"gvisor-sandbox/owner={_tenant_id()},gvisor-sandbox/storage={alias},gvisor-sandbox/kind=user-storage"
+            ),
+        )
+        .items
+    )
 
 
 def _storage_claim_is_terminating(claim: Any) -> bool:
@@ -1987,11 +2014,7 @@ def _find_user_storage_claim(storage: str) -> Any | None:
 
     alias = _storage_alias(storage)
     claims = [claim for claim in _user_storage_claims(alias) if not _storage_claim_is_terminating(claim)]
-    migrated = [
-        claim
-        for claim in claims
-        if (claim.metadata.labels or {}).get("sandbox.gvisor.dev/migrated") == "true"
-    ]
+    migrated = [claim for claim in claims if (claim.metadata.labels or {}).get("sandbox.gvisor.dev/migrated") == "true"]
     if len(migrated) > 1:
         raise RuntimeError(f"storage {alias!r} has multiple migrated PVCs")
     if migrated:
@@ -2018,9 +2041,7 @@ def _wait_for_user_storage_slot(storage: str, deadline: float) -> Any | None:
             return None
         if time.monotonic() >= deadline:
             names = ", ".join(sorted(claim.metadata.name for claim in terminating))
-            raise RuntimeError(
-                f"storage {alias!r} is still being deleted ({names}); retry sandbox creation shortly"
-            )
+            raise RuntimeError(f"storage {alias!r} is still being deleted ({names}); retry sandbox creation shortly")
         time.sleep(0.25)
 
 
@@ -2033,9 +2054,7 @@ def _ensure_user_storage(storage: str, size_gib: int, *, provision_tenant: bool 
         raise ValueError("size_gib is outside the configured per-volume limit")
     platform = _platform()
     alias = _storage_alias(storage)
-    timeout_seconds = max(
-        0.0, float(os.getenv("GVISOR_APP_STORAGE_RECONCILE_TIMEOUT_SECONDS", "20"))
-    )
+    timeout_seconds = max(0.0, float(os.getenv("GVISOR_APP_STORAGE_RECONCILE_TIMEOUT_SECONDS", "20")))
     deadline = time.monotonic() + timeout_seconds
     existing = _wait_for_user_storage_slot(alias, deadline)
     pvc_name = existing.metadata.name if existing is not None else _storage_pvc_name(storage)
@@ -2063,9 +2082,7 @@ def _ensure_user_storage(storage: str, size_gib: int, *, provision_tenant: bool 
                 claim,
             )
             try:
-                candidate = platform._core_api().read_namespaced_persistent_volume_claim(
-                    pvc_name, platform.namespace
-                )
+                candidate = platform._core_api().read_namespaced_persistent_volume_claim(pvc_name, platform.namespace)
             except Exception as exc:
                 if getattr(exc, "status", None) != 404:
                     raise
@@ -2077,9 +2094,7 @@ def _ensure_user_storage(storage: str, size_gib: int, *, provision_tenant: bool 
                     or labels.get("gvisor-sandbox/storage") != alias
                     or labels.get("gvisor-sandbox/kind") != "user-storage"
                 ):
-                    raise RuntimeError(
-                        f"PVC {pvc_name!r} exists but is not authenticated tenant storage {alias!r}"
-                    )
+                    raise RuntimeError(f"PVC {pvc_name!r} exists but is not authenticated tenant storage {alias!r}")
                 existing = candidate
                 break
             existing = _wait_for_user_storage_slot(alias, deadline)
@@ -2096,13 +2111,9 @@ def _ensure_user_storage(storage: str, size_gib: int, *, provision_tenant: bool 
 def _existing_user_storage(storage: str) -> EBSBlockStorage:
     pvc = _find_user_storage_claim(storage)
     if pvc is None:
-        terminating = [
-            claim for claim in _user_storage_claims(storage) if _storage_claim_is_terminating(claim)
-        ]
+        terminating = [claim for claim in _user_storage_claims(storage) if _storage_claim_is_terminating(claim)]
         if terminating:
-            raise RuntimeError(
-                f"storage {_storage_alias(storage)!r} is being deleted; retry after deletion completes"
-            )
+            raise RuntimeError(f"storage {_storage_alias(storage)!r} is being deleted; retry after deletion completes")
         raise KeyError(f"storage {_storage_alias(storage)!r} does not exist")
     requested = str(pvc.spec.resources.requests["storage"])
     return EBSBlockStorage(
@@ -2184,9 +2195,7 @@ def _auth() -> tuple[TokenVerifier, AuthSettings]:
 def create_app() -> FastMCP:
     verifier, auth = _auth()
     read_auth = {"securitySchemes": [{"type": "oauth2", "scopes": [_read_scope()]}]}
-    write_auth = {
-        "securitySchemes": [{"type": "oauth2", "scopes": [_read_scope(), _write_scope()]}]
-    }
+    write_auth = {"securitySchemes": [{"type": "oauth2", "scopes": [_read_scope(), _write_scope()]}]}
     app = FastMCP(
         "AWS gVisor Sandbox",
         instructions=(
@@ -2260,9 +2269,7 @@ def create_app() -> FastMCP:
                     "phase": claim.status.phase,
                     "access_mode": claim.spec.access_modes[0],
                     "active_sandboxes": [
-                        name.removeprefix(sandbox_prefix)
-                        for name in consumers
-                        if name.startswith(sandbox_prefix)
+                        name.removeprefix(sandbox_prefix) for name in consumers if name.startswith(sandbox_prefix)
                     ],
                 }
             )
@@ -2311,28 +2318,24 @@ def create_app() -> FastMCP:
             raise ValueError("file exceeds 1 MB text-read limit")
         return {"sandbox": alias, "path": remote_path, "content": content}
 
-    def create_subscription_session(
-        selected_name: str, promotion_code: str = ""
-    ) -> dict[str, Any]:
+    def create_subscription_session(selected_name: str, promotion_code: str = "") -> dict[str, Any]:
         record = _tenant_record()
         selected = billing_plan(selected_name)
         if selected.name == "free":
             raise ValueError("free does not use Stripe Checkout")
-        if record.get("stripe_subscription_id") and record.get(
-            "billing_subscription_status"
-        ) in {"active", "trialing", "past_due"}:
+        if record.get("stripe_subscription_id") and record.get("billing_subscription_status") in {
+            "active",
+            "trialing",
+            "past_due",
+        }:
             raise PermissionError("an existing subscription must be changed in the billing portal")
         customer = _stripe_customer(record)
         normalized_code = promotion_code.strip().upper()
         checkout_discount: dict[str, Any]
         offer_key = "standard"
         if normalized_code:
-            configured_code = os.environ.get(
-                "GVISOR_APP_STRIPE_ADVANCED_PROMOTION_CODE", ""
-            ).strip().upper()
-            configured_id = os.environ.get(
-                "GVISOR_APP_STRIPE_ADVANCED_PROMOTION_CODE_ID", ""
-            ).strip()
+            configured_code = os.environ.get("GVISOR_APP_STRIPE_ADVANCED_PROMOTION_CODE", "").strip().upper()
+            configured_id = os.environ.get("GVISOR_APP_STRIPE_ADVANCED_PROMOTION_CODE_ID", "").strip()
             if (
                 selected.name != "advanced"
                 or not configured_code
@@ -2405,9 +2408,7 @@ def create_app() -> FastMCP:
             return None
         return access
 
-    async def dashboard_call(
-        request: Request, function: Callable[[], dict[str, Any]]
-    ) -> JSONResponse:
+    async def dashboard_call(request: Request, function: Callable[[], dict[str, Any]]) -> JSONResponse:
         access = await dashboard_access(request)
         if access is None:
             return JSONResponse({"error": "authentication required"}, status_code=401, headers=_dashboard_headers())
@@ -2417,12 +2418,16 @@ def create_app() -> FastMCP:
         except PermissionError as exc:
             return JSONResponse({"error": str(exc)}, status_code=403, headers=_dashboard_headers())
         except (KeyError, FileNotFoundError):
-            return JSONResponse({"error": "the requested item was not found"}, status_code=404, headers=_dashboard_headers())
+            return JSONResponse(
+                {"error": "the requested item was not found"}, status_code=404, headers=_dashboard_headers()
+            )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400, headers=_dashboard_headers())
         except Exception:
             LOGGER.exception("Dashboard read operation failed")
-            return JSONResponse({"error": "the dashboard request failed"}, status_code=500, headers=_dashboard_headers())
+            return JSONResponse(
+                {"error": "the dashboard request failed"}, status_code=500, headers=_dashboard_headers()
+            )
         finally:
             auth_context_var.reset(context)
 
@@ -2475,9 +2480,7 @@ def create_app() -> FastMCP:
         )
         return response
 
-    @app.custom_route(
-        "/dashboard/callback", methods=["GET"], name="dashboard-callback", include_in_schema=False
-    )
+    @app.custom_route("/dashboard/callback", methods=["GET"], name="dashboard-callback", include_in_schema=False)
     async def dashboard_callback(request: Request) -> Response:
         pending = _dashboard_open(request.cookies.get(_DASHBOARD_OAUTH_COOKIE), ttl=600)
         state = request.query_params.get("state")
@@ -2524,9 +2527,7 @@ def create_app() -> FastMCP:
             return RedirectResponse("/dashboard/login", status_code=303)
         return Response(_dashboard_html(), media_type="text/html", headers=_dashboard_headers(html_response=True))
 
-    @app.custom_route(
-        "/dashboard/api/overview", methods=["GET"], name="dashboard-overview", include_in_schema=False
-    )
+    @app.custom_route("/dashboard/api/overview", methods=["GET"], name="dashboard-overview", include_in_schema=False)
     async def dashboard_overview(request: Request) -> Response:
         def payload() -> dict[str, Any]:
             record = _tenant_record()
@@ -2556,10 +2557,11 @@ def create_app() -> FastMCP:
             not isinstance(body, dict)
             or not set(body).issubset({"plan", "promotion_code"})
             or set(body) == set()
-            or body.get("plan") not in {
-            "personal",
-            "builder",
-            "advanced",
+            or body.get("plan")
+            not in {
+                "personal",
+                "builder",
+                "advanced",
             }
             or not isinstance(body.get("promotion_code", ""), str)
             or len(body.get("promotion_code", "")) > 80
@@ -2571,9 +2573,7 @@ def create_app() -> FastMCP:
             )
         return await dashboard_call(
             request,
-            lambda: create_subscription_session(
-                str(body["plan"]), str(body.get("promotion_code", ""))
-            ),
+            lambda: create_subscription_session(str(body["plan"]), str(body.get("promotion_code", ""))),
         )
 
     @app.custom_route(
@@ -2596,9 +2596,7 @@ def create_app() -> FastMCP:
         prefix = request.query_params.get("prefix", "")
         return await dashboard_call(request, lambda: dashboard_s3_objects(prefix))
 
-    @app.custom_route(
-        "/dashboard/api/s3/text", methods=["GET"], name="dashboard-s3-text", include_in_schema=False
-    )
+    @app.custom_route("/dashboard/api/s3/text", methods=["GET"], name="dashboard-s3-text", include_in_schema=False)
     async def dashboard_s3_preview(request: Request) -> Response:
         path = request.query_params.get("path", "")
         return await dashboard_call(request, lambda: dashboard_s3_text(path))
@@ -2808,6 +2806,14 @@ explicitly included in your subscription.
         key = f"{base}/{relative_key}"
         client = _s3_client()
         max_bytes = int(os.getenv("GVISOR_APP_MAX_S3_ARTIFACT_BYTES", "10000000"))
+        if storage_scope == "home" and re.fullmatch(
+            r"apps/[a-z0-9](?:[-a-z0-9]{0,38}[a-z0-9])?/releases/[0-9a-f]{64}\.tar\.gz",
+            relative_key,
+        ):
+            max_bytes = max(
+                max_bytes,
+                int(os.getenv("GVISOR_APP_PUBLIC_APP_RELEASE_MAX_BYTES", "52428800")),
+            )
 
         if request.method == "PUT":
             content_length = request.headers.get("content-length")
@@ -2953,8 +2959,7 @@ explicitly included in your subscription.
         store = _automation_store()
         if request.method == "GET":
             resources = [
-                item.public() for item in await asyncio.to_thread(store.list, tenant)
-                if item.sandbox == bound_sandbox
+                item.public() for item in await asyncio.to_thread(store.list, tenant) if item.sandbox == bound_sandbox
             ]
             return JSONResponse({"items": resources})
         try:
@@ -2970,8 +2975,18 @@ explicitly included in your subscription.
             if not isinstance(metadata, dict) or set(metadata) != {"name"}:
                 raise ValueError("metadata must contain only name")
             accepted = {
-                "sandbox", "action", "command", "schedule", "timezone", "reconcileEverySeconds",
-                "timeoutSeconds", "startupPolicy", "shutdownPolicy", "startupTimeoutSeconds",
+                "sandbox",
+                "action",
+                "command",
+                "schedule",
+                "timezone",
+                "reconcileEverySeconds",
+                "timeoutSeconds",
+                "startupPolicy",
+                "shutdownPolicy",
+                "startupTimeoutSeconds",
+                "maxAttempts",
+                "retryBackoffSeconds",
             }
             if not isinstance(spec, dict) or set(spec) - accepted:
                 raise ValueError("spec contains unsupported fields")
@@ -2992,6 +3007,8 @@ explicitly included in your subscription.
                 startup_policy=spec.get("startupPolicy", "require-running"),
                 shutdown_policy=spec.get("shutdownPolicy", "leave-running"),
                 startup_timeout_seconds=int(spec.get("startupTimeoutSeconds", 600)),
+                max_attempts=int(spec["maxAttempts"]) if "maxAttempts" in spec else None,
+                retry_backoff_seconds=int(spec.get("retryBackoffSeconds", 5)),
             )
             return JSONResponse(resource, status_code=201)
         except PermissionError as exc:
@@ -3136,8 +3153,7 @@ explicitly included in your subscription.
             success_url=os.environ["GVISOR_APP_BILLING_SUCCESS_URL"],
             cancel_url=os.environ["GVISOR_APP_BILLING_CANCEL_URL"],
             idempotency_key=(
-                f"sandbox-credit-checkout-{record['identity_hash']}-{amount_usd}-"
-                f"{int(time.time()) // 300}"
+                f"sandbox-credit-checkout-{record['identity_hash']}-{amount_usd}-{int(time.time()) // 300}"
             ),
         )
         return {
@@ -3230,9 +3246,7 @@ explicitly included in your subscription.
         if selected.ebs_gib == 0:
             raise PermissionError("persistent EBS storage requires Personal or higher")
         if size_gib > selected.ebs_gib:
-            raise PermissionError(
-                f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace"
-            )
+            raise PermissionError(f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace")
         volume = _ensure_user_storage(storage, size_gib)
         return {
             "storage": _storage_alias(storage),
@@ -3267,7 +3281,9 @@ explicitly included in your subscription.
         pvc_name = claim.metadata.name
         consumers = platform.storage_consumers(pvc_name, active_only=False)
         if consumers:
-            raise RuntimeError("storage is referenced by sandboxes; delete those sandboxes first: " + ", ".join(consumers))
+            raise RuntimeError(
+                "storage is referenced by sandboxes; delete those sandboxes first: " + ", ".join(consumers)
+            )
         platform._core_api().delete_namespaced_persistent_volume_claim(pvc_name, platform.namespace)
         return {"storage": alias, "deleted": True, "recoverable": False}
 
@@ -3313,9 +3329,7 @@ explicitly included in your subscription.
     def issue_sandbox_control_capability(
         sandbox: str,
         capabilities: list[
-            Literal[
-                "schedule.create", "schedule.read", "schedule.update", "schedule.delete", "run.read", "run.cancel"
-            ]
+            Literal["schedule.create", "schedule.read", "schedule.update", "schedule.delete", "run.read", "run.cancel"]
         ],
         expires_seconds: int = 900,
     ) -> dict[str, Any]:
@@ -3346,7 +3360,7 @@ explicitly included in your subscription.
     @_offload
     def create_sandbox_automation(
         name: str,
-        kind: AutomationKind,
+        kind: Literal["SandboxSchedule", "SandboxController"],
         sandbox: str,
         action: Action = "exec",
         command: list[str] | None = None,
@@ -3357,14 +3371,20 @@ explicitly included in your subscription.
         startup_policy: StartupPolicy = "require-running",
         shutdown_policy: ShutdownPolicy = "leave-running",
         startup_timeout_seconds: int = 600,
+        max_attempts: int | None = None,
+        retry_backoff_seconds: int = 5,
     ) -> dict[str, Any]:
         """Create a restricted SandboxSchedule or desired-state SandboxController.
 
         Exec schedules may start a stopped sandbox, wait for readiness, and clean it up after the run.
-        Durable sandboxes retain EBS; instant sandboxes delete their disposable runtime Pod.
+        Durable sandboxes retain EBS; instant sandboxes delete their disposable runtime Pod. Instant exec
+        schedules retry infrastructure failures in a fresh Pod up to max_attempts. Nonzero command exits
+        are application results and are not retried.
         No Kubernetes image, service account, volume, node, network, or security fields are accepted.
         """
         _require_scope(_write_scope())
+        if kind == "SandboxJob":
+            raise ValueError("use submit_sandbox_job for one-shot jobs")
         alias = _assert_owned_sandbox(sandbox)
         return _create_automation(
             tenant_id=_tenant_id(),
@@ -3380,7 +3400,78 @@ explicitly included in your subscription.
             startup_policy=startup_policy,
             shutdown_policy=shutdown_policy,
             startup_timeout_seconds=startup_timeout_seconds,
+            max_attempts=max_attempts,
+            retry_backoff_seconds=retry_backoff_seconds,
         )
+
+    @app.tool(title="Submit sandbox job", annotations=WRITE, meta=write_auth, structured_output=True)
+    @_offload
+    def submit_sandbox_job(
+        name: str,
+        sandbox: str,
+        command: list[str],
+        timeout_seconds: int = 300,
+        startup_timeout_seconds: int = 600,
+        max_attempts: int = 3,
+        retry_backoff_seconds: int = 5,
+    ) -> dict[str, Any]:
+        """Submit an immediate one-shot command against an instant sandbox.
+
+        The worker starts a fresh disposable Pod, executes asynchronously, retries only infrastructure
+        failures, and deletes the Pod after completion. Poll list_automation_runs for output and status.
+        """
+
+        _require_scope(_write_scope())
+        alias = _assert_owned_sandbox(sandbox)
+        platform = _sandbox_platform(alias)
+        spec = platform.sandbox_spec(_sandbox_name(alias))
+        if spec.ephemeral_workspace is None or spec.labels.get("gvisor-sandbox/startup-class") != "instant":
+            raise ValueError("SandboxJob requires an instant sandbox")
+        return _create_automation(
+            tenant_id=_tenant_id(),
+            name=name,
+            kind="SandboxJob",
+            sandbox=alias,
+            action="exec",
+            command=command,
+            schedule=None,
+            timezone_name="UTC",
+            interval_seconds=None,
+            timeout_seconds=timeout_seconds,
+            startup_policy="start-if-stopped",
+            shutdown_policy="stop-after-run",
+            startup_timeout_seconds=startup_timeout_seconds,
+            max_attempts=max_attempts,
+            retry_backoff_seconds=retry_backoff_seconds,
+        )
+
+    @app.tool(title="List sandbox jobs", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
+    def list_sandbox_jobs(sandbox: str | None = None) -> dict[str, Any]:
+        """List the authenticated tenant's retained one-shot job records."""
+
+        _require_scope(_read_scope())
+        alias = _assert_owned_sandbox(sandbox) if sandbox is not None else None
+        jobs = _automation_store().list_jobs(_tenant_id())
+        return {"jobs": [job.public() for job in jobs if alias is None or job.sandbox == alias]}
+
+    @app.tool(title="Cancel queued sandbox job", annotations=DELETE, meta=write_auth, structured_output=True)
+    @_offload
+    def cancel_sandbox_job(name: str) -> dict[str, Any]:
+        """Prevent a queued one-shot job from starting; cancel a running attempt by run ID instead."""
+
+        _require_scope(_write_scope())
+        _automation_store().cancel_job(_tenant_id(), name)
+        return {"name": safe_name(name), "status": "canceled"}
+
+    @app.tool(title="Delete completed sandbox job", annotations=DELETE, meta=write_auth, structured_output=True)
+    @_offload
+    def delete_sandbox_job(name: str) -> dict[str, Any]:
+        """Delete a terminal one-shot job record; associated run history expires independently."""
+
+        _require_scope(_write_scope())
+        _automation_store().delete_job(_tenant_id(), name)
+        return {"name": safe_name(name), "deleted": True}
 
     @app.tool(title="List sandbox automations", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
@@ -3440,9 +3531,7 @@ explicitly included in your subscription.
         """Inspect one sandbox. Poll this after create/start until ready is true before running code."""
         _require_scope(_read_scope())
         alias = _safe_alias(sandbox)
-        return _status_payload(
-            _sandbox_platform(alias).status(_sandbox_name(alias)), alias
-        )
+        return _status_payload(_sandbox_platform(alias).status(_sandbox_name(alias)), alias)
 
     @app.tool(title="List available GPU types", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
@@ -3470,6 +3559,28 @@ explicitly included in your subscription.
             ],
         }
 
+    @app.tool(title="List sandbox environments", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
+    def list_sandbox_environments() -> dict[str, Any]:
+        """List administrator-approved image aliases accepted by CPU and GPU sandbox creation."""
+
+        _require_scope(_read_scope())
+        return {
+            "cpu": [
+                {"image": "python", "description": "Python 3.12"},
+                {"image": "node", "description": "Node.js 24"},
+                {"image": "cpp", "description": "GCC C/C++ toolchain"},
+                {"image": "rust", "description": "Rust toolchain"},
+                {"image": "blender", "description": "Blender headless and desktop tools"},
+            ],
+            "gpu": [
+                {"image": "cuda", "description": "CUDA 12.8 development environment"},
+                {"image": "blender-gpu", "description": "Blender with an attached supported GPU"},
+            ],
+            "custom_images_allowed": False,
+            "selection": "Pass an image alias to create_sandbox or create_gpu_sandbox.",
+        }
+
     @app.tool(title="Create sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
     def create_sandbox(
@@ -3483,13 +3594,14 @@ explicitly included in your subscription.
         workspace_size_gib: int = 4,
         start: bool = True,
     ) -> dict[str, Any]:
-        """Create a CPU sandbox using one official language container from Docker Hub.
+        """Create a CPU sandbox using an administrator-approved environment image.
 
-        Set image to python (default), node, cpp, or rust. Use restricted by default, or developer to permit apt-get
+        Call list_sandbox_environments, then set image to an advertised CPU alias. Use restricted by default, or developer to permit apt-get
         with a limited capability set. Runtime system-package installs are ephemeral. Set memory_gib to reserve more
         memory; it is a fixed reservation, not a burst ceiling. startup_class=durable keeps the current encrypted
-        EBS workspace. startup_class=instant runs on on-demand capacity and uses a disposable emptyDir workspace
-        with no EBS attachment, checkpoint, automatic S3 save, or automatic restart after node loss. Use the
+        EBS workspace. startup_class=instant uses a disposable emptyDir workspace on operator-selected
+        Spot-preferred or On-Demand capacity, with no EBS attachment, checkpoint, automatic S3 save, or
+        automatic restart after node loss. Scheduled jobs can recreate it and retry infrastructure failures. Use the
         provided tenant-scoped S3 gateway explicitly for any files that must survive.
         Creation returns promptly; poll get_sandbox until ready is true.
         """
@@ -3504,9 +3616,7 @@ explicitly included in your subscription.
         if not instant and selected.ebs_gib == 0 and _storage_alias(storage) != "default":
             raise PermissionError("the Free plan does not include named EBS storage")
         if not instant and selected.ebs_gib > 0 and ebs_size_gib > selected.ebs_gib:
-            raise PermissionError(
-                f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace"
-            )
+            raise PermissionError(f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace")
         internal_name = _sandbox_name(alias)
         neutral_eligible = instant and _neutral_pool_eligible(
             image=image,
@@ -3563,9 +3673,7 @@ explicitly included in your subscription.
             if neutral_eligible:
                 _release_neutral_quota(alias, quota_slot)
 
-        record = _ensure_tenant_resources(
-            provision_default_storage=not instant and selected.ebs_gib > 0
-        )
+        record = _ensure_tenant_resources(provision_default_storage=not instant and selected.ebs_gib > 0)
         if instant:
             spec = _instant_sandbox_spec(
                 record,
@@ -3594,9 +3702,7 @@ explicitly included in your subscription.
                     "gvisor-sandbox/startup-class": "durable",
                     "gvisor-sandbox/storage": "ephemeral",
                 },
-                ttl_seconds=_plan_ttl(
-                    selected, int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400"))
-                ),
+                ttl_seconds=_plan_ttl(selected, int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400"))),
             )
         else:
             environment = {**_sandbox_s3_env(alias), **_database_environment(record)}
@@ -3620,9 +3726,7 @@ explicitly included in your subscription.
                     "gvisor-sandbox/startup-class": startup_class,
                     "gvisor-sandbox/storage": _storage_alias(storage),
                 },
-                ttl_seconds=_plan_ttl(
-                    selected, int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400"))
-                ),
+                ttl_seconds=_plan_ttl(selected, int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400"))),
             )
         platform = _platform()
         handle = platform.create(internal_name, spec, start=start, wait=False)
@@ -3662,9 +3766,7 @@ explicitly included in your subscription.
         if selected.ebs_gib == 0:
             raise PermissionError("Codex sandboxes require Personal or higher persistent storage")
         if ebs_size_gib > selected.ebs_gib:
-            raise PermissionError(
-                f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace"
-            )
+            raise PermissionError(f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace")
         record = _ensure_tenant_resources()
         volume = (
             _ensure_user_storage("default", ebs_size_gib)
@@ -3693,9 +3795,7 @@ explicitly included in your subscription.
                 "gvisor-sandbox/environment": "codex",
                 "gvisor-sandbox/storage": _storage_alias(storage),
             },
-            ttl_seconds=_plan_ttl(
-                selected, int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400"))
-            ),
+            ttl_seconds=_plan_ttl(selected, int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400"))),
         )
         handle = _platform().create(internal_name, spec, start=start, wait=False)
         return _status_payload(handle.status(), alias)
@@ -3715,7 +3815,7 @@ explicitly included in your subscription.
     ) -> dict[str, Any]:
         """Create a one-GPU sandbox isolated by gVisor nvproxy.
 
-        Call list_gpu_types first, then select gpu_type by public model and memory capability. This returns promptly
+        Call list_gpu_types and list_sandbox_environments first, then select gpu_type and a GPU image alias. This returns promptly
         because GPU capacity can take several minutes to schedule when the autoscaling GPU node group starts from
         zero. Poll get_sandbox until ready is true, then use run_python to verify torch.cuda or run_command with
         nvidia-smi. Use security_profile=developer when apt-get must install system packages; it adds only the
@@ -3739,15 +3839,12 @@ explicitly included in your subscription.
         if instant and _storage_alias(storage) != "default":
             raise ValueError("named EBS storage cannot be attached to an instant GPU sandbox")
         if not instant and ebs_size_gib > selected.ebs_gib:
-            raise PermissionError(
-                f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace"
-            )
+            raise PermissionError(f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace")
 
         instant_pool = (
             instant
             and _neutral_pool_enabled()
-            and os.getenv("GVISOR_APP_INSTANT_GPU_POOL_ENABLED", "false").lower()
-            in {"1", "true", "yes"}
+            and os.getenv("GVISOR_APP_INSTANT_GPU_POOL_ENABLED", "false").lower() in {"1", "true", "yes"}
         )
         if instant and start and instant_pool and _tenant_resources_are_current(record):
             spec = _instant_gpu_sandbox_spec(
@@ -3775,9 +3872,7 @@ explicitly included in your subscription.
                     },
                 )
             try:
-                handle = platform.claim_disposable(
-                    _sandbox_name(alias), spec, tenant_neutral=True
-                )
+                handle = platform.claim_disposable(_sandbox_name(alias), spec, tenant_neutral=True)
             except Exception:
                 _release_neutral_quota(alias, quota_slot)
                 raise
@@ -3801,9 +3896,7 @@ explicitly included in your subscription.
                 labels={**spec.labels, **_billing_labels(selected, rate)},
                 ttl_seconds=_plan_ttl(selected, spec.ttl_seconds or 7200),
             )
-            handle = _platform().create(
-                _sandbox_name(alias), spec, start=start, wait=False
-            )
+            handle = _platform().create(_sandbox_name(alias), spec, start=start, wait=False)
             if instant_pool:
                 _replenish_neutral_pool(
                     _neutral_platform(),
@@ -3847,9 +3940,7 @@ explicitly included in your subscription.
                 "gvisor-sandbox/gpu-type": profile.type,
                 "gvisor-sandbox/storage": _storage_alias(storage),
             },
-            ttl_seconds=_plan_ttl(
-                selected, int(os.getenv("GVISOR_APP_GPU_SANDBOX_TTL", "7200"))
-            ),
+            ttl_seconds=_plan_ttl(selected, int(os.getenv("GVISOR_APP_GPU_SANDBOX_TTL", "7200"))),
         )
         handle = _platform().create(
             _sandbox_name(alias),
@@ -3879,8 +3970,7 @@ explicitly included in your subscription.
         if spec.ebs is not None and selected.ebs_gib == 0:
             raise PermissionError("the current plan does not include persistent EBS sandboxes")
         if (
-            platform.namespace
-            == os.getenv("GVISOR_APP_NEUTRAL_POOL_NAMESPACE", NEUTRAL_POOL_NAMESPACE_DEFAULT)
+            platform.namespace == os.getenv("GVISOR_APP_NEUTRAL_POOL_NAMESPACE", NEUTRAL_POOL_NAMESPACE_DEFAULT)
             and spec.ephemeral_workspace is not None
         ):
             current = platform.status(internal_name)
@@ -3927,9 +4017,7 @@ explicitly included in your subscription.
             if checkpoint_restore and spec.ephemeral_workspace is None
             else None
         )
-        record = _ensure_tenant_resources(
-            provision_default_storage=spec.ephemeral_workspace is None
-        )
+        record = _ensure_tenant_resources(provision_default_storage=spec.ephemeral_workspace is None)
         if spec.ebs is not None:
             _assert_storage_available(spec.ebs, exclude=internal_name)
         platform.update_env(internal_name, _sandbox_s3_env(alias))
@@ -3975,8 +4063,7 @@ explicitly included in your subscription.
         internal_name = _sandbox_name(alias)
         spec = platform.sandbox_spec(internal_name)
         if (
-            platform.namespace
-            == os.getenv("GVISOR_APP_NEUTRAL_POOL_NAMESPACE", NEUTRAL_POOL_NAMESPACE_DEFAULT)
+            platform.namespace == os.getenv("GVISOR_APP_NEUTRAL_POOL_NAMESPACE", NEUTRAL_POOL_NAMESPACE_DEFAULT)
             and spec.ephemeral_workspace is not None
         ):
             return {
@@ -4030,9 +4117,7 @@ explicitly included in your subscription.
         # that fingerprint, but it is not part of the user-facing GPU contract.
         result = status.get("result")
         if isinstance(result, dict):
-            status["result"] = {
-                key: value for key, value in result.items() if key != "gpuCompatibility"
-            }
+            status["result"] = {key: value for key, value in result.items() if key != "gpuCompatibility"}
         return {
             "request": operation["metadata"]["name"],
             "sandbox": operation["spec"]["sandbox"].removeprefix(f"u-{_tenant_id()}-"),
@@ -4049,8 +4134,8 @@ explicitly included in your subscription.
             raise ValueError("code exceeds 256 KB")
         if not 1 <= timeout_seconds <= int(os.getenv("GVISOR_APP_MAX_RUN_SECONDS", "900")):
             raise ValueError("timeout_seconds is outside the configured limit")
-        result = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run_python(
-            code, timeout_seconds=timeout_seconds
+        result = (
+            _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run_python(code, timeout_seconds=timeout_seconds)
         )
         output = result.output
         truncated = len(output) > MAX_OUTPUT_CHARS
@@ -4063,9 +4148,7 @@ explicitly included in your subscription.
         _require_scope(_write_scope())
         if not argv or len(argv) > 128 or any(len(item) > 8192 for item in argv):
             raise ValueError("argv must contain 1-128 bounded arguments")
-        result = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run(
-            argv, timeout_seconds=timeout_seconds
-        )
+        result = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run(argv, timeout_seconds=timeout_seconds)
         output = result.output
         return {
             "exit_code": result.exit_code,
@@ -4203,8 +4286,10 @@ explicitly included in your subscription.
     def get_codex_login_status(sandbox: str) -> dict[str, Any]:
         """Check whether Codex has a valid cached login without returning credentials."""
         _require_scope(_read_scope())
-        result = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run(
-            ["codex", "login", "status"], timeout_seconds=30
+        result = (
+            _sandbox_platform(sandbox)
+            .sandbox(_sandbox_name(sandbox))
+            .run(["codex", "login", "status"], timeout_seconds=30)
         )
         return {
             "authenticated": result.ok,
@@ -4261,7 +4346,12 @@ explicitly included in your subscription.
             {"key": item["Key"].removeprefix(f"{base}/"), "bytes": item["Size"], "modified": item["LastModified"]}
             for item in response.get("Contents", [])
         ]
-        return {"bucket": bucket, "prefix": base, "artifacts": artifacts, "truncated": response.get("IsTruncated", False)}
+        return {
+            "bucket": bucket,
+            "prefix": base,
+            "artifacts": artifacts,
+            "truncated": response.get("IsTruncated", False),
+        }
 
     @app.tool(title="Save workspace file to S3", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
@@ -4390,9 +4480,7 @@ explicitly included in your subscription.
         ).get("CommonPrefixes", [])
         aliases = {item["Prefix"].removeprefix(site_root).rstrip("/") for item in existing_sites}
         if site_alias not in aliases and len(aliases) >= selected.published_sites:
-            raise PermissionError(
-                f"{selected.name} permits {selected.published_sites} published site(s)"
-            )
+            raise PermissionError(f"{selected.name} permits {selected.published_sites} published site(s)")
         max_objects = int(os.getenv("GVISOR_APP_MAX_SITE_OBJECTS", "200"))
         max_bytes = int(os.getenv("GVISOR_APP_MAX_SITE_BYTES", "50000000"))
         response = client.list_objects_v2(Bucket=source_bucket, Prefix=source_base, MaxKeys=max_objects + 1)
@@ -4428,6 +4516,414 @@ explicitly included in your subscription.
             "bytes": total_bytes,
         }
 
+    def cleanup_public_routes_for_sandbox(alias: str) -> None:
+        if not public_apps_enabled():
+            return
+        store = _public_app_store()
+        for item in store.list(_tenant_id()):
+            if item.sandbox != alias:
+                continue
+            PublicAppResources.from_platform(_platform()).delete(item)
+            store.delete(_tenant_id(), item.name)
+
+    if public_apps_enabled():
+
+        def app_hostname(name: str, public_id: str) -> str:
+            suffix = os.getenv("GVISOR_APP_PUBLIC_APP_DOMAIN", "apps.vizpageai.com").strip(". ").lower()
+            if not re.fullmatch(
+                r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)+",
+                suffix,
+            ):
+                raise RuntimeError("GVISOR_APP_PUBLIC_APP_DOMAIN is invalid")
+            return f"{name}-{public_id}.{suffix}"
+
+        def remove_app_resources(item: PublicApp) -> None:
+            PublicAppResources.from_platform(_platform()).delete(item)
+
+        def wait_for_public_app_health(item: PublicApp) -> None:
+            timeout = int(os.getenv("GVISOR_APP_PUBLIC_APP_HEALTH_TIMEOUT_SECONDS", "30"))
+            if not 5 <= timeout <= 300:
+                raise RuntimeError("public app health timeout must be between 5 and 300 seconds")
+            deadline = time.monotonic() + timeout
+            url = f"http://127.0.0.1:{item.port}{item.health_path}"
+            command = (
+                "set -eu; "
+                f"url={shlex.quote(url)}; export url; "
+                "if command -v python >/dev/null 2>&1; then "
+                "python -c 'import os,urllib.request; "
+                "r=urllib.request.urlopen(os.environ[\"url\"],timeout=5); "
+                "raise SystemExit(0 if 200 <= r.status < 400 else 1)'; "
+                "elif command -v node >/dev/null 2>&1; then "
+                "node -e 'fetch(process.env.url).then(r=>process.exit(r.status>=200&&r.status<400?0:1))"
+                ".catch(()=>process.exit(1))'; "
+                "elif command -v curl >/dev/null 2>&1; then curl -fsS --max-time 5 \"$url\" >/dev/null; "
+                "elif command -v wget >/dev/null 2>&1; then wget -q -T 5 -O /dev/null \"$url\"; "
+                "else echo 'application image needs python, node, curl, or wget for health checks' >&2; exit 1; fi"
+            )
+            last_error = "health endpoint did not respond"
+            while time.monotonic() < deadline:
+                try:
+                    success_marker = f"__PUBLIC_APP_HEALTH_{secrets.token_hex(16)}__"
+                    output = _platform().sandbox(item.internal_sandbox).exec(
+                        ["sh", "-c", f"if ( {command} ); then printf %s {shlex.quote(success_marker)}; fi"],
+                        timeout_seconds=min(10, max(1, int(deadline - time.monotonic()))),
+                    )
+                    if success_marker in output:
+                        return
+                    last_error = output[-1000:] or "health endpoint returned a failure status"
+                except (RuntimeError, TimeoutError) as exc:
+                    last_error = str(exc)
+                time.sleep(0.5)
+            raise RuntimeError(f"public app failed its health check: {last_error}")
+
+        @app.tool(title="List public sandbox apps", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+        @_offload
+        def list_public_apps() -> dict[str, Any]:
+            """List temporary previews and production copies owned by the authenticated user."""
+            _require_scope(_read_scope())
+            return {"apps": [item.public() for item in _public_app_store().list(_tenant_id())]}
+
+        if previews_enabled():
+
+            @app.tool(title="Expose sandbox app", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
+            @_offload
+            def expose_sandbox_app(
+                sandbox: str,
+                port: int,
+                app_name: str,
+                health_path: str = "/",
+                expires_seconds: int = 3600,
+            ) -> dict[str, Any]:
+                """Temporarily expose one port of a running sandbox through a random public HTTPS hostname."""
+                _require_scope(_write_scope())
+                alias = _assert_owned_sandbox(sandbox)
+                name = safe_app_name(app_name)
+                selected_port = safe_public_port(port)
+                selected_health_path = safe_health_path(health_path)
+                platform = _sandbox_platform(alias)
+                status = platform.status(_sandbox_name(alias))
+                if not status.ready:
+                    raise RuntimeError("sandbox must be running and ready before it can be exposed")
+                store = _public_app_store()
+                try:
+                    existing = store.get(_tenant_id(), name)
+                except KeyError:
+                    existing = None
+                if existing is not None:
+                    if existing.kind != "preview" or existing.sandbox != alias or existing.port != selected_port:
+                        raise ValueError("app name is already used by another public app")
+                    PublicAppResources.from_platform(platform).apply(existing)
+                    wait_for_public_app_health(existing)
+                    return existing.public()
+                public_id = secrets.token_hex(8)
+                item = PublicApp(
+                    tenant_id=_tenant_id(),
+                    name=name,
+                    kind="preview",
+                    sandbox=alias,
+                    internal_sandbox=_sandbox_name(alias),
+                    namespace=platform.namespace,
+                    public_id=public_id,
+                    port=selected_port,
+                    health_path=selected_health_path,
+                    hostname=app_hostname(name, public_id),
+                    expires_at=preview_expiration(expires_seconds),
+                )
+                created = store.create(item)
+                try:
+                    PublicAppResources.from_platform(platform).apply(created)
+                    wait_for_public_app_health(created)
+                except Exception:
+                    PublicAppResources.from_platform(platform).delete(created)
+                    store.delete(_tenant_id(), name)
+                    raise
+                return created.public()
+
+            @app.tool(title="Disable sandbox app exposure", annotations=DELETE, meta=write_auth, structured_output=True)
+            @_offload
+            def disable_sandbox_app(app_name: str) -> dict[str, Any]:
+                """Remove a temporary public route without stopping or modifying the development sandbox."""
+                _require_scope(_write_scope())
+                item = _public_app_store().get(_tenant_id(), app_name)
+                if item.kind != "preview":
+                    raise ValueError("deployed applications must be removed with delete_deployed_app")
+                remove_app_resources(item)
+                _public_app_store().delete(_tenant_id(), item.name)
+                return {"name": item.name, "disabled": True, "sandbox_deleted": False}
+
+        if deployments_enabled():
+
+            @app.tool(title="Deploy sandbox app", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
+            @_offload
+            def deploy_sandbox_app(
+                source_sandbox: str,
+                app_name: str,
+                start_command: list[str],
+                port: int,
+                source_path: str = "/workspace",
+                build_command: list[str] | None = None,
+                health_path: str = "/",
+            ) -> dict[str, Any]:
+                """Copy a development workspace into a separate restricted production sandbox and expose it."""
+                _require_scope(_write_scope())
+                source_alias = _assert_owned_sandbox(source_sandbox)
+                name = safe_app_name(app_name)
+                selected_port = safe_public_port(port)
+                selected_health_path = safe_health_path(health_path)
+                selected_source_path = safe_source_path(source_path)
+                if not start_command or len(start_command) > 32:
+                    raise ValueError("start_command must contain 1-32 arguments")
+                if any(not value or len(value) > 4096 or "\x00" in value for value in start_command):
+                    raise ValueError("start_command contains an invalid argument")
+                if build_command is not None and (
+                    not build_command
+                    or len(build_command) > 32
+                    or any(not value or len(value) > 4096 or "\x00" in value for value in build_command)
+                ):
+                    raise ValueError("build_command must contain 1-32 valid arguments")
+                store = _public_app_store()
+                try:
+                    store.get(_tenant_id(), name)
+                except KeyError:
+                    pass
+                else:
+                    raise ValueError("app name is already deployed")
+
+                source_platform = _sandbox_platform(source_alias)
+                source_internal = _sandbox_name(source_alias)
+                source_status = source_platform.status(source_internal)
+                if not source_status.ready:
+                    raise RuntimeError("source sandbox must be running and ready")
+                source_spec = source_platform.sandbox_spec(source_internal)
+                if source_spec.labels.get("gvisor-sandbox/startup-class") == "instant":
+                    raise ValueError("production deployment requires a durable development sandbox")
+                if source_spec.gpu is not None:
+                    raise ValueError("GPU application deployment is not enabled in the initial public-app module")
+                source_handle = source_platform.sandbox(source_internal)
+                if build_command:
+                    build = source_handle.run(build_command, timeout_seconds=1800)
+                    if not build.ok:
+                        raise RuntimeError(f"application build failed: {build.output[-4000:]}")
+
+                maximum = int(os.getenv("GVISOR_APP_PUBLIC_APP_RELEASE_MAX_BYTES", "52428800"))
+                maximum_files = int(os.getenv("GVISOR_APP_PUBLIC_APP_RELEASE_MAX_FILES", "10000"))
+                archive_path = f"/tmp/gvisor-app-{secrets.token_hex(8)}.tar.gz"
+                excludes = (
+                    "--exclude=.git --exclude=.env --exclude=.env.* --exclude=.aws "
+                    "--exclude=.ssh --exclude=.codex/auth.json --exclude=.claude.json "
+                    "--exclude=node_modules/.cache --exclude=__pycache__"
+                )
+                package = source_handle.run(
+                    [
+                        "sh",
+                        "-c",
+                        (
+                            f"set -eu; test -d {shlex.quote(selected_source_path)}; "
+                            f"tar --one-file-system -C {shlex.quote(selected_source_path)} {excludes} "
+                            f"-czf {shlex.quote(archive_path)} .; "
+                            f"size=$(wc -c < {shlex.quote(archive_path)}); "
+                            f'[ "$size" -le {maximum} ]'
+                        ),
+                    ],
+                    timeout_seconds=1800,
+                )
+                if not package.ok:
+                    source_handle.run(["rm", "-f", archive_path], timeout_seconds=30)
+                    raise RuntimeError("application release packaging failed or exceeded the configured limit")
+                try:
+                    archive = source_handle.get_bytes(archive_path, timeout_seconds=600)
+                finally:
+                    source_handle.run(["rm", "-f", archive_path], timeout_seconds=30)
+                validate_release_archive(archive, maximum_bytes=maximum, maximum_files=maximum_files)
+                release = hashlib.sha256(archive).hexdigest()
+                release_key = f"{_user_s3_prefix()}/apps/{name}/releases/{release}.tar.gz"
+                _s3_client().put_object(
+                    Bucket=os.environ["GVISOR_APP_S3_BUCKET"],
+                    Key=release_key,
+                    Body=archive,
+                    ContentType="application/gzip",
+                    Metadata={"sha256": release, "source-sandbox": source_alias},
+                    **_put_encryption(),
+                )
+
+                public_id = secrets.token_hex(8)
+                production_alias = f"app-{public_id[:12]}"
+                production_internal = _sandbox_name(production_alias)
+                record = _tenant_record()
+                selected = _authorize_sandbox_creation(record, production_alias, instant=False, gpu=False)
+                workspace_gib = int(os.getenv("GVISOR_APP_PUBLIC_APP_WORKSPACE_GIB", "4"))
+                if not 1 <= workspace_gib <= 20:
+                    raise RuntimeError("production application workspace must be between 1 and 20 GiB")
+                memory = source_spec.resources.memory
+                memory_gib = int(memory.removesuffix("Gi")) if memory.endswith("Gi") else 2
+                encoded_start_command = base64.b64encode(f"exec {shlex.join(start_command)}".encode()).decode()
+                target_record = _ensure_tenant_resources()
+                production_spec = SandboxSpec(
+                    image=source_spec.image,
+                    security_profile=SecurityProfile.RESTRICTED,
+                    env={
+                        **_sandbox_s3_env(production_alias),
+                        **_database_environment(_ensure_tenant_resources()),
+                        "PORT": str(selected_port),
+                        "VIZPAGE_APP_NAME": name,
+                        "VIZPAGE_APP_RELEASE": release,
+                        "VIZPAGE_APP_RELEASE_PATH": f"apps/{name}/releases/{release}.tar.gz",
+                        "VIZPAGE_APP_RELEASE_SHA256": release,
+                        "VIZPAGE_APP_START_COMMAND_B64": encoded_start_command,
+                        "VIZPAGE_APP_HEALTH_PORT": str(selected_port),
+                        "VIZPAGE_APP_HEALTH_PATH": selected_health_path,
+                    },
+                    database_proxy=_database_proxy(target_record),
+                    ephemeral_workspace=EphemeralWorkspace(size_gib=workspace_gib),
+                    resources=replace(
+                        source_spec.resources,
+                        ephemeral_storage=f"{workspace_gib + 1}Gi",
+                    ),
+                    node_selector=dict(source_spec.node_selector),
+                    labels={
+                        **_sandbox_labels(),
+                        **_billing_labels(selected, hourly_rate_microusd(memory_gib=memory_gib)),
+                        "gvisor-sandbox/startup-class": "application",
+                        "gvisor-sandbox/storage": "ephemeral",
+                        "gvisor-sandbox/public-app": public_id,
+                        "gvisor-sandbox/public-app-kind": "deployment",
+                        "gvisor-sandbox/public-app-replicas": "1",
+                    },
+                    ttl_seconds=_plan_ttl(selected, int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400"))),
+                )
+                platform = _platform()
+                created_sandbox = False
+                created_record = False
+                item = PublicApp(
+                    tenant_id=_tenant_id(),
+                    name=name,
+                    kind="deployment",
+                    sandbox=production_alias,
+                    internal_sandbox=production_internal,
+                    namespace=platform.namespace,
+                    public_id=public_id,
+                    port=selected_port,
+                    health_path=selected_health_path,
+                    hostname=app_hostname(name, public_id),
+                    source_sandbox=source_alias,
+                    release_key=release_key,
+                    start_command=list(start_command),
+                    storage=None,
+                    replicas=1,
+                )
+                try:
+                    platform.create_replicated(
+                        production_internal,
+                        production_spec,
+                        replicas=1,
+                        wait=True,
+                        timeout_seconds=600,
+                    )
+                    created_sandbox = True
+                    stored = store.create(item)
+                    created_record = True
+                    PublicAppResources.from_platform(platform).apply(stored)
+                    wait_for_public_app_health(stored)
+                    return stored.public()
+                except Exception:
+                    if created_record:
+                        remove_app_resources(item)
+                        store.delete(_tenant_id(), name)
+                    if created_sandbox:
+                        platform.delete(production_internal, delete_storage=False)
+                    raise
+
+            if scaling_enabled():
+
+                @app.tool(
+                    title="Scale deployed app",
+                    annotations=OPEN_WORLD_WRITE,
+                    meta=write_auth,
+                    structured_output=True,
+                )
+                @_offload
+                def scale_deployed_app(app_name: str, replicas: int) -> dict[str, Any]:
+                    """Set the number of identical EBS-free production replicas serving an application."""
+                    _require_scope(_write_scope())
+                    item = _public_app_store().get(_tenant_id(), app_name)
+                    if item.kind != "deployment":
+                        raise ValueError("temporary sandbox previews cannot be scaled")
+                    maximum = int(os.getenv("GVISOR_APP_PUBLIC_APP_MAX_REPLICAS", "10"))
+                    if not 1 <= maximum <= 20:
+                        raise RuntimeError("public application replica limit must be between 1 and 20")
+                    desired = int(replicas)
+                    if not 1 <= desired <= maximum:
+                        raise ValueError(f"replicas must be between 1 and {maximum}")
+
+                    record = _tenant_record()
+                    selected = _effective_plan(record)
+                    if billing_enabled():
+                        _billing_store().require_credit(record)
+                    other_replicas = sum(
+                        max(0, public_app.replicas - 1)
+                        for public_app in _public_app_store().list(_tenant_id())
+                        if public_app.kind == "deployment" and public_app.name != item.name
+                    )
+                    active_slots = _active_sandbox_count(exclude_alias=item.sandbox) + other_replicas
+                    if active_slots + desired > selected.concurrent_sandboxes:
+                        raise PermissionError(
+                            f"{selected.name} permits {selected.concurrent_sandboxes} concurrent compute replicas"
+                        )
+
+                    store = _public_app_store()
+                    updated = store.update_replicas(
+                        _tenant_id(),
+                        item.name,
+                        desired,
+                        expected_replicas=item.replicas,
+                    )
+                    platform = _platform()
+                    try:
+                        platform.scale_replicated(item.internal_sandbox, desired, wait=True, timeout_seconds=600)
+                    except Exception:
+                        try:
+                            store.update_replicas(
+                                _tenant_id(),
+                                item.name,
+                                item.replicas,
+                                expected_replicas=desired,
+                            )
+                        except Exception:
+                            LOGGER.exception("failed to roll back application desired replica count")
+                        raise
+                    return updated.public()
+
+            @app.tool(title="Delete deployed app", annotations=DELETE, meta=write_auth, structured_output=True)
+            @_offload
+            def delete_deployed_app(app_name: str) -> dict[str, Any]:
+                """Delete a production copy and its private route without modifying the development sandbox."""
+                _require_scope(_write_scope())
+                item = _public_app_store().get(_tenant_id(), app_name)
+                if item.kind != "deployment":
+                    raise ValueError("temporary previews must be removed with disable_sandbox_app")
+                remove_app_resources(item)
+                platform = _platform()
+                platform.delete(item.internal_sandbox, delete_storage=False)
+                persistent_volume_deleted = False
+                if item.storage:
+                    try:
+                        volume = _existing_user_storage(item.storage)
+                        platform._core_api().delete_namespaced_persistent_volume_claim(
+                            volume.pvc_name, platform.namespace
+                        )
+                        persistent_volume_deleted = True
+                    except Exception as exc:
+                        if getattr(exc, "status", None) != 404:
+                            raise
+                _public_app_store().delete(_tenant_id(), item.name)
+                return {
+                    "name": item.name,
+                    "deleted": True,
+                    "development_sandbox_deleted": False,
+                    "release_retained": True,
+                    "persistent_volume_deleted": persistent_volume_deleted,
+                }
+
     @app.tool(title="Delete sandbox", annotations=DELETE, meta=write_auth, structured_output=True)
     @_offload
     def delete_sandbox(sandbox: str) -> dict[str, Any]:
@@ -4437,10 +4933,9 @@ explicitly included in your subscription.
         platform = _sandbox_platform(alias)
         internal_name = _sandbox_name(alias)
         spec = platform.sandbox_spec(internal_name)
+        cleanup_public_routes_for_sandbox(alias)
         platform.delete(internal_name, delete_storage=False)
-        if platform.namespace == os.getenv(
-            "GVISOR_APP_NEUTRAL_POOL_NAMESPACE", NEUTRAL_POOL_NAMESPACE_DEFAULT
-        ):
+        if platform.namespace == os.getenv("GVISOR_APP_NEUTRAL_POOL_NAMESPACE", NEUTRAL_POOL_NAMESPACE_DEFAULT):
             _release_neutral_quota(alias, spec.labels.get("gvisor-sandbox/quota-slot"))
         return {"sandbox": alias, "compute_deleted": True, "storage_deleted": False}
 
@@ -4459,10 +4954,9 @@ explicitly included in your subscription.
         platform = _sandbox_platform(alias)
         internal_name = _sandbox_name(alias)
         spec = platform.sandbox_spec(internal_name)
+        cleanup_public_routes_for_sandbox(alias)
         platform.delete(internal_name, delete_storage=False)
-        if platform.namespace == os.getenv(
-            "GVISOR_APP_NEUTRAL_POOL_NAMESPACE", NEUTRAL_POOL_NAMESPACE_DEFAULT
-        ):
+        if platform.namespace == os.getenv("GVISOR_APP_NEUTRAL_POOL_NAMESPACE", NEUTRAL_POOL_NAMESPACE_DEFAULT):
             _release_neutral_quota(alias, spec.labels.get("gvisor-sandbox/quota-slot"))
         return {
             "sandbox": alias,
@@ -4481,6 +4975,31 @@ explicitly included in your subscription.
 def main() -> None:
     app = create_app()
     _start_billing_meter()
+    if previews_enabled():
+
+        def reap_public_app_previews() -> None:
+            interval = max(
+                30, int(os.getenv("GVISOR_APP_PUBLIC_APP_REAPER_SECONDS", "60"))
+            )
+            while True:
+                time.sleep(interval)
+                try:
+                    store = _public_app_store()
+                    now = int(time.time())
+                    for item in store.expired(now):
+                        if not store.claim_expired(item, now):
+                            continue
+                        platform = SandboxPlatform(namespace=item.namespace)
+                        PublicAppResources.from_platform(platform).delete(item)
+                        store.delete(item.tenant_id, item.name)
+                except Exception:
+                    LOGGER.exception("public app preview reaper failed")
+
+        threading.Thread(
+            target=reap_public_app_previews,
+            name="public-app-preview-reaper",
+            daemon=True,
+        ).start()
     if os.getenv("GVISOR_APP_AUTOMATION_WORKER_ENABLED", "false").lower() == "true":
         from .automation_worker import main as automation_worker_main
 

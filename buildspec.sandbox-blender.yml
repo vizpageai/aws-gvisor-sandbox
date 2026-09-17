@@ -1,0 +1,13 @@
+version: 0.2
+
+phases:
+  pre_build:
+    commands:
+      - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "${IMAGE_URI%%/*}"
+  build:
+    commands:
+      - docker pull --platform linux/amd64 "$SOURCE_IMAGE"
+      - docker tag "$SOURCE_IMAGE" "$IMAGE_URI"
+  post_build:
+    commands:
+      - docker push "$IMAGE_URI"

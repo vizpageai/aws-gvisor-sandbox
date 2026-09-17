@@ -55,6 +55,7 @@ six==1.17.0
 sse-starlette==3.4.11
 starlette==1.6.0
 stripe==14.4.1
+tzdata==2025.2
 typer==0.27.2
 typing-extensions==4.16.0
 typing-inspection==0.4.4

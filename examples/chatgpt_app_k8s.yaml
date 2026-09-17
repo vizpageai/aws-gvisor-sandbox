@@ -67,7 +67,7 @@ rules:
   resources: ["jobs"]
   verbs: ["create", "get", "list", "watch", "delete"]
 - apiGroups: ["networking.k8s.io"]
-  resources: ["networkpolicies"]
+  resources: ["networkpolicies", "ingresses"]
   verbs: ["create", "get", "list", "patch", "delete"]
 - apiGroups: ["policy"]
   resources: ["poddisruptionbudgets"]
@@ -508,7 +508,7 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:1ec4260641a82ee715cb5be937f5ff9eab7376e887bfbfe2911b6662cd1e7ec3
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:7dc404f673f252fb6fcc11dc6c67dda12c633ce8519d69b05d744545d038c483
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
@@ -595,6 +595,18 @@ spec:
           value: gvisor-sandbox-automations
         - name: GVISOR_APP_AUTOMATION_WORKER_ENABLED
           value: "true"
+        # Instant CPU and fractional-GPU sandboxes use the mixed Karpenter
+        # pools. Karpenter prefers Spot and falls back to On-Demand when Spot
+        # has no suitable capacity. Set false to force all instant workloads
+        # onto On-Demand without changing any user-facing API.
+        - name: GVISOR_APP_INSTANT_SPOT_ENABLED
+          value: "true"
+        - name: GVISOR_APP_MAX_JOB_ATTEMPTS
+          value: "5"
+        - name: GVISOR_APP_MAX_JOB_RETRY_BACKOFF_SECONDS
+          value: "300"
+        - name: GVISOR_APP_MAX_RETAINED_JOBS_PER_TENANT
+          value: "100"
         - name: GVISOR_APP_DISTRIBUTED_GUARD_ENABLED
           value: "true"
         - name: GVISOR_APP_READ_REQUESTS_PER_MINUTE
@@ -653,6 +665,38 @@ spec:
           value: gvisor-chatgpt-sites-045064753427-us-east-1
         - name: GVISOR_APP_CLOUDFRONT_DOMAIN
           value: dqr8e5esvkyjm.cloudfront.net
+        # Optional public-app module. All switches default off so sandbox
+        # behavior is unchanged until an operator enables the feature.
+        - name: GVISOR_APP_PUBLIC_APPS_ENABLED
+          value: "false"
+        - name: GVISOR_APP_PUBLIC_APP_PREVIEWS_ENABLED
+          value: "false"
+        - name: GVISOR_APP_PUBLIC_APP_DEPLOYMENTS_ENABLED
+          value: "false"
+        - name: GVISOR_APP_PUBLIC_APP_SCALING_ENABLED
+          value: "false"
+        - name: GVISOR_APP_PUBLIC_APP_DOMAIN
+          value: apps.vizpageai.com
+        - name: GVISOR_APP_PUBLIC_APP_ALB_GROUP
+          value: gvisor-public
+        - name: GVISOR_APP_PUBLIC_APP_INGRESS_CIDRS
+          value: 10.42.0.0/16
+        - name: GVISOR_APP_PUBLIC_APP_MAX_PER_TENANT
+          value: "3"
+        - name: GVISOR_APP_PUBLIC_APP_MAX_REPLICAS
+          value: "10"
+        - name: GVISOR_APP_PUBLIC_APP_WORKSPACE_GIB
+          value: "4"
+        - name: GVISOR_APP_PUBLIC_APP_PREVIEW_MAX_SECONDS
+          value: "86400"
+        - name: GVISOR_APP_PUBLIC_APP_REAPER_SECONDS
+          value: "60"
+        - name: GVISOR_APP_PUBLIC_APP_HEALTH_TIMEOUT_SECONDS
+          value: "30"
+        - name: GVISOR_APP_PUBLIC_APP_RELEASE_MAX_BYTES
+          value: "52428800"
+        - name: GVISOR_APP_PUBLIC_APP_RELEASE_MAX_FILES
+          value: "10000"
         - name: GVISOR_APP_STORAGE_SIGNING_SECRET
           valueFrom:
             secretKeyRef:
@@ -669,7 +713,7 @@ spec:
         - name: GVISOR_APP_STORAGE_RECONCILE_TIMEOUT_SECONDS
           value: "20"
         - name: GVISOR_APP_ALLOWED_IMAGES
-          value: docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65,docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03,docker.io/library/gcc@sha256:3ae15afe768b06d0c0fe088d822ba5f8045c26630bdacc8d8e7713cf5d8e7289,docker.io/library/rust@sha256:f75071363e7f4771769d4cf81b1b7b290e607f4d4459e8731f6abdcee9982dc8
+          value: docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65,docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03,docker.io/library/gcc@sha256:3ae15afe768b06d0c0fe088d822ba5f8045c26630bdacc8d8e7713cf5d8e7289,docker.io/library/rust@sha256:f75071363e7f4771769d4cf81b1b7b290e607f4d4459e8731f6abdcee9982dc8,045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:018a6758e3a03ab83d34046c336c1c07c9f524b7009f8f2c4879c83ba6d56ef1
         - name: GVISOR_APP_CODEX_IMAGE
           value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:ca7ee2bcd059fbeac67d706502611a1a1754f5668973b2b2e0f6e3a04bb1350f
         - name: GVISOR_APP_ALLOWED_CODEX_IMAGES
@@ -683,7 +727,7 @@ spec:
         - name: GVISOR_APP_DEFAULT_GPU_TYPE
           value: t4-16gb
         - name: GVISOR_APP_ALLOWED_GPU_IMAGES
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:c0002fce939def52def3d00a8bf9c3e9cd0d26f1ae89b215db64c50123b5dd2c
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:c0002fce939def52def3d00a8bf9c3e9cd0d26f1ae89b215db64c50123b5dd2c,045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:018a6758e3a03ab83d34046c336c1c07c9f524b7009f8f2c4879c83ba6d56ef1
         - name: GVISOR_APP_GPU_SANDBOX_TTL
           value: "7200"
         # Maintain one fully initialized, tenant-neutral G6f Pod. The backing
@@ -706,7 +750,7 @@ spec:
         - name: GVISOR_APP_CHECKPOINT_RESTORE
           value: "true"
         - name: GVISOR_APP_CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:dc17fcf8cc43e9676a1f013c976ce87237abbdd56b274341549043ca0534285d
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:7dc404f673f252fb6fcc11dc6c67dda12c633ce8519d69b05d744545d038c483
         - name: GVISOR_APP_MAX_INSTANT_WORKSPACE_GIB
           value: "20"
         # Common disposable CPU profiles claim one-time-use, tenant-neutral

@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import croniter  # type: ignore[import-untyped]
 
-AutomationKind = Literal["SandboxSchedule", "SandboxController"]
+AutomationKind = Literal["SandboxSchedule", "SandboxController", "SandboxJob"]
 Action = Literal["exec", "start", "stop"]
 StartupPolicy = Literal["require-running", "start-if-stopped"]
 ShutdownPolicy = Literal["leave-running", "stop-after-run"]
@@ -138,6 +138,9 @@ class Automation:
     startup_policy: StartupPolicy
     shutdown_policy: ShutdownPolicy
     startup_timeout_seconds: int
+    max_attempts: int
+    retry_backoff_seconds: int
+    job_status: str | None
     next_run: int
     version: int
 
@@ -154,6 +157,8 @@ class Automation:
             },
             "status": {"nextRunAt": datetime.fromtimestamp(self.next_run, timezone.utc).isoformat()},
         }
+        if self.kind == "SandboxJob":
+            result["status"]["phase"] = self.job_status or "queued"
         if self.command:
             result["spec"]["command"] = self.command
         if self.kind == "SandboxSchedule":
@@ -164,26 +169,43 @@ class Automation:
                     "startupPolicy": self.startup_policy,
                     "shutdownPolicy": self.shutdown_policy,
                     "startupTimeoutSeconds": self.startup_timeout_seconds,
+                    "maxAttempts": self.max_attempts,
+                    "retryBackoffSeconds": self.retry_backoff_seconds,
                 }
             )
-        else:
+        elif self.kind == "SandboxController":
             result["spec"]["reconcileEverySeconds"] = self.interval_seconds
+        else:
+            result["spec"].update(
+                {
+                    "startupPolicy": self.startup_policy,
+                    "shutdownPolicy": self.shutdown_policy,
+                    "startupTimeoutSeconds": self.startup_timeout_seconds,
+                    "maxAttempts": self.max_attempts,
+                    "retryBackoffSeconds": self.retry_backoff_seconds,
+                }
+            )
         return result
 
 
 class ControlPlaneStore:
     """Tenant-keyed desired state with a sharded due-time index and conditional leases."""
 
-    def __init__(self, table: Any) -> None:
+    def __init__(self, table: Any, transaction_client: Any | None = None) -> None:
         self.table = table
+        # DynamoDB resources install a high-level serializer on their attached
+        # client. Re-serializing TransactWriteItems values turns numeric
+        # expression operands into maps and breaks quota arithmetic.
+        self.transaction_client = transaction_client or table.meta.client
 
     @classmethod
     def from_environment(cls) -> ControlPlaneStore:
         import boto3
 
         name = os.environ["GVISOR_APP_AUTOMATION_TABLE"]
-        table = boto3.resource("dynamodb", region_name=os.getenv("AWS_REGION", "us-east-1")).Table(name)
-        return cls(table)
+        region = os.getenv("AWS_REGION", "us-east-1")
+        table = boto3.resource("dynamodb", region_name=region).Table(name)
+        return cls(table, boto3.client("dynamodb", region_name=region))
 
     def put(
         self,
@@ -193,10 +215,11 @@ class ControlPlaneStore:
         max_count: int | None = None,
     ) -> Automation:
         now = datetime.now(timezone.utc).isoformat()
+        job = automation.kind == "SandboxJob"
         item = {
             "tenant_id": automation.tenant_id,
-            "resource_key": f"AUTOMATION#{automation.name}",
-            "resource_type": "automation",
+            "resource_key": f"{'JOB' if job else 'AUTOMATION'}#{automation.name}",
+            "resource_type": "job" if job else "automation",
             "name": automation.name,
             "kind": automation.kind,
             "sandbox": automation.sandbox,
@@ -210,12 +233,17 @@ class ControlPlaneStore:
             "startup_policy": automation.startup_policy,
             "shutdown_policy": automation.shutdown_policy,
             "startup_timeout_seconds": automation.startup_timeout_seconds,
+            "max_attempts": automation.max_attempts,
+            "retry_backoff_seconds": automation.retry_backoff_seconds,
             "next_run": automation.next_run,
             "dispatch_partition": dispatch_partition(automation.tenant_id),
             "version": automation.version,
             "created_at": now,
             "updated_at": now,
         }
+        if job:
+            item["job_status"] = "queued"
+            item["expires_at"] = int(time.time()) + int(os.getenv("GVISOR_APP_JOB_RETENTION_SECONDS", "2592000"))
         if max_count is not None:
             self._transact_create(item, max_count)
         else:
@@ -232,7 +260,7 @@ class ControlPlaneStore:
         serializer = TypeSerializer()
         encode = lambda value: serializer.serialize(value)  # noqa: E731
         try:
-            self.table.meta.client.transact_write_items(
+            self.transaction_client.transact_write_items(
                 TransactItems=[
                     {
                         "Update": {
@@ -312,7 +340,7 @@ class ControlPlaneStore:
 
         serializer = TypeSerializer()
         encode = lambda value: serializer.serialize(value)  # noqa: E731
-        self.table.meta.client.transact_write_items(
+        self.transaction_client.transact_write_items(
             TransactItems=[
                 {
                     "Delete": {
@@ -342,12 +370,13 @@ class ControlPlaneStore:
             response = self.table.query(
                 IndexName="due-index",
                 KeyConditionExpression="dispatch_partition = :partition AND next_run <= :now",
-                FilterExpression="enabled = :enabled AND resource_type = :type",
+                FilterExpression="enabled = :enabled AND (resource_type = :automation OR resource_type = :job)",
                 ExpressionAttributeValues={
                     ":partition": f"due-{shard:02d}",
                     ":now": now,
                     ":enabled": True,
-                    ":type": "automation",
+                    ":automation": "automation",
+                    ":job": "job",
                 },
                 Limit=max(1, limit - len(items)),
             )
@@ -360,33 +389,98 @@ class ControlPlaneStore:
         from botocore.exceptions import ClientError
 
         run_id = secrets.token_hex(12)
+        is_job = item.get("resource_type") == "job"
+        update_expression = (
+            "SET lease_owner=:worker, lease_expires=:lease, last_run_id=:run, "
+            "next_run=:next, updated_at=:updated"
+        )
+        values: dict[str, Any] = {
+            ":worker": worker,
+            ":lease": now + lease_seconds,
+            ":run": run_id,
+            ":next": now + lease_seconds if is_job else self._next(self._automation(item), now),
+            ":updated": datetime.now(timezone.utc).isoformat(),
+            ":enabled": True,
+            ":expected": item["next_run"],
+            ":now": now,
+        }
+        if is_job:
+            update_expression += ", job_status=:running"
+            values[":running"] = "running"
         try:
             self.table.update_item(
                 Key={"tenant_id": item["tenant_id"], "resource_key": item["resource_key"]},
-                UpdateExpression=(
-                    "SET lease_owner=:worker, lease_expires=:lease, last_run_id=:run, "
-                    "next_run=:next, updated_at=:updated"
-                ),
+                UpdateExpression=update_expression,
                 ConditionExpression=(
                     "enabled=:enabled AND next_run=:expected AND "
                     "(attribute_not_exists(lease_expires) OR lease_expires < :now)"
                 ),
-                ExpressionAttributeValues={
-                    ":worker": worker,
-                    ":lease": now + lease_seconds,
-                    ":run": run_id,
-                    ":next": self._next(self._automation(item), now),
-                    ":updated": datetime.now(timezone.utc).isoformat(),
-                    ":enabled": True,
-                    ":expected": item["next_run"],
-                    ":now": now,
-                },
+                ExpressionAttributeValues=values,
             )
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
                 return None
             raise
         return {**item, "run_id": run_id, "lease_owner": worker}
+
+    def finish_job(self, item: dict[str, Any], status: str) -> None:
+        """Remove a terminal one-shot job from dispatch while retaining audit state."""
+
+        self.table.update_item(
+            Key={"tenant_id": item["tenant_id"], "resource_key": item["resource_key"]},
+            UpdateExpression=(
+                "SET enabled=:disabled, job_status=:status, updated_at=:updated "
+                "REMOVE dispatch_partition"
+            ),
+            ConditionExpression="lease_owner=:worker AND last_run_id=:run",
+            ExpressionAttributeValues={
+                ":disabled": False,
+                ":status": status,
+                ":updated": datetime.now(timezone.utc).isoformat(),
+                ":worker": item["lease_owner"],
+                ":run": item["run_id"],
+            },
+        )
+
+    def get_job(self, tenant_id: str, name: str) -> Automation:
+        item = self.table.get_item(
+            Key={"tenant_id": tenant_id, "resource_key": f"JOB#{safe_name(name)}"},
+            ConsistentRead=True,
+        ).get("Item")
+        if not item:
+            raise KeyError(f"job {name!r} does not exist")
+        return self._automation(item)
+
+    def list_jobs(self, tenant_id: str) -> builtins.list[Automation]:
+        response = self.table.query(
+            KeyConditionExpression="tenant_id = :tenant AND begins_with(resource_key, :prefix)",
+            ExpressionAttributeValues={":tenant": tenant_id, ":prefix": "JOB#"},
+            ScanIndexForward=False,
+            Limit=100,
+        )
+        return [self._automation(item) for item in response.get("Items", [])]
+
+    def cancel_job(self, tenant_id: str, name: str) -> None:
+        self.table.update_item(
+            Key={"tenant_id": tenant_id, "resource_key": f"JOB#{safe_name(name)}"},
+            UpdateExpression=(
+                "SET enabled=:disabled, job_status=:status, updated_at=:updated "
+                "REMOVE dispatch_partition"
+            ),
+            ConditionExpression="attribute_exists(resource_key) AND attribute_not_exists(lease_owner)",
+            ExpressionAttributeValues={
+                ":disabled": False,
+                ":status": "canceled",
+                ":updated": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+
+    def delete_job(self, tenant_id: str, name: str) -> None:
+        self.table.delete_item(
+            Key={"tenant_id": tenant_id, "resource_key": f"JOB#{safe_name(name)}"},
+            ConditionExpression="enabled=:disabled AND attribute_not_exists(lease_owner)",
+            ExpressionAttributeValues={":disabled": False},
+        )
 
     def release_claim(self, item: dict[str, Any]) -> None:
         """Release a completed generation; a crashed worker instead relies on the bounded lease."""
@@ -534,6 +628,12 @@ class ControlPlaneStore:
             startup_policy=str(item.get("startup_policy") or "require-running"),  # type: ignore[arg-type]
             shutdown_policy=str(item.get("shutdown_policy") or "leave-running"),  # type: ignore[arg-type]
             startup_timeout_seconds=int(item.get("startup_timeout_seconds") or 600),
+            max_attempts=int(
+                item.get("max_attempts")
+                or (3 if item.get("kind") == "SandboxSchedule" and item.get("action") == "exec" else 1)
+            ),
+            retry_backoff_seconds=int(item.get("retry_backoff_seconds") or 5),
+            job_status=str(item.get("job_status") or "") or None,
             next_run=int(item["next_run"]),
             version=int(item.get("version") or 1),
         )
@@ -544,6 +644,7 @@ class ControlPlaneStore:
             "run_id", "automation", "sandbox", "status", "cancel_requested", "created_at", "updated_at",
             "started_at", "finished_at", "exit_code", "output", "error",
             "sandbox_started", "sandbox_stopped",
+            "attempt", "max_attempts", "retry_in_seconds", "attempt_errors",
         }
         return {
             key: int(item[key]) if isinstance(item[key], Decimal) else item[key]
@@ -567,6 +668,8 @@ def build_automation(
     startup_policy: StartupPolicy = "require-running",
     shutdown_policy: ShutdownPolicy = "leave-running",
     startup_timeout_seconds: int = 600,
+    max_attempts: int = 1,
+    retry_backoff_seconds: int = 5,
 ) -> Automation:
     name = safe_name(name)
     sandbox = safe_name(sandbox, "sandbox")
@@ -587,12 +690,22 @@ def build_automation(
         raise ValueError(
             f"startupTimeoutSeconds must be between 30 and {maximum_startup}"
         )
+    maximum_attempts = int(os.getenv("GVISOR_APP_MAX_JOB_ATTEMPTS", "5"))
+    if not 1 <= max_attempts <= maximum_attempts:
+        raise ValueError(f"maxAttempts must be between 1 and {maximum_attempts}")
+    maximum_backoff = int(os.getenv("GVISOR_APP_MAX_JOB_RETRY_BACKOFF_SECONDS", "300"))
+    if not 1 <= retry_backoff_seconds <= maximum_backoff:
+        raise ValueError(f"retryBackoffSeconds must be between 1 and {maximum_backoff}")
+    if (max_attempts != 1 or retry_backoff_seconds != 5) and (
+        kind not in {"SandboxSchedule", "SandboxJob"} or action != "exec"
+    ):
+        raise ValueError("retry policy is only valid for SandboxSchedule or SandboxJob exec actions")
     now = int(time.time())
     if kind == "SandboxSchedule":
         if interval_seconds is not None:
             raise ValueError("reconcileEverySeconds is only valid for SandboxController")
         next_run = next_cron_time(schedule or "", timezone_name, now)
-    else:
+    elif kind == "SandboxController":
         if startup_policy != "require-running" or shutdown_policy != "leave-running":
             raise ValueError("lifecycle policies are only valid for SandboxSchedule")
         if schedule is not None:
@@ -601,6 +714,14 @@ def build_automation(
         maximum = int(os.getenv("GVISOR_APP_MAX_RECONCILE_SECONDS", "3600"))
         if interval_seconds is None or not minimum <= interval_seconds <= maximum:
             raise ValueError(f"reconcileEverySeconds must be between {minimum} and {maximum}")
+        next_run = now
+    else:
+        if action != "exec":
+            raise ValueError("SandboxJob supports only the exec action")
+        if schedule is not None or interval_seconds is not None:
+            raise ValueError("SandboxJob starts immediately and does not accept a schedule")
+        if startup_policy != "start-if-stopped" or shutdown_policy != "stop-after-run":
+            raise ValueError("SandboxJob requires start-if-stopped and stop-after-run")
         next_run = now
     return Automation(
         tenant_id=tenant_id,
@@ -617,6 +738,9 @@ def build_automation(
         startup_policy=startup_policy,
         shutdown_policy=shutdown_policy,
         startup_timeout_seconds=startup_timeout_seconds,
+        max_attempts=max_attempts,
+        retry_backoff_seconds=retry_backoff_seconds,
+        job_status="queued" if kind == "SandboxJob" else None,
         next_run=next_run,
         version=1,
     )

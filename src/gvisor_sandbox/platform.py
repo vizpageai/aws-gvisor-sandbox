@@ -54,15 +54,19 @@ CUDA_CHECKPOINT_CONFIG_MAP = "gvisor-cuda-checkpoint-707fa7f54136"
 CPU_FEATURES_ANNOTATION = "dev.gvisor.internal.cpufeatures"
 PRESERVE_EXEC_PROCESSES_ANNOTATION = "dev.gvisor.internal.restore.preserve-exec-processes"
 PROCESS_SUPERVISOR_ANNOTATION = "sandbox.platform/process-supervisor"
-PROCESS_SUPERVISOR_VERSION = "v1"
+PROCESS_SUPERVISOR_DIGEST_ANNOTATION = "sandbox.platform/process-supervisor-sha256"
+# Published supervisor versions are immutable because runsc validates the
+# container command byte-for-byte during checkpoint restore.
+PROCESS_SUPERVISOR_VERSION = "v2"
 PROCESS_SUPERVISOR_ROOT = "/tmp/.gvisor-process-supervisor"
+PUBLIC_APP_REPLICAS_LABEL = "gvisor-sandbox/public-app-replicas"
 WARM_POOL_LABEL = "sandbox.platform/warm-pool"
 WARM_POOL_KEY_LABEL = "sandbox.platform/warm-key"
 NEUTRAL_POOL_LABEL = "sandbox.platform/neutral-pool"
 CLAIMED_LABEL = "sandbox.platform/claimed"
 WARM_CACHE_LABEL = "gvisor-warm-cache"
 WARM_CACHE_NAMESPACE = "gvisor-warm-system"
-PROCESS_SUPERVISOR_SCRIPT = f"""
+PROCESS_SUPERVISOR_V1_SCRIPT = f"""
 set -eu
 root={PROCESS_SUPERVISOR_ROOT}
 requests="$root/requests"
@@ -103,17 +107,147 @@ while :; do
   ) &
 done
 """.strip()
+PROCESS_SUPERVISOR_V2_SCRIPT = f"""
+set -eu
+root={PROCESS_SUPERVISOR_ROOT}
+requests="$root/requests"
+queue="$root/queue"
+session_env="$root/session-env"
+umask 077
+mkdir -p "$requests"
+rm -f "$queue"
+mkfifo "$queue"
+trap 'exit 0' TERM INT
+case "${{SANDBOX_WARM_POOL_IDLE_SECONDS:-0}}" in
+  ''|*[!0-9]*) exit 64 ;;
+  0) ;;
+  *)
+    (sleep "$SANDBOX_WARM_POOL_IDLE_SECONDS"; [ -f "$root/activated" ] || kill "$$") &
+    ;;
+esac
+case "${{VIZPAGE_APP_START_COMMAND_B64:-}}" in
+  '') ;;
+  *)
+    (
+      workspace="${{SANDBOX_WORKSPACE:-/workspace}}"
+      marker="$workspace/.vizpage-release-${{VIZPAGE_APP_RELEASE:-missing}}.ready"
+      if [ -n "${{VIZPAGE_APP_RELEASE_PATH:-}}" ] && [ ! -f "$marker" ]; then
+        archive="$root/app-release.tar.gz"
+        url="${{SANDBOX_STORAGE_ENDPOINT%/}}/$VIZPAGE_APP_RELEASE_PATH"
+        export archive url
+        until (
+          rm -f "$archive"
+          if command -v python >/dev/null 2>&1; then
+            python -c 'import os,shutil,urllib.request; r=urllib.request.Request(os.environ["url"],headers={{"Authorization":"Bearer "+os.environ["SANDBOX_STORAGE_TOKEN"]}}); f=urllib.request.urlopen(r,timeout=300); o=open(os.environ["archive"],"wb"); shutil.copyfileobj(f,o); o.close(); f.close()'
+            python -c 'import hashlib,os,sys; p=os.environ["archive"]; expected=os.environ["VIZPAGE_APP_RELEASE_SHA256"]; actual=hashlib.sha256(open(p,"rb").read()).hexdigest(); sys.exit(0 if actual == expected else 1)'
+          elif command -v node >/dev/null 2>&1; then
+            node -e 'const fs=require("fs"),crypto=require("crypto"); fetch(process.env.url,{{headers:{{authorization:"Bearer "+process.env.SANDBOX_STORAGE_TOKEN}}}}).then(async r=>{{if(!r.ok)throw Error(`HTTP ${{r.status}}`); const b=Buffer.from(await r.arrayBuffer()); if(crypto.createHash("sha256").update(b).digest("hex")!==process.env.VIZPAGE_APP_RELEASE_SHA256)throw Error("release digest mismatch"); fs.writeFileSync(process.env.archive,b)}}).catch(e=>{{console.error(e);process.exit(1)}})'
+          else
+            echo 'production image needs python or node for secure release download' >&2
+            exit 1
+          fi
+        ); do
+          echo 'application release download failed; retrying' >&2
+          sleep 2
+        done
+        tar -xzf "$archive" -C "$workspace"
+        rm -f "$archive"
+        touch "$marker"
+      fi
+      while [ ! -f "$marker" ]; do sleep 0.1; done
+      printf '%s' "$VIZPAGE_APP_START_COMMAND_B64" | base64 -d > "$root/app-start"
+      chmod 0700 "$root/app-start"
+      while [ -f "$marker" ]; do
+        (
+          cd "${{SANDBOX_WORKSPACE:-/workspace}}"
+          sh "$root/app-start"
+        ) >> "${{SANDBOX_WORKSPACE:-/workspace}}/.vizpage-app.log" 2>&1 &
+        app_pid=$!
+        printf '%s\n' "$app_pid" > "${{SANDBOX_WORKSPACE:-/workspace}}/.vizpage-app.pid"
+        wait "$app_pid" || true
+        [ -f "$marker" ] && sleep 2
+      done
+    ) &
+    ;;
+esac
+while :; do
+  request_id=''
+  IFS= read -r request_id < "$queue" || continue
+  case "$request_id" in
+    ''|*[!a-f0-9]*) continue ;;
+  esac
+  request="$requests/$request_id"
+  [ -f "$request/command" ] || continue
+  (
+    set +e
+    if [ -f "$session_env" ]; then
+      set -a
+      . "$session_env"
+      set +a
+    fi
+    sh "$request/command" > "$request/output.pending" 2>&1
+    code=$?
+    mv "$request/output.pending" "$request/output"
+    printf '%s\n' "$code" > "$request/status.pending"
+    mv "$request/status.pending" "$request/status"
+  ) &
+done
+""".strip()
+PROCESS_SUPERVISOR_SCRIPTS = {
+    "v1": PROCESS_SUPERVISOR_V1_SCRIPT,
+    "v2": PROCESS_SUPERVISOR_V2_SCRIPT,
+}
+PROCESS_SUPERVISOR_SCRIPT = PROCESS_SUPERVISOR_SCRIPTS[PROCESS_SUPERVISOR_VERSION]
+PROCESS_SUPERVISOR_SHA256 = hashlib.sha256(PROCESS_SUPERVISOR_SCRIPT.encode()).hexdigest()
 # Common x86-64-v2/AVX2 features across the allowed current-generation AWS
 # CPU and GPU shapes. Hiding host-specific extensions makes gVisor checkpoints
 # portable between diversified Spot offerings.
 PORTABLE_AMD64_CPU_FEATURES = ",".join(
     (
-        "fpu", "vme", "de", "pse", "tsc", "msr", "pae", "mce", "cx8", "apic",
-        "sep", "mtrr", "pge", "mca", "cmov", "pat", "pse36", "clflush", "mmx",
-        "fxsr", "sse", "sse2", "syscall", "nx", "rdtscp", "lm", "pni",
-        "cx16", "sse4_1",
-        "sse4_2", "popcnt", "aes", "xsave", "avx", "f16c", "rdrand", "hypervisor",
-        "lahf_lm", "abm", "fsgsbase", "bmi1", "avx2", "smep", "bmi2",
+        "fpu",
+        "vme",
+        "de",
+        "pse",
+        "tsc",
+        "msr",
+        "pae",
+        "mce",
+        "cx8",
+        "apic",
+        "sep",
+        "mtrr",
+        "pge",
+        "mca",
+        "cmov",
+        "pat",
+        "pse36",
+        "clflush",
+        "mmx",
+        "fxsr",
+        "sse",
+        "sse2",
+        "syscall",
+        "nx",
+        "rdtscp",
+        "lm",
+        "pni",
+        "cx16",
+        "sse4_1",
+        "sse4_2",
+        "popcnt",
+        "aes",
+        "xsave",
+        "avx",
+        "f16c",
+        "rdrand",
+        "hypervisor",
+        "lahf_lm",
+        "abm",
+        "fsgsbase",
+        "bmi1",
+        "avx2",
+        "smep",
+        "bmi2",
         "xsaveopt",
     )
 )
@@ -193,6 +327,73 @@ class SandboxPlatform:
             self._wait_for_sandbox(name, timeout_seconds)
         return handle
 
+    def create_replicated(
+        self,
+        name: str,
+        spec: SandboxSpec,
+        *,
+        replicas: int = 1,
+        wait: bool = True,
+        timeout_seconds: int = 600,
+    ) -> SandboxHandle:
+        """Create a controller-owned set of identical disposable sandboxes.
+
+        Replicated workloads must use node-local ephemeral workspaces. Durable
+        EBS sandboxes retain their single-writer, single-replica semantics.
+        """
+
+        if spec.ephemeral_workspace is None or spec.ebs is not None:
+            raise ValueError("replicated sandboxes require an ephemeral workspace and cannot use EBS")
+        if not 1 <= replicas <= 20:
+            raise ValueError("replicas must be between 1 and 20")
+        name = self._validate_name(name)
+        self._validate_service_account(spec)
+        deployment = self._deployment(name, spec, replicas=replicas)
+        try:
+            self._apps_api().create_namespaced_deployment(namespace=self.namespace, body=deployment)
+        except Exception as exc:
+            if self._status_code(exc) == 409:
+                raise ValueError(f"Sandbox {name!r} already exists") from exc
+            raise
+        if wait:
+            self._wait_for_replicas(name, replicas, timeout_seconds)
+        return SandboxHandle(self, name)
+
+    def scale_replicated(
+        self,
+        name: str,
+        replicas: int,
+        *,
+        wait: bool = True,
+        timeout_seconds: int = 600,
+    ) -> None:
+        """Scale a controller-owned ephemeral workload and optionally await availability."""
+
+        if not 1 <= replicas <= 20:
+            raise ValueError("replicas must be between 1 and 20")
+        name = self._validate_name(name)
+        spec = self.sandbox_spec(name)
+        if spec.ephemeral_workspace is None or spec.ebs is not None:
+            raise ValueError("only replicated ephemeral workloads can be scaled")
+        if spec.labels.get("gvisor-sandbox/public-app-kind") == "deployment":
+            spec = replace(spec, labels={**spec.labels, PUBLIC_APP_REPLICAS_LABEL: str(replicas)})
+            self._apps_api().patch_namespaced_deployment(
+                name,
+                self.namespace,
+                {
+                    "metadata": {
+                        "annotations": {
+                            SPEC_ANNOTATION: json.dumps(self._spec_payload(spec), separators=(",", ":"))
+                        }
+                    },
+                    "spec": {"replicas": replicas},
+                },
+            )
+        else:
+            self._scale(name, replicas)
+        if wait:
+            self._wait_for_replicas(name, replicas, timeout_seconds)
+
     def sandbox(self, name: str) -> SandboxHandle:
         """Connect to an existing named sandbox without changing it."""
 
@@ -214,9 +415,7 @@ class SandboxPlatform:
             database_proxy=proxy,
             ttl_seconds=None,
         )
-        payload = json.dumps(
-            self._spec_payload(template), sort_keys=True, separators=(",", ":")
-        ).encode()
+        payload = json.dumps(self._spec_payload(template), sort_keys=True, separators=(",", ":")).encode()
         return hashlib.sha256(payload).hexdigest()[:20]
 
     def ensure_disposable_pool(
@@ -242,8 +441,7 @@ class SandboxPlatform:
         active = [
             pod
             for pod in pods
-            if pod.metadata.deletion_timestamp is None
-            and pod.status.phase in {"Pending", "Running"}
+            if pod.metadata.deletion_timestamp is None and pod.status.phase in {"Pending", "Running"}
         ]
 
         def delete_if_unchanged(pod: Any) -> None:
@@ -319,15 +517,12 @@ class SandboxPlatform:
             # Every racing reconciler performs this linearizable re-list after
             # its own create. The last creator therefore observes all surplus
             # Pods, and every replica chooses the same stable retained set.
-            current = core.list_namespaced_pod(
-                self.namespace, label_selector=selector
-            ).items
+            current = core.list_namespaced_pod(self.namespace, label_selector=selector).items
             current_active = sorted(
                 (
                     pod
                     for pod in current
-                    if pod.metadata.deletion_timestamp is None
-                    and pod.status.phase in {"Pending", "Running"}
+                    if pod.metadata.deletion_timestamp is None and pod.status.phase in {"Pending", "Running"}
                 ),
                 key=lambda pod: (
                     str(pod.metadata.creation_timestamp or ""),
@@ -355,15 +550,9 @@ class SandboxPlatform:
         key = self.disposable_pool_key(spec, tenant_neutral=tenant_neutral)
         selector = f"{WARM_POOL_LABEL}=true,{WARM_POOL_KEY_LABEL}={key}"
         core = self._core_api()
-        candidates = core.list_namespaced_pod(
-            self.namespace, label_selector=selector
-        ).items
+        candidates = core.list_namespaced_pod(self.namespace, label_selector=selector).items
         candidates = sorted(
-            (
-                pod
-                for pod in candidates
-                if pod.metadata.deletion_timestamp is None and self._pod_ready(pod)
-            ),
+            (pod for pod in candidates if pod.metadata.deletion_timestamp is None and self._pod_ready(pod)),
             key=lambda pod: pod.metadata.creation_timestamp,
         )
         for pod in candidates:
@@ -394,13 +583,9 @@ class SandboxPlatform:
                     self._activate_database_proxy(pod.metadata.name, spec.database_proxy)
                 self._activate_disposable_pod(pod.metadata.name, spec.env)
                 deployment = self._deployment(name, spec, replicas=0)
-                self._apps_api().create_namespaced_deployment(
-                    self.namespace, deployment
-                )
+                self._apps_api().create_namespaced_deployment(self.namespace, deployment)
             except Exception:
-                core.delete_namespaced_pod(
-                    pod.metadata.name, self.namespace, grace_period_seconds=0
-                )
+                core.delete_namespaced_pod(pod.metadata.name, self.namespace, grace_period_seconds=0)
                 raise
             return SandboxHandle(self, name)
         return None
@@ -414,9 +599,7 @@ class SandboxPlatform:
             raise ValueError("dynamic database proxy activation requires a tenant TLS source")
         if not re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", proxy.upstream_host):
             raise ValueError("database proxy upstream host is invalid")
-        secret = self._core_api().read_namespaced_secret(
-            proxy.tls_secret_name, proxy.tls_secret_namespace
-        )
+        secret = self._core_api().read_namespaced_secret(proxy.tls_secret_name, proxy.tls_secret_namespace)
         encoded = dict(secret.data or {})
         required = {"ca.crt", "client.crt", "client.key"}
         if not required.issubset(encoded):
@@ -433,7 +616,7 @@ class SandboxPlatform:
         command = (
             "set -eu; umask 077; mkdir -p /run/database-proxy; "
             f"for name in {names}; do IFS= read -r value; "
-            "printf '%s' \"$value\" | base64 -d > \"/run/database-proxy/$name\"; "
+            'printf \'%s\' "$value" | base64 -d > "/run/database-proxy/$name"; '
             "done; touch /run/database-proxy/ready"
         )
         # Secret bytes travel on the exec stdin channel. They never appear in
@@ -461,9 +644,7 @@ class SandboxPlatform:
         finally:
             websocket.close()
 
-    def _activate_disposable_pod(
-        self, pod_name: str, environment: Mapping[str, str]
-    ) -> None:
+    def _activate_disposable_pod(self, pod_name: str, environment: Mapping[str, str]) -> None:
         for key in environment:
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
                 raise ValueError(f"invalid environment variable name {key!r}")
@@ -473,8 +654,8 @@ class SandboxPlatform:
             f"set -eu; root={shlex.quote(PROCESS_SUPERVISOR_ROOT)}; "
             "umask 077; "
             f"printf '%s' {shlex.quote(content)} > \"$root/session-env.pending\"; "
-            "mv \"$root/session-env.pending\" \"$root/session-env\"; "
-            "touch \"$root/activated\""
+            'mv "$root/session-env.pending" "$root/session-env"; '
+            'touch "$root/activated"'
         )
         stream(
             self._core_api().connect_get_namespaced_pod_exec,
@@ -497,10 +678,7 @@ class SandboxPlatform:
         deployment = apps.read_namespaced_deployment(name, self.namespace)
         annotations = dict(deployment.metadata.annotations or {})
         spec = self._stored_spec(annotations)
-        restart_disposable = (
-            spec.ephemeral_workspace is not None
-            and self._sandbox_pod(name, require=False) is not None
-        )
+        restart_disposable = spec.ephemeral_workspace is not None and self._sandbox_pod(name, require=False) is not None
         spec.env.update(values)
         annotations[SPEC_ANNOTATION] = json.dumps(self._spec_payload(spec), separators=(",", ":"))
         current_env = {
@@ -575,11 +753,33 @@ class SandboxPlatform:
                 "spec": {
                     "template": {
                         "metadata": {
-                            "annotations": {
-                                EXPIRES_ANNOTATION: annotations_patch[EXPIRES_ANNOTATION]
-                            },
+                            "annotations": {EXPIRES_ANNOTATION: annotations_patch[EXPIRES_ANNOTATION]},
                             "labels": rendered_labels,
                         }
+                    }
+                },
+            },
+        )
+        return SandboxHandle(self, name)
+
+    def update_node_selector(self, name: str, node_selector: Mapping[str, str]) -> SandboxHandle:
+        """Persist controller-selected placement for the next sandbox Pod."""
+
+        name = self._validate_name(name)
+        apps = self._apps_api()
+        deployment = apps.read_namespaced_deployment(name, self.namespace)
+        annotations = dict(deployment.metadata.annotations or {})
+        spec = self._stored_spec(annotations)
+        spec = replace(spec, node_selector=dict(node_selector))
+        annotations[SPEC_ANNOTATION] = json.dumps(self._spec_payload(spec), separators=(",", ":"))
+        apps.patch_namespaced_deployment(
+            name,
+            self.namespace,
+            {
+                "metadata": {"annotations": annotations},
+                "spec": {
+                    "template": {
+                        "spec": {"nodeSelector": self._node_selector(spec) or None}
                     }
                 },
             },
@@ -608,11 +808,7 @@ class SandboxPlatform:
             self.namespace,
             {
                 "metadata": {"annotations": annotations},
-                "spec": {
-                    "template": {
-                        "spec": {"containers": [{"name": "sandbox", "env": env_items}]}
-                    }
-                },
+                "spec": {"template": {"spec": {"containers": [{"name": "sandbox", "env": env_items}]}}},
             },
         )
         return SandboxHandle(self, name)
@@ -647,16 +843,21 @@ class SandboxPlatform:
             stored = self._stored_spec(dict(deployment.metadata.annotations or {}))
             updated_env = dict(stored.env)
             updated_env.update(env)
-            updated_secrets = {
-                key: value for key, value in stored.secret_env.items() if key not in blocked
-            }
+            updated_secrets = {key: value for key, value in stored.secret_env.items() if key not in blocked}
             spec = replace(
                 stored,
                 env=updated_env,
                 secret_env=updated_secrets,
                 database_proxy=proxy,
             )
-            rendered = self._deployment(name, spec, replicas=deployment.spec.replicas or 0)
+            replicas = deployment.spec.replicas or 0
+            if stored.labels.get("gvisor-sandbox/public-app-kind") == "deployment":
+                desired = stored.labels.get(PUBLIC_APP_REPLICAS_LABEL)
+                if desired is not None:
+                    replicas = int(desired)
+                    if not 1 <= replicas <= 20:
+                        raise RuntimeError("stored public application replica count is invalid")
+            rendered = self._deployment(name, spec, replicas=replicas)
             # Checkpoint and restore state is owned by the trusted controller and
             # lives outside SandboxSpec. Re-rendering a Deployment must not erase
             # that state, otherwise start_sandbox silently falls back to a cold
@@ -688,9 +889,7 @@ class SandboxPlatform:
                 if volume.persistent_volume_claim is not None
             }
             rendered.spec.template.spec.volumes = [
-                existing_pvc_volumes.get(volume.name, volume)
-                if volume.persistent_volume_claim is not None
-                else volume
+                existing_pvc_volumes.get(volume.name, volume) if volume.persistent_volume_claim is not None else volume
                 for volume in (rendered.spec.template.spec.volumes or [])
             ] or None
             rendered.metadata.resource_version = deployment.metadata.resource_version
@@ -717,8 +916,7 @@ class SandboxPlatform:
                 continue
             volumes = deployment.spec.template.spec.volumes or []
             if any(
-                volume.persistent_volume_claim is not None
-                and volume.persistent_volume_claim.claim_name == pvc_name
+                volume.persistent_volume_claim is not None and volume.persistent_volume_claim.claim_name == pvc_name
                 for volume in volumes
             ):
                 consumers.append(deployment.metadata.name)
@@ -749,14 +947,17 @@ class SandboxPlatform:
             s3=stored_spec.s3,
             ebs=stored_spec.ebs,
             workspace_type=(
-                "ephemeral" if stored_spec.ephemeral_workspace is not None
-                else "ebs" if stored_spec.ebs is not None
+                "ephemeral"
+                if stored_spec.ephemeral_workspace is not None
+                else "ebs"
+                if stored_spec.ebs is not None
                 else None
             ),
             workspace_size_gib=(
                 stored_spec.ephemeral_workspace.size_gib
                 if stored_spec.ephemeral_workspace is not None
-                else stored_spec.ebs.size_gib if stored_spec.ebs is not None
+                else stored_spec.ebs.size_gib
+                if stored_spec.ebs is not None
                 else None
             ),
             gpu=stored_spec.gpu,
@@ -770,6 +971,8 @@ class SandboxPlatform:
     def start(self, name: str, *, wait: bool = True, timeout_seconds: int = 600) -> SandboxStatus:
         name = self._validate_name(name)
         spec = self.sandbox_spec(name)
+        if spec.labels.get("gvisor-sandbox/public-app-kind") == "deployment":
+            raise ValueError("application replicas must be managed with the public application API")
         if spec.ephemeral_workspace is not None:
             if self._sandbox_pod(name, require=False) is None:
                 self._create_disposable_pod(name, spec)
@@ -782,6 +985,8 @@ class SandboxPlatform:
     def stop(self, name: str, *, wait: bool = True, timeout_seconds: int = 300) -> SandboxStatus:
         name = self._validate_name(name)
         spec = self.sandbox_spec(name)
+        if spec.labels.get("gvisor-sandbox/public-app-kind") == "deployment":
+            raise ValueError("application replicas must be managed with the public application API")
         if spec.ephemeral_workspace is not None:
             pod = self._sandbox_pod(name, require=False)
             if pod is not None:
@@ -908,9 +1113,7 @@ class SandboxPlatform:
             if spec.ephemeral_workspace is not None:
                 pod = self._sandbox_pod(name, require=False)
                 if pod is not None:
-                    self._core_api().delete_namespaced_pod(
-                        pod.metadata.name, self.namespace, grace_period_seconds=0
-                    )
+                    self._core_api().delete_namespaced_pod(pod.metadata.name, self.namespace, grace_period_seconds=0)
             apps.delete_namespaced_deployment(name, self.namespace)
         except Exception as exc:
             if self._status_code(exc) != 404:
@@ -919,9 +1122,7 @@ class SandboxPlatform:
         if delete_storage:
             storage_spec = self._stored_spec(annotations) if annotations else None
             pvc_name = (
-                self._pvc_name(name, storage_spec.ebs)
-                if storage_spec and storage_spec.ebs
-                else f"{name}-workspace"
+                self._pvc_name(name, storage_spec.ebs) if storage_spec and storage_spec.ebs else f"{name}-workspace"
             )
             try:
                 self._core_api().delete_namespaced_persistent_volume_claim(pvc_name, self.namespace)
@@ -1035,11 +1236,8 @@ class SandboxPlatform:
         # sessions depend on host-side callers and cannot be resumed reliably
         # from a gVisor checkpoint after those callers disappear.
         annotations[PROCESS_SUPERVISOR_ANNOTATION] = PROCESS_SUPERVISOR_VERSION
-        if (
-            self.checkpoint_restore_enabled
-            and spec.gpu is not None
-            and spec.ephemeral_workspace is None
-        ):
+        annotations[PROCESS_SUPERVISOR_DIGEST_ANNOTATION] = PROCESS_SUPERVISOR_SHA256
+        if self.checkpoint_restore_enabled and spec.gpu is not None and spec.ephemeral_workspace is None:
             if not re.fullmatch(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", self.checkpoint_helper_config_map):
                 raise ValueError("GPU checkpointing requires a valid immutable helper ConfigMap name")
             annotations[CUDA_CHECKPOINT_PATH_ANNOTATION] = f"{CUDA_CHECKPOINT_MOUNT}/cuda-checkpoint"
@@ -1083,17 +1281,13 @@ class SandboxPlatform:
             spec=self._pod_spec(name, spec, restart_policy="Never"),
         )
 
-    def _create_disposable_pod(
-        self, name: str, spec: SandboxSpec, *, timeout_seconds: int = 30
-    ) -> None:
+    def _create_disposable_pod(self, name: str, spec: SandboxSpec, *, timeout_seconds: int = 30) -> None:
         """Create one fixed-name Pod, waiting out a preceding Pod's deletion."""
 
         deadline = time.monotonic() + timeout_seconds
         while True:
             try:
-                self._core_api().create_namespaced_pod(
-                    self.namespace, self._disposable_pod(name, spec)
-                )
+                self._core_api().create_namespaced_pod(self.namespace, self._disposable_pod(name, spec))
                 return
             except Exception as exc:
                 if self._status_code(exc) != 409:
@@ -1103,9 +1297,7 @@ class SandboxPlatform:
                     # A concurrent idempotent start already created it.
                     return
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        f"Previous disposable Pod {name!r} did not finish deleting"
-                    ) from exc
+                    raise TimeoutError(f"Previous disposable Pod {name!r} did not finish deleting") from exc
                 time.sleep(0.1)
 
     def _job(
@@ -1172,6 +1364,25 @@ class SandboxPlatform:
             limits[spec.gpu.resource_name] = str(spec.gpu.count)
             env.setdefault("SANDBOX_GPU_TYPE", spec.gpu.type)
 
+        readiness_probe = None
+        if env.get("VIZPAGE_APP_HEALTH_PORT"):
+            try:
+                health_port = int(env["VIZPAGE_APP_HEALTH_PORT"])
+            except ValueError as exc:
+                raise ValueError("application health port must be an integer") from exc
+            if not 1 <= health_port <= 65535:
+                raise ValueError("application health port must be valid")
+            health_path = env.get("VIZPAGE_APP_HEALTH_PATH", "/")
+            if not health_path.startswith("/"):
+                raise ValueError("application health path must be absolute")
+            readiness_probe = client.V1Probe(
+                http_get=client.V1HTTPGetAction(path=health_path, port=health_port, scheme="HTTP"),
+                initial_delay_seconds=1,
+                period_seconds=2,
+                timeout_seconds=2,
+                failure_threshold=15,
+            )
+
         tolerations = None
         if spec.gpu is not None:
             tolerations = [
@@ -1205,11 +1416,7 @@ class SandboxPlatform:
                 )
             )
 
-        if (
-            self.checkpoint_restore_enabled
-            and spec.gpu is not None
-            and spec.ephemeral_workspace is None
-        ):
+        if self.checkpoint_restore_enabled and spec.gpu is not None and spec.ephemeral_workspace is None:
             mounts.append(
                 client.V1VolumeMount(
                     name="gvisor-checkpoint-tools",
@@ -1255,6 +1462,7 @@ class SandboxPlatform:
                 ],
             ],
             resources=client.V1ResourceRequirements(requests=requests, limits=limits or None),
+            readiness_probe=readiness_probe,
             volume_mounts=mounts or None,
             working_dir=spec.working_dir
             or (spec.ebs.mount_path if spec.ebs else None)
@@ -1276,16 +1484,14 @@ class SandboxPlatform:
                 volumes.append(
                     client.V1Volume(
                         name="database-proxy-runtime",
-                        empty_dir=client.V1EmptyDirVolumeSource(
-                            medium="Memory", size_limit="1Mi"
-                        ),
+                        empty_dir=client.V1EmptyDirVolumeSource(medium="Memory", size_limit="1Mi"),
                     )
                 )
                 proxy_command = ["/bin/sh", "-c"]
                 proxy_args = [
-                    "set -eu; root=/run/database-proxy; mkdir -p \"$root\"; "
-                    "while [ ! -f \"$root/ready\" ]; do sleep 0.05; done; "
-                    "host=$(cat \"$root/upstream-host\"); port=$(cat \"$root/upstream-port\"); "
+                    'set -eu; root=/run/database-proxy; mkdir -p "$root"; '
+                    'while [ ! -f "$root/ready" ]; do sleep 0.05; done; '
+                    'host=$(cat "$root/upstream-host"); port=$(cat "$root/upstream-port"); '
                     "exec /usr/bin/socat TCP4-LISTEN:5432,bind=127.0.0.1,fork,reuseaddr "
                     "OPENSSL:${host}:${port},verify=1,cafile=$root/ca.crt,cert=$root/client.crt,"
                     "key=$root/client.key,snihost=${host},cn=${host},min-version=TLS1.3"
@@ -1350,24 +1556,48 @@ class SandboxPlatform:
                     ),
                 )
             )
-        affinity = None
+        pod_affinity = None
         if spec.gpu is None and self.warm_cache_namespace:
-            affinity = client.V1Affinity(
-                pod_affinity=client.V1PodAffinity(
-                    preferred_during_scheduling_ignored_during_execution=[
-                        client.V1WeightedPodAffinityTerm(
-                            weight=100,
-                            pod_affinity_term=client.V1PodAffinityTerm(
-                                label_selector=client.V1LabelSelector(
-                                    match_labels={"app": WARM_CACHE_LABEL}
-                                ),
-                                namespaces=[self.warm_cache_namespace],
-                                topology_key="kubernetes.io/hostname",
-                            ),
-                        )
-                    ]
-                )
+            pod_affinity = client.V1PodAffinity(
+                preferred_during_scheduling_ignored_during_execution=[
+                    client.V1WeightedPodAffinityTerm(
+                        weight=100,
+                        pod_affinity_term=client.V1PodAffinityTerm(
+                            label_selector=client.V1LabelSelector(match_labels={"app": WARM_CACHE_LABEL}),
+                            namespaces=[self.warm_cache_namespace],
+                            topology_key="kubernetes.io/hostname",
+                        ),
+                    )
+                ]
             )
+        pod_anti_affinity = None
+        topology_spread_constraints = None
+        if spec.labels.get("gvisor-sandbox/public-app-kind") == "deployment":
+            app_selector = client.V1LabelSelector(match_labels={NAME_LABEL: name, KIND_LABEL: "sandbox"})
+            pod_anti_affinity = client.V1PodAntiAffinity(
+                preferred_during_scheduling_ignored_during_execution=[
+                    client.V1WeightedPodAffinityTerm(
+                        weight=100,
+                        pod_affinity_term=client.V1PodAffinityTerm(
+                            label_selector=app_selector,
+                            topology_key="kubernetes.io/hostname",
+                        ),
+                    )
+                ]
+            )
+            topology_spread_constraints = [
+                client.V1TopologySpreadConstraint(
+                    max_skew=1,
+                    topology_key="topology.kubernetes.io/zone",
+                    when_unsatisfiable="ScheduleAnyway",
+                    label_selector=app_selector,
+                )
+            ]
+        affinity = (
+            client.V1Affinity(pod_affinity=pod_affinity, pod_anti_affinity=pod_anti_affinity)
+            if pod_affinity is not None or pod_anti_affinity is not None
+            else None
+        )
         return client.V1PodSpec(
             automount_service_account_token=False,
             enable_service_links=False,
@@ -1378,6 +1608,7 @@ class SandboxPlatform:
             containers=containers,
             init_containers=init_containers,
             affinity=affinity,
+            topology_spread_constraints=topology_spread_constraints,
             tolerations=tolerations,
             volumes=volumes or None,
             security_context=client.V1PodSecurityContext(
@@ -1453,11 +1684,7 @@ class SandboxPlatform:
                 timeout_seconds=remaining,
             ):
                 pod = event.get("object") if isinstance(event, dict) else None
-                if (
-                    pod is not None
-                    and pod.metadata.deletion_timestamp is None
-                    and self._pod_ready(pod)
-                ):
+                if pod is not None and pod.metadata.deletion_timestamp is None and self._pod_ready(pod):
                     return
                 if time.monotonic() >= deadline:
                     break
@@ -1487,15 +1714,33 @@ class SandboxPlatform:
             raise SchedulingError(f"{message}; last scheduling error: {last_error}")
         raise TimeoutError(message)
 
+    def _wait_for_replicas(self, name: str, replicas: int, timeout_seconds: int) -> None:
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            deployment = self._apps_api().read_namespaced_deployment(name, self.namespace)
+            status = deployment.status
+            if (
+                (status.observed_generation or 0) >= (deployment.metadata.generation or 0)
+                and (status.replicas or 0) == replicas
+                and (status.updated_replicas or 0) >= replicas
+                and (status.available_replicas or 0) >= replicas
+                and (status.unavailable_replicas or 0) == 0
+            ):
+                return
+            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+        raise TimeoutError(f"Sandbox {name} did not reach {replicas} available replica(s) within {timeout_seconds}s")
+
     def _scale(self, name: str, replicas: int) -> None:
         self._apps_api().patch_namespaced_deployment_scale(
             self._validate_name(name), self.namespace, {"spec": {"replicas": replicas}}
         )
 
     def _sandbox_pod(self, name: str, *, require: bool):
-        pods = self._core_api().list_namespaced_pod(
-            self.namespace, label_selector=f"{NAME_LABEL}={name},{KIND_LABEL}=sandbox"
-        ).items
+        pods = (
+            self._core_api()
+            .list_namespaced_pod(self.namespace, label_selector=f"{NAME_LABEL}={name},{KIND_LABEL}=sandbox")
+            .items
+        )
         active = [pod for pod in pods if pod.metadata.deletion_timestamp is None]
         pod = active[0] if active else None
         if pod is None and require:
@@ -1523,9 +1768,7 @@ class SandboxPlatform:
         raise TimeoutError(f"Sandbox {name!r} did not become ready before command dispatch")
 
     def _job_pod(self, name: str, *, require: bool = True):
-        pods = self._core_api().list_namespaced_pod(
-            self.namespace, label_selector=f"job-name={name}"
-        ).items
+        pods = self._core_api().list_namespaced_pod(self.namespace, label_selector=f"job-name={name}").items
         pod = pods[0] if pods else None
         if pod is None and require:
             raise RuntimeError(f"Job {name!r} has no pod yet")
@@ -1607,9 +1850,7 @@ class SandboxPlatform:
         # existing sandbox.
         stored_resources = raw.pop("resources")
         known = {field.name for field in fields(ComputeResources)}
-        raw["resources"] = ComputeResources(
-            **{key: value for key, value in stored_resources.items() if key in known}
-        )
+        raw["resources"] = ComputeResources(**{key: value for key, value in stored_resources.items() if key in known})
         if raw.get("gpu"):
             raw["gpu"] = GPU(**raw["gpu"])
         if raw.get("s3"):
@@ -1620,9 +1861,7 @@ class SandboxPlatform:
             raw["ephemeral_workspace"] = EphemeralWorkspace(**raw["ephemeral_workspace"])
         if raw.get("database_proxy"):
             raw["database_proxy"] = DatabaseProxy(**raw["database_proxy"])
-        raw["secret_env"] = {
-            name: SecretEnvVar(**reference) for name, reference in raw.get("secret_env", {}).items()
-        }
+        raw["secret_env"] = {name: SecretEnvVar(**reference) for name, reference in raw.get("secret_env", {}).items()}
         return SandboxSpec(**raw)
 
     @staticmethod
@@ -1747,19 +1986,19 @@ class SandboxHandle:
         shell_command = shlex.join(list(command))
         pod = self.platform._ready_sandbox_pod(self.name, timeout_seconds)
         annotations = pod.metadata.annotations or {}
-        if annotations.get(PROCESS_SUPERVISOR_ANNOTATION) == PROCESS_SUPERVISOR_VERSION:
+        if annotations.get(PROCESS_SUPERVISOR_ANNOTATION) in PROCESS_SUPERVISOR_SCRIPTS:
             request_id = uuid.uuid4().hex
             request = f"{PROCESS_SUPERVISOR_ROOT}/requests/{request_id}"
             client = (
                 "set -eu; umask 077; "
-                f"request={shlex.quote(request)}; mkdir -- \"$request\"; "
+                f'request={shlex.quote(request)}; mkdir -- "$request"; '
                 f"printf '%s\\n' {shlex.quote(shell_command)} > \"$request/command\"; "
                 f"printf '%s\\n' {shlex.quote(request_id)} > "
                 f"{shlex.quote(PROCESS_SUPERVISOR_ROOT + '/queue')}; "
-                "while [ ! -f \"$request/status\" ]; do sleep 0.05; done; "
-                "cat \"$request/output\"; code=$(cat \"$request/status\"); "
+                'while [ ! -f "$request/status" ]; do sleep 0.05; done; '
+                'cat "$request/output"; code=$(cat "$request/status"); '
                 f"printf '\\n{marker}%s\\n' \"$code\"; "
-                "rm -rf -- \"$request\""
+                'rm -rf -- "$request"'
             )
             output = self._exec_in_pod(
                 pod,
@@ -1820,15 +2059,16 @@ class SandboxHandle:
             timeout_seconds=timeout_seconds,
         )
         if not result.ok:
-            empty_server_messages = ("no server running", "no sessions", "error connecting", "no such file or directory")
+            empty_server_messages = (
+                "no server running",
+                "no sessions",
+                "error connecting",
+                "no such file or directory",
+            )
             if any(message in result.output.lower() for message in empty_server_messages):
                 return []
             raise RuntimeError(result.output)
-        return [
-            self._terminal_status(line)
-            for line in result.output.splitlines()
-            if line.startswith("gvs-")
-        ]
+        return [self._terminal_status(line) for line in result.output.splitlines() if line.startswith("gvs-")]
 
     def terminal_status(self, terminal: str, *, timeout_seconds: int = 30) -> TerminalStatus:
         name = self._terminal_name(terminal)
@@ -1963,9 +2203,7 @@ class SandboxHandle:
         if not pasted.ok:
             raise RuntimeError(pasted.output)
 
-    def resize_terminal(
-        self, terminal: str, *, columns: int, rows: int, timeout_seconds: int = 30
-    ) -> TerminalStatus:
+    def resize_terminal(self, terminal: str, *, columns: int, rows: int, timeout_seconds: int = 30) -> TerminalStatus:
         name = self._terminal_name(terminal)
         if not 40 <= columns <= 300 or not 10 <= rows <= 120:
             raise ValueError("terminal size is outside the supported range")
@@ -2008,7 +2246,7 @@ class SandboxHandle:
         # POSIX base64 implementations commonly wrap output at 76 columns.
         # Remove ASCII whitespace introduced by wrapping, then retain strict
         # validation so warnings or other unexpected command output still fail.
-        encoded = "".join(result.output.split())
+        encoded = result.output.translate({ord(character): None for character in " \t\r\n\v\f"})
         return base64.b64decode(encoded, validate=True)
 
     def put_text(self, path: str, content: str, *, timeout_seconds: int = 300) -> None:

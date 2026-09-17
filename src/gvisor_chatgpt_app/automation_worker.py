@@ -22,6 +22,46 @@ class RunCanceled(RuntimeError):
     pass
 
 
+def _retryable_infrastructure_failure(exc: Exception, stage: str) -> bool:
+    """Separate disposable-runtime failures from user-code and policy failures."""
+
+    if isinstance(exc, (RunCanceled, PermissionError, ValueError)):
+        return False
+    # A command timeout has ambiguous side effects and may leave the command
+    # alive until the disposable Pod is removed. Replaying it automatically
+    # would be unsafe. Startup/scheduling timeouts are safe to retry.
+    return not (stage == "command" and isinstance(exc, TimeoutError))
+
+
+def _wait_retry_backoff(
+    store: ControlPlaneStore,
+    tenant: str,
+    run_id: str,
+    seconds: int,
+) -> None:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if store.get_run(tenant, run_id).get("cancel_requested"):
+            raise RunCanceled("scheduled run was canceled before its next attempt")
+        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+
+
+def _execution_lease_seconds(item: dict[str, Any]) -> int:
+    legacy_default = 3 if item.get("kind") in {"SandboxSchedule", "SandboxJob"} and item.get("action") == "exec" else 1
+    attempts = max(1, int(item.get("max_attempts") or legacy_default))
+    backoff = max(1, int(item.get("retry_backoff_seconds") or 5))
+    return (
+        attempts
+        * (
+            int(item.get("startup_timeout_seconds") or 600)
+            + int(item.get("timeout_seconds") or 300)
+            + 300
+        )
+        + sum(min(backoff * (2**index), 300) for index in range(attempts - 1))
+        + 360
+    )
+
+
 def _platform(item: dict[str, Any]) -> SandboxPlatform:
     tenant = str(item["tenant_id"])
     internal_name = f"cgpt-{tenant}-{item['sandbox']}"
@@ -127,6 +167,13 @@ def _prepare_start(
             ttl_seconds=_plan_ttl(selected, configured_ttl),
         )
 
+    if spec.ephemeral_workspace is not None:
+        # Apply the operator's current Spot/On-Demand switch even to instant
+        # sandbox definitions created before the setting changed.
+        from .server import _instant_node_selector
+
+        platform.update_node_selector(internal_name, _instant_node_selector())
+
     from .server import _sandbox_s3_env_for_tenant
 
     platform.update_env(internal_name, _sandbox_s3_env_for_tenant(tenant, sandbox))
@@ -187,7 +234,7 @@ def _wait_ready(
     raise TimeoutError(f"sandbox did not become ready within {timeout_seconds}s")
 
 
-def execute(store: ControlPlaneStore, item: dict[str, Any]) -> None:
+def execute(store: ControlPlaneStore, item: dict[str, Any]) -> str:
     tenant = str(item["tenant_id"])
     run_id = str(item["run_id"])
     sandbox = str(item["sandbox"])
@@ -199,6 +246,13 @@ def execute(store: ControlPlaneStore, item: dict[str, Any]) -> None:
     stopped_sandbox = False
     instant_sandbox = False
     lifecycle_lease = False
+    attempt = 0
+    legacy_default_attempts = (
+        3 if item.get("kind") in {"SandboxSchedule", "SandboxJob"} and item.get("action") == "exec" else 1
+    )
+    max_attempts = max(1, int(item.get("max_attempts") or legacy_default_attempts))
+    retry_backoff = max(1, int(item.get("retry_backoff_seconds") or 5))
+    attempt_errors: list[str] = []
     output = ""
     exit_code = 0
     failure: Exception | None = None
@@ -207,11 +261,7 @@ def execute(store: ControlPlaneStore, item: dict[str, Any]) -> None:
             str(item.get("action")) == "exec"
             and str(item.get("shutdown_policy") or "leave-running") == "stop-after-run"
         ):
-            lease_seconds = (
-                int(item.get("startup_timeout_seconds") or 600)
-                + int(item.get("timeout_seconds") or 300)
-                + 360
-            )
+            lease_seconds = _execution_lease_seconds(item)
             lifecycle_lease = store.acquire_sandbox_lifecycle(
                 tenant, sandbox, run_id, lease_seconds
             )
@@ -237,42 +287,94 @@ def execute(store: ControlPlaneStore, item: dict[str, Any]) -> None:
         elif action == "exec":
             startup_policy = str(item.get("startup_policy") or "require-running")
             startup_timeout = int(item.get("startup_timeout_seconds") or 600)
-            startup_deadline = time.monotonic() + startup_timeout
-            if status.stopped:
-                if startup_policy != "start-if-stopped":
-                    raise RuntimeError(
-                        "sandbox must be running and ready before a scheduled command"
+            # Retries are intentionally limited to instant sandboxes. Durable
+            # sandboxes can contain in-memory or EBS state that makes blind
+            # command replay unsafe.
+            effective_attempts = max_attempts if instant_sandbox else 1
+            for attempt in range(1, effective_attempts + 1):
+                stage = "startup"
+                try:
+                    if attempt > 1:
+                        # Removing the disposable Pod guarantees that a retry
+                        # cannot accidentally continue in a damaged runtime.
+                        platform.stop(internal_name, wait=True, timeout_seconds=300)
+                        status = platform.status(internal_name)
+                    startup_deadline = time.monotonic() + startup_timeout
+                    if status.stopped:
+                        if startup_policy != "start-if-stopped":
+                            raise RuntimeError(
+                                "sandbox must be running and ready before a scheduled command"
+                            )
+                        _prepare_start(platform, tenant, sandbox, internal_name)
+                        started_sandbox = True
+                        platform.start(internal_name, wait=False)
+                        if instant_sandbox:
+                            _activate_started_instant(
+                                platform,
+                                internal_name,
+                                max(1, int(startup_deadline - time.monotonic())),
+                            )
+                    if started_sandbox or not status.ready or attempt > 1:
+                        if startup_policy != "start-if-stopped":
+                            raise RuntimeError(
+                                "sandbox must be running and ready before a scheduled command"
+                            )
+                        _wait_ready(
+                            store,
+                            platform,
+                            tenant,
+                            run_id,
+                            internal_name,
+                            max(1, int(startup_deadline - time.monotonic())),
+                        )
+                    if effective_attempts > 1:
+                        store.update_run(
+                            tenant,
+                            run_id,
+                            "running",
+                            attempt=attempt,
+                            max_attempts=effective_attempts,
+                        )
+                    pid_file = f"/tmp/gvisor-automation-{run_id}.pid"
+                    command = shlex.join([str(value) for value in item.get("command", [])])
+                    stage = "command"
+                    wrapper = (
+                        "umask 077; "
+                        f"export SANDBOX_JOB_ID={shlex.quote(run_id)} "
+                        f"SANDBOX_JOB_ATTEMPT={attempt}; "
+                        f"echo $$ > {shlex.quote(pid_file)}; exec {command}"
                     )
-                _prepare_start(platform, tenant, sandbox, internal_name)
-                started_sandbox = True
-                platform.start(internal_name, wait=False)
-                if instant_sandbox:
-                    _activate_started_instant(
-                        platform,
-                        internal_name,
-                        max(1, int(startup_deadline - time.monotonic())),
+                    result = platform.sandbox(internal_name).run(
+                        ["sh", "-c", wrapper],
+                        timeout_seconds=int(item.get("timeout_seconds") or 300),
                     )
-            if started_sandbox or not status.ready:
-                if startup_policy != "start-if-stopped":
-                    raise RuntimeError(
-                        "sandbox must be running and ready before a scheduled command"
+                    output, exit_code = result.output, result.exit_code
+                    break
+                except RunCanceled:
+                    raise
+                except Exception as exc:
+                    if attempt >= effective_attempts or not _retryable_infrastructure_failure(exc, stage):
+                        raise
+                    message = f"attempt {attempt} {stage}: {type(exc).__name__}: {exc}"[:2048]
+                    attempt_errors.append(message)
+                    delay = min(retry_backoff * (2 ** (attempt - 1)), 300)
+                    store.update_run(
+                        tenant,
+                        run_id,
+                        "retrying",
+                        attempt=attempt,
+                        max_attempts=effective_attempts,
+                        retry_in_seconds=delay,
+                        error=message,
                     )
-                _wait_ready(
-                    store,
-                    platform,
-                    tenant,
-                    run_id,
-                    internal_name,
-                    max(1, int(startup_deadline - time.monotonic())),
-                )
-            pid_file = f"/tmp/gvisor-automation-{run_id}.pid"
-            command = shlex.join([str(value) for value in item.get("command", [])])
-            wrapper = f"umask 077; echo $$ > {shlex.quote(pid_file)}; exec {command}"
-            result = platform.sandbox(internal_name).run(
-                ["sh", "-c", wrapper],
-                timeout_seconds=int(item.get("timeout_seconds") or 300),
-            )
-            output, exit_code = result.output, result.exit_code
+                    LOGGER.warning(
+                        "retrying instant sandbox run %s attempt %s/%s after %s",
+                        run_id,
+                        attempt,
+                        effective_attempts,
+                        message,
+                    )
+                    _wait_retry_backoff(store, tenant, run_id, delay)
         else:
             raise RuntimeError("unsupported internal automation action")
     except RunCanceled as exc:
@@ -303,9 +405,14 @@ def execute(store: ControlPlaneStore, item: dict[str, Any]) -> None:
         "sandbox_started": started_sandbox,
         "sandbox_stopped": stopped_sandbox,
     }
+    if max_attempts > 1 and instant_sandbox:
+        details.update({"attempt": attempt or 1, "max_attempts": max_attempts})
+    if attempt_errors:
+        details["attempt_errors"] = attempt_errors
     if failure is not None:
         if isinstance(failure, RunCanceled):
             store.update_run(tenant, run_id, "canceled", error=str(failure)[:2048], **details)
+            return "canceled"
         else:
             store.update_run(
                 tenant,
@@ -314,7 +421,7 @@ def execute(store: ControlPlaneStore, item: dict[str, Any]) -> None:
                 error=f"{type(failure).__name__}: {failure}"[:2048],
                 **details,
             )
-        return
+            return "failed"
 
     current = store.get_run(tenant, run_id)
     if current.get("cancel_requested"):
@@ -325,7 +432,7 @@ def execute(store: ControlPlaneStore, item: dict[str, Any]) -> None:
             output=output[: int(os.getenv("GVISOR_APP_AUTOMATION_MAX_OUTPUT_CHARS", "100000"))],
             **details,
         )
-        return
+        return "canceled"
     store.update_run(
         tenant,
         run_id,
@@ -334,6 +441,7 @@ def execute(store: ControlPlaneStore, item: dict[str, Any]) -> None:
         output=output[: int(os.getenv("GVISOR_APP_AUTOMATION_MAX_OUTPUT_CHARS", "100000"))],
         **details,
     )
+    return "succeeded" if exit_code == 0 else "failed"
 
 
 def reconcile_once(store: ControlPlaneStore, worker: str) -> int:
@@ -344,13 +452,15 @@ def reconcile_once(store: ControlPlaneStore, worker: str) -> int:
             due,
             worker,
             now,
-            lease_seconds=int(due.get("timeout_seconds") or 300) + 60,
+            lease_seconds=_execution_lease_seconds(due),
         )
         if item is None:
             continue
         claimed += 1
         try:
-            execute(store, item)
+            status = execute(store, item)
+            if item.get("resource_type") == "job":
+                store.finish_job(item, status)
         except Exception:
             LOGGER.exception("automation dispatch failed before a run result could be recorded")
         finally:

@@ -160,6 +160,76 @@ def test_scheduler_recreates_and_deletes_instant_runtime_after_run() -> None:
     assert store.update_run.call_args.kwargs["sandbox_stopped"] is True
 
 
+def test_scheduler_retries_infrastructure_failure_in_fresh_instant_pod() -> None:
+    tenant = "9" * 24
+    item = {
+        "tenant_id": tenant,
+        "run_id": "run-spot-retry",
+        "sandbox": "disposable",
+        "action": "exec",
+        "command": ["python", "job.py"],
+        "startup_policy": "start-if-stopped",
+        "shutdown_policy": "stop-after-run",
+        "startup_timeout_seconds": 120,
+        "max_attempts": 3,
+        "retry_backoff_seconds": 5,
+    }
+    store = MagicMock()
+    store.get_run.return_value = {}
+    store.acquire_sandbox_lifecycle.return_value = True
+    platform = MagicMock()
+    platform.status.return_value = SimpleNamespace(stopped=True, ready=False)
+    platform.sandbox_spec.return_value = SimpleNamespace(ephemeral_workspace=object())
+    platform.sandbox.return_value.run.side_effect = [
+        RuntimeError("pod disappeared during exec"),
+        SimpleNamespace(output="done\n", exit_code=0),
+    ]
+
+    with (
+        patch.object(automation_worker, "_platform", return_value=platform),
+        patch.object(automation_worker, "_prepare_start"),
+        patch.object(automation_worker, "_activate_started_instant"),
+        patch.object(automation_worker, "_wait_ready"),
+        patch.object(automation_worker, "_wait_retry_backoff") as backoff,
+    ):
+        automation_worker.execute(store, item)
+
+    internal_name = f"cgpt-{tenant}-disposable"
+    assert platform.start.call_count == 2
+    assert platform.sandbox.return_value.run.call_count == 2
+    assert platform.stop.call_count == 2  # recreate before retry, delete after success
+    platform.stop.assert_called_with(internal_name, wait=True, timeout_seconds=300)
+    backoff.assert_called_once_with(store, tenant, "run-spot-retry", 5)
+    assert store.update_run.call_args.args[:3] == (tenant, "run-spot-retry", "succeeded")
+    assert store.update_run.call_args.kwargs["attempt"] == 2
+    assert store.update_run.call_args.kwargs["max_attempts"] == 3
+    assert len(store.update_run.call_args.kwargs["attempt_errors"]) == 1
+
+
+def test_reconciler_completes_one_shot_job_after_terminal_run() -> None:
+    store = MagicMock()
+    due = {
+        "tenant_id": "8" * 24,
+        "resource_key": "JOB#once",
+        "resource_type": "job",
+        "kind": "SandboxJob",
+        "name": "once",
+        "sandbox": "instant",
+        "action": "exec",
+        "timeout_seconds": 30,
+        "max_attempts": 3,
+    }
+    claimed = {**due, "run_id": "run-once", "lease_owner": "worker"}
+    store.due.return_value = [due]
+    store.claim.return_value = claimed
+
+    with patch.object(automation_worker, "execute", return_value="succeeded"):
+        assert automation_worker.reconcile_once(store, "worker") == 1
+
+    store.finish_job.assert_called_once_with(claimed, "succeeded")
+    store.release_claim.assert_called_once_with(claimed)
+
+
 def test_scheduler_deletes_preexisting_instant_runtime_after_run() -> None:
     tenant = "f" * 24
     item = {

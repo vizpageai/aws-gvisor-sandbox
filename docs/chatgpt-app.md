@@ -283,6 +283,101 @@ chatgpt_app_iam_role_name    = "gvisor-chatgpt-app"
 Pass Terraform outputs into `GVISOR_APP_PUBLIC_SITE_BUCKET` and
 `GVISOR_APP_CLOUDFRONT_DOMAIN`.
 
+## Optional public sandbox applications
+
+The public-app module is disabled by default and has separate switches for
+temporary previews and production copies:
+
+```text
+GVISOR_APP_PUBLIC_APPS_ENABLED=false
+GVISOR_APP_PUBLIC_APP_PREVIEWS_ENABLED=false
+GVISOR_APP_PUBLIC_APP_DEPLOYMENTS_ENABLED=false
+GVISOR_APP_PUBLIC_APP_SCALING_ENABLED=false
+```
+
+When enabled, `expose_sandbox_app` creates a temporary HTTPS route to one port
+of an existing running sandbox. It creates only a private ClusterIP Service, an
+ALB Ingress-group rule, and a port-scoped NetworkPolicy. The preview expires
+automatically and disabling it does not stop or modify the sandbox.
+
+`deploy_sandbox_app` is intentionally different: it runs an optional build in
+the durable development sandbox, validates and stores an immutable workspace
+archive in the tenant's S3 home, and creates a separate restricted production
+deployment. Production replicas never use EBS: each replica receives a bounded
+ephemeral workspace, verifies and extracts the same SHA-256-addressed S3
+release at startup, and starts the declared command. The development sandbox
+remains unchanged. Deleting the deployment removes its route and compute while
+retaining the immutable S3 release for audit or rollback.
+
+When the independent scaling switch is enabled, `scale_deployed_app` changes
+the replica count without exposing Kubernetes. One ClusterIP Service balances
+across all ready replicas, readiness probes keep starting replicas out of
+traffic, replicas are preferentially spread across nodes and availability
+zones, and Karpenter supplies node capacity. Replica counts are bounded by both
+`GVISOR_APP_PUBLIC_APP_MAX_REPLICAS` and the user's plan-wide concurrent compute
+limit. Every running replica consumes compute credit. Application state must
+remain in PostgreSQL or S3 because replica filesystems are disposable.
+
+Configure the shared ALB before enabling either subfeature:
+
+```text
+GVISOR_APP_PUBLIC_APP_DOMAIN=apps.vizpageai.com
+GVISOR_APP_PUBLIC_APP_ALB_GROUP=gvisor-public
+GVISOR_APP_PUBLIC_APP_CERTIFICATE_ARN=arn:aws:acm:us-east-1:...:certificate/...
+GVISOR_APP_PUBLIC_APP_INGRESS_CIDRS=<comma-separated ALB subnet CIDRs>
+```
+
+The ALB source CIDRs must be explicit. Do not use `0.0.0.0/0`; the sandbox Pod
+has no public IP and accepts its exposed port only from those ALB subnets. The
+controller checks health over loopback from inside the owned sandbox instead
+of opening an additional controller-to-tenant network path. Create one wildcard DNS record from
+`*.apps.vizpageai.com` to the existing ALB. The master switch removes all MCP
+tools when false, while existing sandbox creation and networking remain
+unchanged.
+
+Disable new operations first, then remove any previously created public routes:
+
+```bash
+kubectl delete ingress,service,networkpolicy -A \
+  -l app.kubernetes.io/managed-by=gvisor-chatgpt-app,sandbox.gvisor.dev/public-app
+```
+
+This rollback does not delete development sandboxes. Production copies should
+normally be removed first with `delete_deployed_app` so their compute is also
+deleted.
+
+## Asynchronous instant jobs
+
+`SandboxSchedule` exec actions can start a stopped sandbox, execute a bounded
+command in the background, and stop it afterward. Set `startupPolicy` to
+`start-if-stopped` and `shutdownPolicy` to `stop-after-run`. For an instant
+sandbox, infrastructure failures are retried in a newly created disposable Pod;
+ordinary nonzero command exits and command timeouts are not replayed because the
+command may have already produced external side effects. `maxAttempts` defaults
+to 3 for scheduled exec actions and is operator-capped by
+`GVISOR_APP_MAX_JOB_ATTEMPTS` (default 5). Retry backoff is exponential from
+`retryBackoffSeconds` and capped at 300 seconds.
+
+Each command receives `SANDBOX_JOB_ID` and `SANDBOX_JOB_ATTEMPT`. Execution is
+at least once, so applications should use the job ID as an idempotency key and
+write durable progress to tenant S3 or PostgreSQL. The instant `emptyDir`
+workspace is deliberately discarded between attempts.
+
+For immediate work, `submit_sandbox_job` creates a one-shot `SandboxJob`
+against an existing instant sandbox definition. Submission returns after the
+job is durably queued; the existing automation worker starts it asynchronously,
+and the job is removed from the due index after success, application failure,
+cancellation, or exhausted infrastructure retries. Use `list_sandbox_jobs` for
+the retained job phase and `list_automation_runs`/`get_automation_run` for each
+run's output. Jobs and run history expire through DynamoDB TTL after the
+configured retention period.
+
+Set `GVISOR_APP_INSTANT_SPOT_ENABLED=true` to leave instant capacity type
+unconstrained. The mixed Karpenter NodePools then prefer Spot and fall back to
+On-Demand when no suitable Spot offering is available. Set it to `false` to add
+a hard `karpenter.sh/capacity-type=on-demand` selector to CPU and fractional-GPU
+instant Pods and warm-pool members.
+
 ## GPU sandboxes
 
 Set `GVISOR_APP_GPU_ENABLED=true` to expose GPU discovery and creation. Call
@@ -375,10 +470,12 @@ The production GPU tool defaults to the digest-pinned private ECR build of
 `Dockerfile.sandbox-cuda-devel`, so CUDA source can be compiled with `nvcc`
 without installing a compiler into each sandbox.
 
-The production CPU `create_sandbox` tool uses separate digest-pinned official
-Docker Hub images. Select `python`, `node`, `cpp`, or `rust`; only the selected
-language image is pulled for that sandbox. The private polyglot build is not in
-the production CPU allowlist.
+The production `create_sandbox` tool uses administrator-reviewed, digest-pinned
+images. Call `list_sandbox_environments`, then select `python`, `node`, `cpp`,
+`rust`, or `blender`; only the selected image is pulled for that sandbox. GPU
+sandboxes accept the advertised `cuda` and `blender-gpu` aliases separately.
+Arbitrary registry references remain rejected. The private polyglot build is
+not in the production CPU allowlist.
 
 CPU sandboxes default to the `restricted` security profile, which drops every
 Linux capability. Select `developer` only when runtime system-package installation

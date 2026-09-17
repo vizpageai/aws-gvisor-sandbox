@@ -8,7 +8,7 @@ ubuntu_release  = "24.04"
 cluster_endpoint_public_access_cidrs = ["203.0.113.10/32"]
 high_availability_nat_gateway        = true
 
-gvisor_node_instance_types = ["m7i.large", "m7a.large", "m6i.large", "m6a.large", "m5.large", "m5a.large"]
+gvisor_node_instance_types = ["c5.large", "c5a.large", "c6i.large", "c6a.large", "c7i.large", "c7a.large", "m5.large", "m5a.large", "m6i.large", "m6a.large", "m7i.large", "m7a.large", "r5.large", "r5a.large", "r6i.large", "r6a.large", "r7i.large", "r7a.large", "c6i.xlarge", "c6a.xlarge", "c7i.xlarge", "c7a.xlarge", "m6i.xlarge", "m6a.xlarge", "m7i.xlarge", "m7a.xlarge", "r6i.xlarge", "r6a.xlarge", "r7i.xlarge", "r7a.xlarge", "c6i.2xlarge", "c6a.2xlarge", "c7i.2xlarge", "c7a.2xlarge", "m6i.2xlarge", "m6a.2xlarge", "m7i.2xlarge", "m7a.2xlarge", "r6i.2xlarge", "r6a.2xlarge", "r7i.2xlarge", "r7a.2xlarge", "c6i.4xlarge", "c6a.4xlarge", "c7i.4xlarge", "c7a.4xlarge"]
 gvisor_max_size            = 4
 # Keep the common CPU environment resident on one ready worker. Pin it to the
 # AZ used for default EBS workspaces when predictable interactive latency is
@@ -48,10 +48,10 @@ g6f_instant_gpu_instance_types = ["g6f.large", "g6f.xlarge"]
 g6f_instant_gpu_max_nodes      = 3
 # g6f_nvproxy_bundle_s3_key    = "platform/gvisor/20260831.0/gvisor-vgpu-<sha256-prefix>.tar.bz2"
 # g6f_nvproxy_bundle_sha256    = "replace-with-reviewed-build-sha256"
-gpu_node_instance_types = ["g4dn.2xlarge", "g4dn.4xlarge", "g4dn.8xlarge", "g5.2xlarge", "g5.4xlarge", "g5.8xlarge", "g6.2xlarge", "g6.4xlarge", "g6.8xlarge", "g7.4xlarge", "g7.8xlarge", "g7e.4xlarge", "g7e.8xlarge"]
+gpu_node_instance_types = ["g4dn.xlarge", "g4dn.2xlarge", "g4dn.4xlarge", "g4dn.8xlarge", "g5.xlarge", "g5.2xlarge", "g5.4xlarge", "g5.8xlarge", "g6.xlarge", "g6.2xlarge", "g6.4xlarge", "g6.8xlarge", "g7.4xlarge", "g7.8xlarge", "g7e.4xlarge", "g7e.8xlarge"]
 gpu_max_size            = 3
 gpu_accelerator_label   = "nvidia-gpu"
-gpu_spot_node_instance_types = ["g4dn.2xlarge", "g4dn.4xlarge", "g4dn.8xlarge", "g5.2xlarge", "g5.4xlarge", "g5.8xlarge", "g6.2xlarge", "g6.4xlarge", "g6.8xlarge", "g7.4xlarge", "g7.8xlarge", "g7e.4xlarge", "g7e.8xlarge"]
+gpu_spot_node_instance_types = ["g4dn.xlarge", "g4dn.2xlarge", "g4dn.4xlarge", "g4dn.8xlarge", "g5.xlarge", "g5.2xlarge", "g5.4xlarge", "g5.8xlarge", "g6.xlarge", "g6.2xlarge", "g6.4xlarge", "g6.8xlarge", "g7.4xlarge", "g7.8xlarge", "g7e.4xlarge", "g7e.8xlarge"]
 gpu_operator_chart_version = "v26.3.3"
 gpu_driver_version         = "590.48.01"
 gpu_ubuntu_eks_ami_build   = "20260714"
@@ -74,6 +74,11 @@ tags = {
 # logs, management-only CloudTrail, and daily backups of tagged durable EBS volumes.
 enable_production_operations = false
 # operations_alert_email = "operator@example.com"
+
+# Optional public preview/deployment routes reuse the production ALB. Create an
+# ACM wildcard certificate and a *.apps DNS CNAME before enabling.
+enable_public_sandbox_apps = false
+# public_sandbox_app_certificate_arn = "arn:aws:acm:us-east-1:123456789012:certificate/..."
 
 # Multi-tenant PostgreSQL (production defaults keep one cross-AZ failover reader).
 enable_chatgpt_multi_tenancy      = false

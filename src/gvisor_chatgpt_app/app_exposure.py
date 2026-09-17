@@ -1,0 +1,484 @@
+from __future__ import annotations
+
+import builtins
+import hashlib
+import io
+import os
+import re
+import tarfile
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import PurePosixPath
+from typing import Any, Literal
+
+from gvisor_sandbox.platform import KIND_LABEL, NAME_LABEL
+
+AppKind = Literal["preview", "deployment"]
+APP_RESOURCE_PREFIX = "APP#"
+SAFE_APP_RE = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,22}[a-z0-9])?")
+PUBLIC_ID_RE = re.compile(r"[a-f0-9]{16}")
+RESERVED_PORTS = {2375, 2376, 5432}
+SENSITIVE_RELEASE_NAMES = {
+    ".env",
+    ".npmrc",
+    ".pypirc",
+    "auth.json",
+    "credentials",
+    "id_dsa",
+    "id_ed25519",
+    "id_rsa",
+}
+
+
+def feature_enabled() -> bool:
+    return os.getenv("GVISOR_APP_PUBLIC_APPS_ENABLED", "false").lower() in {"1", "true", "yes"}
+
+
+def previews_enabled() -> bool:
+    return feature_enabled() and os.getenv("GVISOR_APP_PUBLIC_APP_PREVIEWS_ENABLED", "false").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def deployments_enabled() -> bool:
+    return feature_enabled() and os.getenv("GVISOR_APP_PUBLIC_APP_DEPLOYMENTS_ENABLED", "false").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def scaling_enabled() -> bool:
+    return deployments_enabled() and os.getenv("GVISOR_APP_PUBLIC_APP_SCALING_ENABLED", "false").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def safe_app_name(value: str) -> str:
+    normalized = value.strip().lower()
+    if not SAFE_APP_RE.fullmatch(normalized):
+        raise ValueError("app name must be 1-24 lowercase letters, numbers, or hyphens")
+    return normalized
+
+
+def safe_public_port(value: int) -> int:
+    port = int(value)
+    if not 1024 <= port <= 49151 or port in RESERVED_PORTS:
+        raise ValueError("public port must be 1024-49151 and cannot be a reserved platform port")
+    return port
+
+
+def safe_health_path(value: str) -> str:
+    if not value.startswith("/") or len(value) > 256 or any(ord(character) < 32 for character in value):
+        raise ValueError("health path must be an absolute path of at most 256 characters")
+    if "?" in value or "#" in value:
+        raise ValueError("health path cannot contain a query string or fragment")
+    return value
+
+
+def safe_source_path(value: str) -> str:
+    normalized = "/" + value.strip().lstrip("/")
+    normalized = normalized.rstrip("/") or "/workspace"
+    if normalized != "/workspace" and not normalized.startswith("/workspace/"):
+        raise ValueError("source path must stay within /workspace")
+    if any(part in {"", ".", ".."} for part in normalized.removeprefix("/").split("/")):
+        raise ValueError("source path must be normalized without traversal")
+    return normalized
+
+
+def validate_release_archive(content: bytes, *, maximum_bytes: int, maximum_files: int) -> None:
+    if not content or len(content) > maximum_bytes:
+        raise ValueError(f"application release must be 1-{maximum_bytes} bytes")
+    total = 0
+    count = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as archive:
+            for member in archive:
+                count += 1
+                if count > maximum_files:
+                    raise ValueError(f"application release exceeds {maximum_files} files")
+                if member.name in {".", "./"}:
+                    continue
+                path = member.name.removeprefix("./")
+                parts = [part for part in path.split("/") if part]
+                if member.name.startswith("/") or any(part in {".", ".."} for part in parts):
+                    raise ValueError("application release contains an unsafe path")
+                if member.islnk() or member.isdev():
+                    raise ValueError("application release cannot contain hard links or device files")
+                if member.issym():
+                    link = PurePosixPath(member.linkname)
+                    if link.is_absolute():
+                        raise ValueError("application release contains an unsafe symbolic link")
+                    resolved: list[str] = []
+                    for part in PurePosixPath(path).parent.joinpath(link).parts:
+                        if part in {"", "."}:
+                            continue
+                        if part == "..":
+                            if not resolved:
+                                raise ValueError("application release contains an unsafe symbolic link")
+                            resolved.pop()
+                        else:
+                            resolved.append(part)
+                    if not resolved:
+                        raise ValueError("application release contains an unsafe symbolic link")
+                lowered = [part.lower() for part in parts]
+                if any(part in SENSITIVE_RELEASE_NAMES or part.startswith(".env.") for part in lowered):
+                    raise ValueError("application release contains a blocked credential file")
+                if member.isfile():
+                    total += member.size
+                    if total > maximum_bytes * 4:
+                        raise ValueError("application release expands beyond the configured limit")
+    except (tarfile.TarError, OSError) as exc:
+        raise ValueError("application release is not a valid gzip tar archive") from exc
+
+
+@dataclass(frozen=True)
+class PublicApp:
+    tenant_id: str
+    name: str
+    kind: AppKind
+    sandbox: str
+    internal_sandbox: str
+    namespace: str
+    public_id: str
+    port: int
+    health_path: str
+    hostname: str
+    status: str = "ready"
+    source_sandbox: str | None = None
+    release_key: str | None = None
+    start_command: builtins.list[str] | None = None
+    storage: str | None = None
+    replicas: int = 1
+    expires_at: int | None = None
+    created_at: str = ""
+
+    @property
+    def resource_name(self) -> str:
+        if not PUBLIC_ID_RE.fullmatch(self.public_id):
+            raise ValueError("public app ID is invalid")
+        return f"gvs-app-{self.public_id}"
+
+    def public(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "name": self.name,
+            "kind": self.kind,
+            "sandbox": self.sandbox,
+            "port": self.port,
+            "health_path": self.health_path,
+            "url": f"https://{self.hostname}",
+            "status": self.status,
+            "replicas": self.replicas,
+            "expires_at": self.expires_at,
+            "created_at": self.created_at,
+        }
+        if self.source_sandbox:
+            result["source_sandbox"] = self.source_sandbox
+        if self.release_key:
+            result["release"] = self.release_key.rsplit("/", 1)[-1].removesuffix(".tar.gz")
+        return result
+
+
+class PublicAppStore:
+    """Tenant-keyed public-app registrations in the existing control-plane table."""
+
+    def __init__(self, table: Any) -> None:
+        self.table = table
+
+    @classmethod
+    def from_environment(cls) -> PublicAppStore:
+        import boto3
+
+        name = os.getenv("GVISOR_APP_PUBLIC_APP_TABLE") or os.environ["GVISOR_APP_AUTOMATION_TABLE"]
+        table = boto3.resource("dynamodb", region_name=os.getenv("AWS_REGION", "us-east-1")).Table(name)
+        return cls(table)
+
+    def create(self, app: PublicApp) -> PublicApp:
+        maximum = int(os.getenv("GVISOR_APP_PUBLIC_APP_MAX_PER_TENANT", "3"))
+        if not 1 <= maximum <= 50:
+            raise RuntimeError("public app quota must be between 1 and 50")
+        if len(self.list(app.tenant_id)) >= maximum:
+            raise PermissionError(f"public app quota reached ({maximum})")
+        item = {
+            "tenant_id": app.tenant_id,
+            "resource_key": f"{APP_RESOURCE_PREFIX}{safe_app_name(app.name)}",
+            "resource_type": "public_app",
+            "name": app.name,
+            "kind": app.kind,
+            "sandbox": app.sandbox,
+            "internal_sandbox": app.internal_sandbox,
+            "namespace": app.namespace,
+            "public_id": app.public_id,
+            "port": app.port,
+            "health_path": app.health_path,
+            "hostname": app.hostname,
+            "status": app.status,
+            "source_sandbox": app.source_sandbox or "",
+            "release_key": app.release_key or "",
+            "start_command": app.start_command or [],
+            "storage": app.storage or "",
+            "replicas": app.replicas,
+            "expires_at": app.expires_at or 0,
+            "created_at": app.created_at or datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if app.kind == "preview" and app.expires_at:
+            shard = int(hashlib.sha256(app.tenant_id.encode()).hexdigest(), 16) % 16
+            item["dispatch_partition"] = f"due-{shard:02d}"
+            item["next_run"] = app.expires_at
+        self.table.put_item(Item=item, ConditionExpression="attribute_not_exists(resource_key)")
+        return self.get(app.tenant_id, app.name)
+
+    def get(self, tenant_id: str, name: str) -> PublicApp:
+        item = self.table.get_item(
+            Key={"tenant_id": tenant_id, "resource_key": f"{APP_RESOURCE_PREFIX}{safe_app_name(name)}"},
+            ConsistentRead=True,
+        ).get("Item")
+        if not item:
+            raise KeyError(f"public app {name!r} does not exist")
+        return self._app(item)
+
+    def list(self, tenant_id: str) -> builtins.list[PublicApp]:
+        response = self.table.query(
+            KeyConditionExpression="tenant_id = :tenant AND begins_with(resource_key, :prefix)",
+            ExpressionAttributeValues={":tenant": tenant_id, ":prefix": APP_RESOURCE_PREFIX},
+            ConsistentRead=True,
+        )
+        return [self._app(item) for item in response.get("Items", [])]
+
+    def delete(self, tenant_id: str, name: str) -> PublicApp:
+        app = self.get(tenant_id, name)
+        self.table.delete_item(
+            Key={"tenant_id": tenant_id, "resource_key": f"{APP_RESOURCE_PREFIX}{app.name}"},
+            ConditionExpression="attribute_exists(resource_key)",
+        )
+        return app
+
+    def update_replicas(
+        self,
+        tenant_id: str,
+        name: str,
+        replicas: int,
+        *,
+        expected_replicas: int,
+    ) -> PublicApp:
+        if replicas < 1:
+            raise ValueError("application replicas must be at least 1")
+        self.table.update_item(
+            Key={"tenant_id": tenant_id, "resource_key": f"{APP_RESOURCE_PREFIX}{safe_app_name(name)}"},
+            UpdateExpression="SET #replicas=:replicas, updated_at=:updated",
+            ConditionExpression=(
+                "attribute_exists(resource_key) AND #kind=:deployment AND "
+                "(#replicas=:expected OR (attribute_not_exists(#replicas) AND :expected=:one))"
+            ),
+            ExpressionAttributeNames={"#kind": "kind", "#replicas": "replicas"},
+            ExpressionAttributeValues={
+                ":replicas": replicas,
+                ":expected": expected_replicas,
+                ":one": 1,
+                ":updated": datetime.now(timezone.utc).isoformat(),
+                ":deployment": "deployment",
+            },
+        )
+        return self.get(tenant_id, name)
+
+    def expired(self, now: int, *, shards: int = 16, limit: int = 50) -> builtins.list[PublicApp]:
+        items: builtins.list[PublicApp] = []
+        for shard in range(shards):
+            response = self.table.query(
+                IndexName="due-index",
+                KeyConditionExpression="dispatch_partition = :partition AND next_run <= :now",
+                FilterExpression="resource_type = :type",
+                ExpressionAttributeValues={
+                    ":partition": f"due-{shard:02d}",
+                    ":now": now,
+                    ":type": "public_app",
+                },
+                Limit=max(1, limit - len(items)),
+            )
+            items.extend(self._app(item) for item in response.get("Items", []))
+            if len(items) >= limit:
+                break
+        return items[:limit]
+
+    def claim_expired(self, app: PublicApp, now: int) -> bool:
+        from botocore.exceptions import ClientError
+
+        try:
+            self.table.update_item(
+                Key={"tenant_id": app.tenant_id, "resource_key": f"{APP_RESOURCE_PREFIX}{app.name}"},
+                UpdateExpression="SET cleanup_lease_expires=:lease",
+                ConditionExpression=(
+                    "expires_at <= :now AND (attribute_not_exists(cleanup_lease_expires) "
+                    "OR cleanup_lease_expires < :now)"
+                ),
+                ExpressionAttributeValues={":lease": now + 300, ":now": now},
+            )
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    @staticmethod
+    def _app(item: dict[str, Any]) -> PublicApp:
+        return PublicApp(
+            tenant_id=str(item["tenant_id"]),
+            name=str(item["name"]),
+            kind=str(item["kind"]),  # type: ignore[arg-type]
+            sandbox=str(item["sandbox"]),
+            internal_sandbox=str(item["internal_sandbox"]),
+            namespace=str(item["namespace"]),
+            public_id=str(item["public_id"]),
+            port=int(item["port"]),
+            health_path=str(item.get("health_path") or "/"),
+            hostname=str(item["hostname"]),
+            status=str(item.get("status") or "ready"),
+            source_sandbox=str(item.get("source_sandbox") or "") or None,
+            release_key=str(item.get("release_key") or "") or None,
+            start_command=[str(value) for value in item.get("start_command", [])] or None,
+            storage=str(item.get("storage") or "") or None,
+            replicas=int(item.get("replicas") or 1),
+            expires_at=int(item.get("expires_at") or 0) or None,
+            created_at=str(item.get("created_at") or ""),
+        )
+
+
+class PublicAppResources:
+    """Controller-owned Service, Ingress, and ingress-only NetworkPolicy."""
+
+    def __init__(self, core: Any, networking: Any) -> None:
+        self.core = core
+        self.networking = networking
+
+    @classmethod
+    def from_platform(cls, platform: Any) -> PublicAppResources:
+        from kubernetes import client
+
+        return cls(platform._core_api(), client.NetworkingV1Api())
+
+    @staticmethod
+    def _reconcile(create: Any, patch: Any) -> None:
+        try:
+            create()
+        except Exception as exc:
+            if getattr(exc, "status", None) != 409:
+                raise
+            patch()
+
+    def apply(self, app: PublicApp) -> None:
+        from kubernetes import client
+
+        labels = {
+            "app.kubernetes.io/managed-by": "gvisor-chatgpt-app",
+            "sandbox.gvisor.dev/public-app": app.public_id,
+        }
+        service = client.V1Service(
+            metadata=client.V1ObjectMeta(name=app.resource_name, namespace=app.namespace, labels=labels),
+            spec=client.V1ServiceSpec(
+                type="ClusterIP",
+                selector={NAME_LABEL: app.internal_sandbox, KIND_LABEL: "sandbox"},
+                ports=[client.V1ServicePort(name="http", port=app.port, target_port=app.port, protocol="TCP")],
+            ),
+        )
+        self._reconcile(
+            lambda: self.core.create_namespaced_service(app.namespace, service),
+            lambda: self.core.patch_namespaced_service(app.resource_name, app.namespace, service),
+        )
+
+        cidrs = [
+            value.strip() for value in os.getenv("GVISOR_APP_PUBLIC_APP_INGRESS_CIDRS", "").split(",") if value.strip()
+        ]
+        if not cidrs:
+            raise RuntimeError("GVISOR_APP_PUBLIC_APP_INGRESS_CIDRS must identify the ALB source subnets")
+        peers = [client.V1NetworkPolicyPeer(ip_block=client.V1IPBlock(cidr=cidr)) for cidr in cidrs]
+        policy = client.V1NetworkPolicy(
+            metadata=client.V1ObjectMeta(name=app.resource_name, namespace=app.namespace, labels=labels),
+            spec=client.V1NetworkPolicySpec(
+                pod_selector=client.V1LabelSelector(
+                    match_labels={NAME_LABEL: app.internal_sandbox, KIND_LABEL: "sandbox"}
+                ),
+                policy_types=["Ingress"],
+                ingress=[
+                    client.V1NetworkPolicyIngressRule(
+                        _from=peers,
+                        ports=[client.V1NetworkPolicyPort(port=app.port, protocol="TCP")],
+                    )
+                ],
+            ),
+        )
+        self._reconcile(
+            lambda: self.networking.create_namespaced_network_policy(app.namespace, policy),
+            lambda: self.networking.patch_namespaced_network_policy(app.resource_name, app.namespace, policy),
+        )
+
+        annotations = {
+            "alb.ingress.kubernetes.io/group.name": os.getenv("GVISOR_APP_PUBLIC_APP_ALB_GROUP", "gvisor-public"),
+            "alb.ingress.kubernetes.io/scheme": "internet-facing",
+            "alb.ingress.kubernetes.io/target-type": "ip",
+            "alb.ingress.kubernetes.io/listen-ports": '[{"HTTPS":443}]',
+            "alb.ingress.kubernetes.io/healthcheck-path": app.health_path,
+            "alb.ingress.kubernetes.io/success-codes": "200-399",
+        }
+        certificate = os.getenv("GVISOR_APP_PUBLIC_APP_CERTIFICATE_ARN", "").strip()
+        if certificate:
+            annotations["alb.ingress.kubernetes.io/certificate-arn"] = certificate
+        ingress = client.V1Ingress(
+            metadata=client.V1ObjectMeta(
+                name=app.resource_name,
+                namespace=app.namespace,
+                labels=labels,
+                annotations=annotations,
+            ),
+            spec=client.V1IngressSpec(
+                ingress_class_name="alb",
+                rules=[
+                    client.V1IngressRule(
+                        host=app.hostname,
+                        http=client.V1HTTPIngressRuleValue(
+                            paths=[
+                                client.V1HTTPIngressPath(
+                                    path="/",
+                                    path_type="Prefix",
+                                    backend=client.V1IngressBackend(
+                                        service=client.V1IngressServiceBackend(
+                                            name=app.resource_name,
+                                            port=client.V1ServiceBackendPort(number=app.port),
+                                        )
+                                    ),
+                                )
+                            ]
+                        ),
+                    )
+                ],
+            ),
+        )
+        self._reconcile(
+            lambda: self.networking.create_namespaced_ingress(app.namespace, ingress),
+            lambda: self.networking.patch_namespaced_ingress(app.resource_name, app.namespace, ingress),
+        )
+
+    def delete(self, app: PublicApp) -> None:
+        operations = (
+            lambda: self.networking.delete_namespaced_ingress(app.resource_name, app.namespace),
+            lambda: self.networking.delete_namespaced_network_policy(app.resource_name, app.namespace),
+            lambda: self.core.delete_namespaced_service(app.resource_name, app.namespace),
+        )
+        for operation in operations:
+            try:
+                operation()
+            except Exception as exc:
+                if getattr(exc, "status", None) != 404:
+                    raise
+
+
+def preview_expiration(seconds: int) -> int:
+    maximum = int(os.getenv("GVISOR_APP_PUBLIC_APP_PREVIEW_MAX_SECONDS", "86400"))
+    if not 300 <= seconds <= maximum <= 604800:
+        raise ValueError(f"preview expiration must be between 300 and {maximum} seconds")
+    return int(time.time()) + seconds

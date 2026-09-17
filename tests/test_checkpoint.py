@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import tarfile
@@ -17,6 +18,7 @@ from gvisor_checkpoint.controller import (
     _parse_helper_result,
 )
 from gvisor_sandbox import GPU, SandboxPlatform, SandboxSpec
+from gvisor_sandbox.platform import PROCESS_SUPERVISOR_SCRIPTS
 
 
 class CheckpointPlatformTests(unittest.TestCase):
@@ -239,6 +241,33 @@ class CheckpointHelperTests(unittest.TestCase):
 
 class CheckpointControllerTests(unittest.TestCase):
     @staticmethod
+    def _add_restore_compatibility_metadata(
+        controller: CheckpointController,
+        deployment: SimpleNamespace,
+        annotations: dict[str, str],
+    ) -> None:
+        template = deployment.spec.template
+        if not hasattr(template, "metadata"):
+            template.metadata = SimpleNamespace(annotations={})
+        container = template.spec.containers[0]
+        if not hasattr(container, "name"):
+            container.name = "sandbox"
+        if not hasattr(container, "command"):
+            container.command = ["sh", "-c", PROCESS_SUPERVISOR_SCRIPTS["v2"]]
+        supervisor_sha = CheckpointController._supervisor_identity(
+            template.spec, template.metadata.annotations
+        )[1]
+        annotations.update(
+            {
+                f"{LATEST_PREFIX}podSpecSha256": controller._checkpoint_spec_digest(
+                    template.spec
+                ),
+                f"{LATEST_PREFIX}supervisorVersion": "v2",
+                f"{LATEST_PREFIX}supervisorSha256": supervisor_sha,
+            }
+        )
+
+    @staticmethod
     def _gpu_deployment() -> SimpleNamespace:
         return SimpleNamespace(
             spec=SimpleNamespace(
@@ -387,7 +416,14 @@ class CheckpointControllerTests(unittest.TestCase):
             spec=SimpleNamespace(
                 node_name="node-a",
                 runtime_class_name="gvisor",
-                containers=[SimpleNamespace(image="python@sha256:test", resources=None)],
+                containers=[
+                    SimpleNamespace(
+                        name="sandbox",
+                        image="python@sha256:test",
+                        resources=None,
+                        command=["sh", "-c", PROCESS_SUPERVISOR_SCRIPTS["v2"]],
+                    )
+                ],
             ),
             status=SimpleNamespace(
                 phase="Running",
@@ -404,6 +440,7 @@ class CheckpointControllerTests(unittest.TestCase):
         controller.core = MagicMock()
         controller.core.list_namespaced_pod.return_value.items = [pod]
         controller.core.read_namespaced_pod.return_value = pod
+        deployment.spec.template = SimpleNamespace(spec=pod.spec)
         controller.core.read_node.return_value = SimpleNamespace(
             metadata=SimpleNamespace(
                 labels={
@@ -979,6 +1016,83 @@ class CheckpointControllerTests(unittest.TestCase):
             "node-a",
         )
 
+    def test_checkpoint_spec_digest_detects_supervisor_command_drift(self) -> None:
+        platform = SandboxPlatform(namespace="tenant-a")
+        original = platform._deployment("demo", SandboxSpec(), replicas=1)
+        changed = platform._deployment("demo", SandboxSpec(), replicas=1)
+
+        original_digest = CheckpointController._checkpoint_spec_digest(
+            original.spec.template.spec
+        )
+        changed.spec.template.spec.containers[0].command[2] += "\necho changed"
+
+        self.assertNotEqual(
+            original_digest,
+            CheckpointController._checkpoint_spec_digest(changed.spec.template.spec),
+        )
+
+    def test_restore_can_select_an_immutable_older_supervisor(self) -> None:
+        platform = SandboxPlatform(namespace="tenant-a")
+        current = platform._deployment("demo", SandboxSpec(), replicas=0)
+        checkpoint = platform._deployment("demo", SandboxSpec(), replicas=0)
+        checkpoint.spec.template.spec.containers[0].command = [
+            "sh",
+            "-c",
+            PROCESS_SUPERVISOR_SCRIPTS["v1"],
+        ]
+        old_script = PROCESS_SUPERVISOR_SCRIPTS["v1"]
+
+        selected = CheckpointController._compatible_supervisor_script(
+            current.spec.template.spec,
+            "v1",
+            hashlib.sha256(old_script.encode()).hexdigest(),
+            CheckpointController._checkpoint_spec_digest(checkpoint.spec.template.spec),
+        )
+
+        self.assertEqual(selected, old_script)
+
+    def test_checkpoint_canonicalizes_transitionally_mislabeled_supervisor(self) -> None:
+        deployment = SandboxPlatform(namespace="tenant-a")._deployment(
+            "demo", SandboxSpec(), replicas=1
+        )
+        annotations = deployment.spec.template.metadata.annotations
+        annotations["sandbox.platform/process-supervisor"] = "v1"
+        annotations.pop("sandbox.platform/process-supervisor-sha256")
+
+        version, _ = CheckpointController._supervisor_identity(
+            deployment.spec.template.spec, annotations
+        )
+
+        self.assertEqual(version, "v2")
+
+    def test_restore_rejects_legacy_checkpoint_before_s3_or_helper(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(bucket="checkpoint-bucket")
+        deployment = SandboxPlatform(namespace="tenant-a")._deployment(
+            "demo", SandboxSpec(), replicas=0
+        )
+        deployment.metadata.annotations.update(
+            {
+                f"{LATEST_PREFIX}s3Bucket": "checkpoint-bucket",
+                f"{LATEST_PREFIX}s3Key": "checkpoints/tenant-a/demo/legacy.tar",
+                f"{LATEST_PREFIX}sha256": "a" * 64,
+            }
+        )
+        controller._managed_deployment = MagicMock(return_value=deployment)
+        controller.s3 = MagicMock()
+        controller._run_helper = MagicMock()
+
+        with self.assertRaisesRegex(RuntimeError, "predates pod-spec"):
+            controller._restore(
+                {
+                    "metadata": {"namespace": "tenant-a", "uid": "restore-a"},
+                    "spec": {"sandbox": "demo", "operation": "restore"},
+                }
+            )
+
+        controller.s3.head_object.assert_not_called()
+        controller._run_helper.assert_not_called()
+
     def test_helper_runtime_digest_matches_terraform_derivation(self) -> None:
         import hashlib
 
@@ -1028,6 +1142,9 @@ class CheckpointControllerTests(unittest.TestCase):
                     f"{LATEST_PREFIX}runtimeRelease": "20260817.0",
                     f"{LATEST_PREFIX}restoreFormat": "directory-v1",
                     f"{LATEST_PREFIX}image": "python:3.12-slim",
+                    f"{LATEST_PREFIX}podSpecSha256": "b" * 64,
+                    f"{LATEST_PREFIX}supervisorVersion": "v2",
+                    f"{LATEST_PREFIX}supervisorSha256": "c" * 64,
                 },
             )
         )
@@ -1317,6 +1434,7 @@ class CheckpointControllerTests(unittest.TestCase):
             ),
         )
         controller._managed_deployment = MagicMock(return_value=deployment)
+        self._add_restore_compatibility_metadata(controller, deployment, annotations)
         controller._workspace_binding = MagicMock(return_value={"zone": "us-east-1a"})
         controller._run_helper = MagicMock(
             side_effect=[
@@ -1375,6 +1493,7 @@ class CheckpointControllerTests(unittest.TestCase):
             ),
         )
         controller._managed_deployment = MagicMock(return_value=deployment)
+        self._add_restore_compatibility_metadata(controller, deployment, annotations)
         controller._workspace_binding = MagicMock(return_value=None)
         controller._run_helper = MagicMock(
             return_value={"nodeName": "node-a", "hostPath": "/var/lib/criu-dumps/checkpoint"}
@@ -1430,6 +1549,7 @@ class CheckpointControllerTests(unittest.TestCase):
             ),
         )
         controller._managed_deployment = MagicMock(return_value=deployment)
+        self._add_restore_compatibility_metadata(controller, deployment, annotations)
         controller._workspace_binding = MagicMock(return_value={"zone": "us-east-1a"})
         controller._run_helper = MagicMock(
             return_value={"nodeName": "node-a", "hostPath": "/var/lib/criu-dumps/checkpoint"}

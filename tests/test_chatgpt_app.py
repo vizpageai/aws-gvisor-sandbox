@@ -833,15 +833,18 @@ class ChatGptAppTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server._allowed_image("untrusted/image:latest")
 
-    def test_cpu_language_aliases_resolve_to_digest_pinned_official_images(self) -> None:
+    def test_cpu_environment_aliases_resolve_to_digest_pinned_images(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
             for alias, image in server.CPU_IMAGE_ALIASES.items():
                 with self.subTest(alias=alias):
-                    self.assertIn("docker.io/library/", image)
                     self.assertIn("@sha256:", image)
                     self.assertEqual(server._allowed_image(alias), image)
 
+            for alias in ("python", "node", "cpp", "rust"):
+                self.assertIn("docker.io/library/", server.CPU_IMAGE_ALIASES[alias])
+
             self.assertEqual(server._allowed_image("node:24-slim"), server.CPU_IMAGE_ALIASES["node"])
+            self.assertEqual(server._allowed_image("blender"), server.BLENDER_IMAGE)
 
     def test_gpu_image_allowlist(self) -> None:
         image = "pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime"
@@ -849,6 +852,10 @@ class ChatGptAppTests(unittest.TestCase):
             self.assertEqual(server._allowed_gpu_image(image), image)
             with self.assertRaises(ValueError):
                 server._allowed_gpu_image("untrusted/gpu:latest")
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(server._allowed_gpu_image("cuda"), server.DEFAULT_GPU_IMAGE)
+            self.assertEqual(server._allowed_gpu_image("blender-gpu"), server.BLENDER_IMAGE)
 
     def test_gpu_catalog_exposes_capabilities_without_instance_types(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
@@ -1277,6 +1284,15 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("SANDBOX_WORKSPACE_STORAGE_ENDPOINT", spec.env)
         ensure_storage.assert_not_called()
         self.assertFalse(platform.create.call_args.kwargs["wait"])
+
+    def test_instant_spot_switch_removes_or_restores_capacity_constraint(self) -> None:
+        with patch.dict(os.environ, {"GVISOR_APP_INSTANT_SPOT_ENABLED": "true"}, clear=True):
+            self.assertEqual(server._instant_node_selector(), {})
+        with patch.dict(os.environ, {"GVISOR_APP_INSTANT_SPOT_ENABLED": "false"}, clear=True):
+            self.assertEqual(
+                server._instant_node_selector(),
+                {"karpenter.sh/capacity-type": "on-demand"},
+            )
 
     async def test_instant_warm_claim_skips_tenant_reconciliation(self) -> None:
         platform = MagicMock()
