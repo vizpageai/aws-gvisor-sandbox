@@ -319,6 +319,7 @@ resource "kubernetes_ingress_v1" "mcp" {
       "alb.ingress.kubernetes.io/listen-ports" = jsonencode([{ HTTPS = 443 }])
       "alb.ingress.kubernetes.io/certificate-arn" = join(",", compact([
         var.chatgpt_mcp_certificate_arn,
+        var.atl_sandbox_certificate_arn,
         var.enable_public_sandbox_apps ? var.public_sandbox_app_certificate_arn : null,
       ]))
       "alb.ingress.kubernetes.io/ssl-policy"                   = "ELBSecurityPolicy-TLS13-1-2-2021-06"
@@ -343,6 +344,23 @@ resource "kubernetes_ingress_v1" "mcp" {
     ingress_class_name = "alb"
     rule {
       host = var.chatgpt_mcp_hostname
+      http {
+        path {
+          path      = "/"
+          path_type = "Prefix"
+          backend {
+            service {
+              name = "gvisor-chatgpt-edge"
+              port {
+                number = 8080
+              }
+            }
+          }
+        }
+      }
+    }
+    rule {
+      host = var.atl_sandbox_hostname
       http {
         path {
           path      = "/"

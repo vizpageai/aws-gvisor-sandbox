@@ -508,26 +508,26 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:7dc404f673f252fb6fcc11dc6c67dda12c633ce8519d69b05d744545d038c483
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:17531180eb3326a4e199f68aa64d9c0bb7864e088589540336906ed3ea91f5ef
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
           containerPort: 8000
         env:
         - name: GVISOR_APP_RESOURCE_URL
-          value: https://sandbox.vizpageai.com/mcp
+          value: https://atl.vizpageai.com/mcp
         - name: GVISOR_APP_OAUTH_ISSUER
           value: https://cognito-idp.us-east-1.amazonaws.com/us-east-1_hT4ArhIzL
         - name: GVISOR_APP_OAUTH_AUDIENCE
-          value: https://sandbox.vizpageai.com/mcp
+          value: https://atl.vizpageai.com/mcp
         - name: GVISOR_APP_COGNITO_DOMAIN
           value: https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com
         - name: GVISOR_APP_COGNITO_CLIENT_ID
           value: 61nhpole2i44khde5l7m6sslug
         - name: GVISOR_APP_DASHBOARD_CALLBACK_URL
-          value: https://sandbox.vizpageai.com/dashboard/callback
+          value: https://atl.vizpageai.com/dashboard/callback
         - name: GVISOR_APP_DASHBOARD_LOGOUT_URL
-          value: https://sandbox.vizpageai.com/
+          value: https://atl.vizpageai.com/
         - name: GVISOR_APP_DASHBOARD_SESSION_SECRET
           valueFrom:
             secretKeyRef:
@@ -571,11 +571,11 @@ spec:
         - name: GVISOR_APP_STRIPE_PORTAL_CONFIGURATION_ID
           value: bpc_1UF1q7KB9B2zNTSNFHv1gVgA
         - name: GVISOR_APP_BILLING_SUCCESS_URL
-          value: https://sandbox.vizpageai.com/billing/success
+          value: https://atl.vizpageai.com/billing/success
         - name: GVISOR_APP_BILLING_CANCEL_URL
-          value: https://sandbox.vizpageai.com/billing/cancel
+          value: https://atl.vizpageai.com/billing/cancel
         - name: GVISOR_APP_BILLING_PORTAL_RETURN_URL
-          value: https://sandbox.vizpageai.com/billing/success
+          value: https://atl.vizpageai.com/billing/success
         - name: STRIPE_SECRET_KEY
           valueFrom:
             secretKeyRef:
@@ -705,9 +705,9 @@ spec:
         - name: GVISOR_APP_STORAGE_TOKEN_TTL_SECONDS
           value: "86400"
         - name: GVISOR_APP_SANDBOX_STORAGE_ENDPOINT
-          value: http://gvisor-chatgpt-storage.default.svc.cluster.local:8000/storage/v1
+          value: http://atl-sandbox-storage.default.svc.cluster.local:8000/storage/v1
         - name: GVISOR_APP_SANDBOX_EGRESS_PROXY
-          value: http://gvisor-egress-proxy.default.svc.cluster.local:3128
+          value: http://atl-sandbox-egress.default.svc.cluster.local:3128
         - name: GVISOR_APP_STORAGE_CLASS
           value: gvisor-gp3-encrypted
         - name: GVISOR_APP_STORAGE_RECONCILE_TIMEOUT_SECONDS
@@ -750,7 +750,7 @@ spec:
         - name: GVISOR_APP_CHECKPOINT_RESTORE
           value: "true"
         - name: GVISOR_APP_CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:7dc404f673f252fb6fcc11dc6c67dda12c633ce8519d69b05d744545d038c483
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:17531180eb3326a4e199f68aa64d9c0bb7864e088589540336906ed3ea91f5ef
         - name: GVISOR_APP_MAX_INSTANT_WORKSPACE_GIB
           value: "20"
         # Common disposable CPU profiles claim one-time-use, tenant-neutral
@@ -773,9 +773,9 @@ spec:
         - name: GVISOR_APP_INSTANT_WARM_POOL_IDLE_SECONDS
           value: "900"
         - name: GVISOR_APP_READ_SCOPE
-          value: https://sandbox.vizpageai.com/mcp/read
+          value: https://atl.vizpageai.com/mcp/read
         - name: GVISOR_APP_WRITE_SCOPE
-          value: https://sandbox.vizpageai.com/mcp/write
+          value: https://atl.vizpageai.com/mcp/write
         startupProbe:
           httpGet: {path: /health, port: 8000}
           periodSeconds: 2
@@ -859,6 +859,34 @@ spec:
   - name: storage-http
     port: 8000
     targetPort: 8000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: atl-sandbox-storage
+  namespace: default
+spec:
+  type: ClusterIP
+  selector:
+    app: gvisor-chatgpt-app
+  ports:
+  - name: storage-http
+    port: 8000
+    targetPort: 8000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: atl-sandbox-egress
+  namespace: default
+spec:
+  type: ClusterIP
+  selector:
+    app: gvisor-egress-proxy
+  ports:
+  - name: proxy
+    port: 3128
+    targetPort: proxy
 ---
 apiVersion: v1
 kind: Service

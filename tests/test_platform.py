@@ -822,13 +822,18 @@ class PlatformResourceTests(unittest.TestCase):
         apps = MagicMock()
         apps.read_namespaced_deployment.return_value = deployment
         with patch.object(self.platform, "_apps_api", return_value=apps):
-            self.platform.update_env("stored-agent", {"SANDBOX_STORAGE_TOKEN": "scoped", "NEW": "2"})
+            self.platform.update_env(
+                "stored-agent",
+                {"SANDBOX_STORAGE_TOKEN": "scoped", "NEW": "2"},
+                remove=("OLD",),
+            )
 
         body = apps.patch_namespaced_deployment.call_args.args[2]
         stored = self.platform._stored_spec(body["metadata"]["annotations"])
-        self.assertEqual(stored.env["OLD"], "1")
+        self.assertNotIn("OLD", stored.env)
         self.assertEqual(stored.env["NEW"], "2")
         env = {item["name"]: item["value"] for item in body["spec"]["template"]["spec"]["containers"][0]["env"]}
+        self.assertNotIn("OLD", env)
         self.assertEqual(env["SANDBOX_STORAGE_TOKEN"], "scoped")
 
     def test_update_runtime_policy_persists_labels_and_resets_expiration(self) -> None:

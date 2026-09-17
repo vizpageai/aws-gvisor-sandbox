@@ -125,7 +125,7 @@ output "vpc_cidr" {
 }
 
 output "mcp_alb_hostname" {
-  description = "ALB hostname to configure as the sandbox.vizpageai.com CNAME."
+  description = "ALB hostname used by both the MCP and ATL Sandbox website CNAME records."
   value       = try(kubernetes_ingress_v1.mcp[0].status[0].load_balancer[0].ingress[0].hostname, null)
 }
 

@@ -413,7 +413,7 @@ class ChatGptAppTests(unittest.TestCase):
         )
 
     @patch("gvisor_chatgpt_app.server.get_access_token")
-    def test_sandbox_storage_environment_contains_no_aws_credentials(self, get_token) -> None:
+    def test_sandbox_storage_environment_is_provider_neutral(self, get_token) -> None:
         get_token.return_value = self.token
         with patch.dict(
             os.environ,
@@ -425,12 +425,12 @@ class ChatGptAppTests(unittest.TestCase):
             clear=True,
         ):
             env = server._sandbox_s3_env("demo")
-        self.assertEqual(env["SANDBOX_S3_URI"], "s3://artifacts/users/c2adeaed6ed66c8b/home")
         self.assertIn("/cgpt-c2adeaed6ed66c8b-demo/home", env["SANDBOX_STORAGE_ENDPOINT"])
-        self.assertEqual(env["SANDBOX_ARTIFACT_S3_PREFIX"], "users/c2adeaed6ed66c8b/sandboxes/demo")
+        self.assertIn("/cgpt-c2adeaed6ed66c8b-demo/objects", env["SANDBOX_ARTIFACT_STORAGE_ENDPOINT"])
         self.assertIn("SANDBOX_STORAGE_TOKEN", env)
-        self.assertNotIn("AWS_ACCESS_KEY_ID", env)
-        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
+        public_environment = str(env).lower()
+        for private_term in ("aws", "amazon", "gvisor", "ec2", "s3"):
+            self.assertNotIn(private_term, public_environment)
 
     def test_workspace_path_blocks_traversal(self) -> None:
         self.assertEqual(server._workspace_path("reports/result.txt"), "/workspace/reports/result.txt")
@@ -894,6 +894,18 @@ class ChatGptAppTests(unittest.TestCase):
         self.assertEqual(payload["gpu"]["memory_gb"], 24)
         self.assertNotIn("node_selector", payload["gpu"])
         self.assertNotIn("instance", str(payload))
+        self.assertNotIn("namespace", payload)
+        self.assertNotIn("node_name", payload)
+        self.assertNotIn("runtime_class_name", payload)
+        self.assertNotIn("image", payload)
+        self.assertNotIn("gvisor", str(payload).lower())
+
+    def test_public_pages_use_atl_brand_without_infrastructure_provider_names(self) -> None:
+        pages = server._landing_html() + server._dashboard_html()
+
+        self.assertIn("ATL Sandbox", pages)
+        for private_term in ("VizPageAI Sandbox", "AWS", "Amazon", "gVisor", "EC2"):
+            self.assertNotIn(private_term.lower(), pages.lower())
 
     def test_codex_image_is_digest_pinned_and_separately_allowlisted(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
@@ -1002,6 +1014,22 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(tool=tool.name):
                 self.assertTrue(tool.is_async)
                 self.assertTrue(inspect.iscoroutinefunction(tool.fn))
+
+    async def test_public_tool_schema_hides_infrastructure_provider_details(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"GVISOR_APP_RESOURCE_URL": "https://sandbox.example", "GVISOR_APP_DEV_TOKEN": "secret"},
+            clear=True,
+        ):
+            app = server.create_app()
+
+        schema = "\n".join(
+            f"{tool.name} {tool.title} {tool.description} {tool.parameters}"
+            for tool in app._tool_manager.list_tools()
+        ).lower()
+        for private_term in ("amazonaws.com", "gvisor", "aws ", " ebs", "s3", "node_name", "runtime_class"):
+            with self.subTest(private_term=private_term):
+                self.assertNotIn(private_term, schema)
 
     async def test_lifecycle_tools_do_not_wait_for_kubernetes(self) -> None:
         platform = MagicMock()
@@ -1129,7 +1157,7 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
             "restoreFormat": "directory-v1",
             "image": "python@sha256:test",
         }
-        platform.update_env.side_effect = lambda *_args: events.append("environment")
+        platform.update_env.side_effect = lambda *_args, **_kwargs: events.append("environment")
         platform.request_restore.side_effect = lambda _name: events.append("restore") or {
             "metadata": {"name": "restore-request"}
         }
@@ -1234,8 +1262,8 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
             await app.call_tool("create_sandbox", {"sandbox": "stored"})
 
         env = platform.create.call_args.args[1].env
-        self.assertEqual(env["SANDBOX_S3_BUCKET"], "artifacts")
-        self.assertRegex(env["SANDBOX_S3_PREFIX"], r"^users/[0-9a-f]{16}/home$")
+        self.assertIn("/home", env["SANDBOX_STORAGE_ENDPOINT"])
+        self.assertIn("/objects", env["SANDBOX_ARTIFACT_STORAGE_ENDPOINT"])
         self.assertIn("SANDBOX_STORAGE_TOKEN", env)
 
     async def test_instant_sandbox_skips_ebs_and_is_disposable(self) -> None:
@@ -1645,8 +1673,7 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         spec = platform.create.call_args.args[1]
         self.assertIs(spec.database_proxy, proxy)
         self.assertEqual(spec.env["PGHOST"], "127.0.0.1")
-        self.assertEqual(spec.env["SANDBOX_S3_BUCKET"], "artifacts")
-        self.assertIn(f"users/{tenant}/home", spec.env["SANDBOX_S3_URI"])
+        self.assertIn(f"cgpt-{tenant}-gpu-product/home", spec.env["SANDBOX_STORAGE_ENDPOINT"])
         self.assertIn("SANDBOX_STORAGE_TOKEN", spec.env)
         self.assertEqual(spec.labels["gvisor-sandbox/owner"], tenant)
         # The virtual scheduler locates all sandbox types through this stable
@@ -1803,11 +1830,11 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         ):
             app = server.create_app()
             await app.call_tool(
-                "write_s3_text_artifact",
+                "write_object_text_artifact",
                 {"sandbox": "demo", "artifact_key": "site/index.html", "content": "<h1>Hello</h1>"},
             )
             await app.call_tool(
-                "create_private_s3_url",
+                "create_private_object_url",
                 {"sandbox": "demo", "artifact_key": "site/index.html", "expires_seconds": 300},
             )
             await app.call_tool(
@@ -1847,7 +1874,7 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
             patch.object(server, "_s3_client", return_value=s3),
         ):
             app = server.create_app()
-            await app.call_tool("list_s3_artifacts", {"sandbox": "demo"})
+            await app.call_tool("list_object_artifacts", {"sandbox": "demo"})
 
         self.assertRegex(s3.list_objects_v2.call_args.kwargs["Prefix"], r"/sandboxes/demo/$")
 
@@ -1914,5 +1941,5 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         platform.delete.assert_called_once_with(
             "cgpt-0123456789abcdef-demo", delete_storage=False
         )
-        self.assertFalse(result[1]["ebs_deleted"])
+        self.assertFalse(result[1]["persistent_storage_deleted"])
         self.assertTrue(result[1]["storage_retained"])

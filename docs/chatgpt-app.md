@@ -1,4 +1,4 @@
-# ChatGPT App for AWS gVisor sandboxes
+# ATL Sandbox ChatGPT App
 
 This project includes a headless ChatGPT App implemented as a streamable-HTTP
 MCP server. It lets ChatGPT create a tenant-scoped sandbox, run generated code,
@@ -9,13 +9,14 @@ For tenant-scoped Kubernetes-style scheduling without Kubernetes access, see the
 [virtual sandbox control plane](virtual-control-plane.md).
 
 The app does not disable or replace OpenAI's internal tools globally. When a
-conversation enables this app, its tool descriptions tell ChatGPT to use the
-AWS gVisor tools for code execution and persistent artifacts.
+conversation enables this app, its tool descriptions tell ChatGPT to use ATL
+Sandbox for code execution and persistent artifacts.
 
 ## Product dashboard
 
-The same service hosts a product landing page at `/` and an authenticated
-dashboard at `/dashboard`. Browser sign-in uses the existing Cognito public
+The same service hosts the ATL Sandbox product landing page at
+`https://atl.vizpageai.com/` and an authenticated dashboard at
+`https://atl.vizpageai.com/dashboard`. Browser sign-in uses the existing Cognito public
 client with Authorization Code and PKCE. Access tokens are kept in encrypted,
 `HttpOnly`, `Secure`, `SameSite=Lax` cookies and are verified by the same JWT
 verifier used by MCP before every dashboard API request.
@@ -169,11 +170,11 @@ Configure an established OAuth 2.1/OIDC provider. The resource server validates
 the JWT signature, issuer, audience, lifetime, and scopes on every request.
 
 ```text
-GVISOR_APP_RESOURCE_URL=https://sandbox.vizpageai.com/mcp
+GVISOR_APP_RESOURCE_URL=https://atl.vizpageai.com/mcp
 GVISOR_APP_OAUTH_ISSUER=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_hT4ArhIzL
-GVISOR_APP_OAUTH_AUDIENCE=https://sandbox.vizpageai.com/mcp
-GVISOR_APP_READ_SCOPE=https://sandbox.vizpageai.com/mcp/read
-GVISOR_APP_WRITE_SCOPE=https://sandbox.vizpageai.com/mcp/write
+GVISOR_APP_OAUTH_AUDIENCE=https://atl.vizpageai.com/mcp
+GVISOR_APP_READ_SCOPE=https://atl.vizpageai.com/mcp/read
+GVISOR_APP_WRITE_SCOPE=https://atl.vizpageai.com/mcp/write
 ```
 
 Configure scopes `sandbox:read` and `sandbox:write`, and ensure the provider
@@ -183,7 +184,7 @@ supports the MCP OAuth resource indicator and PKCE requirements. Do not use
 Providers such as Amazon Cognito namespace custom scopes with the resource
 server identifier. Set `GVISOR_APP_READ_SCOPE` and `GVISOR_APP_WRITE_SCOPE` to
 the exact strings placed in access tokens, for example
-`https://sandbox.vizpageai.com/mcp/read` and `/mcp/write`.
+`https://atl.vizpageai.com/mcp/read` and `/mcp/write`.
 
 ## Deploy
 
@@ -197,8 +198,12 @@ kubectl apply -f examples/encrypted_gp3_storageclass.yaml
 kubectl apply -f examples/chatgpt_app_k8s.yaml
 ```
 
-The included service terminates HTTPS on an AWS load balancer with the ACM
-certificate for `sandbox.vizpageai.com` and routes `/mcp` to the application.
+The included service terminates HTTPS on a shared load balancer. The canonical
+MCP/OAuth, website, and dashboard host is `atl.vizpageai.com`. The existing
+`sandbox.vizpageai.com` hostname remains a temporary routing compatibility
+alias for previously installed clients.
+Both hostnames route to the same application through separate validated TLS
+certificates.
 The Cloudflare CNAME should be DNS-only so ACM remains the TLS endpoint.
 
 Enable `enable_chatgpt_multi_tenancy`, apply `terraform/chatgpt-tenancy.tf`, and
@@ -216,7 +221,7 @@ Production uses the `gvisor-gp3-encrypted` EBS CSI StorageClass. This is require
 for Codex because its refreshable login cache lives under `/workspace/.codex`.
 Existing unencrypted PVCs are not converted automatically. Registration creates
 the user's `storage-default` claim on the encrypted class; named claims are
-created with `create_ebs_storage`. Set `GVISOR_APP_SANDBOX_SERVICE_ACCOUNT` only
+created with `create_persistent_storage`. Set `GVISOR_APP_SANDBOX_SERVICE_ACCOUNT` only
 when a dedicated workload service account exists; generated-code pods do not
 need Kubernetes or S3 credentials.
 
@@ -229,21 +234,21 @@ kubectl create secret generic gvisor-chatgpt-app-secrets \
 
 ## S3 storage and static websites
 
-ChatGPT can use `write_user_s3_text`, `list_user_s3_home`, and
-`read_user_s3_text` without first creating a sandbox. It can write sandbox
-artifacts directly with `write_s3_text_artifact`, copy a
-workspace file with `save_workspace_file_to_s3`, list/read stored artifacts,
+ChatGPT can use `write_object_storage_text`, `list_object_storage`, and
+`read_object_storage_text` without first creating a sandbox. It can write sandbox
+artifacts directly with `write_object_text_artifact`, copy a
+workspace file with `save_workspace_file_to_object_storage`, list/read stored artifacts,
 and create an expiring URL for one private object with
-`create_private_s3_url`. A private S3 URL signs only one object, so a private
+`create_private_object_url`. A private URL signs only one object, so a private
 HTML preview should inline its CSS, JavaScript, and images. Multi-file sites
 should be explicitly published through CloudFront.
 
 Every newly created sandbox receives these variables automatically:
 
-- `SANDBOX_S3_URI` and `SANDBOX_S3_PREFIX` identify the user's private home.
-- `SANDBOX_STORAGE_ENDPOINT` accesses that home through the internal gateway.
-- `SANDBOX_ARTIFACT_S3_PREFIX` and `SANDBOX_ARTIFACT_STORAGE_ENDPOINT` identify
-  the sandbox-specific artifact area.
+- `SANDBOX_STORAGE_ENDPOINT` accesses the user's private home through the
+  internal gateway.
+- `SANDBOX_ARTIFACT_STORAGE_ENDPOINT` identifies the sandbox-specific artifact
+  area.
 - `SANDBOX_STORAGE_TOKEN` authorizes only that sandbox prefix.
 
 The gateway supports bounded `PUT`, `GET`, `HEAD`, and listing without putting
@@ -261,7 +266,7 @@ curl -fsS \
   "$SANDBOX_STORAGE_ENDPOINT?prefix=site/"
 ```
 
-Use `attach_sandbox_s3_storage` once for a sandbox created before this feature;
+Use `attach_sandbox_object_storage` once for a sandbox created before this feature;
 a running sandbox restarts to receive the variables. This is S3 object access,
 not a POSIX filesystem mount.
 
@@ -523,10 +528,10 @@ no shared OpenAI credential at the MCP boundary.
 
 1. In ChatGPT, open **Settings → Security and login** and enable developer mode.
 2. Open ChatGPT Plugins and add a connection.
-3. Enter `https://sandbox.vizpageai.com/mcp`.
+3. Enter `https://atl.vizpageai.com/mcp`.
 4. Complete OAuth linking and review the discovered tools.
 5. Enable the app in a new conversation and ask: “Create sandbox `analysis`,
-   run this Python code in my AWS gVisor sandbox, and save the output under
+   run this Python code in ATL Sandbox, and save the output under
    `/workspace/results/`.”
 
 Refresh the connection after changing tool schemas or metadata.

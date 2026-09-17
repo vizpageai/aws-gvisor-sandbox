@@ -670,7 +670,13 @@ class SandboxPlatform:
             _request_timeout=10,
         )
 
-    def update_env(self, name: str, values: Mapping[str, str]) -> SandboxHandle:
+    def update_env(
+        self,
+        name: str,
+        values: Mapping[str, str],
+        *,
+        remove: Sequence[str] = (),
+    ) -> SandboxHandle:
         """Update a reusable sandbox's durable environment and pod template."""
 
         name = self._validate_name(name)
@@ -679,6 +685,8 @@ class SandboxPlatform:
         annotations = dict(deployment.metadata.annotations or {})
         spec = self._stored_spec(annotations)
         restart_disposable = spec.ephemeral_workspace is not None and self._sandbox_pod(name, require=False) is not None
+        for key in remove:
+            spec.env.pop(key, None)
         spec.env.update(values)
         annotations[SPEC_ANNOTATION] = json.dumps(self._spec_payload(spec), separators=(",", ":"))
         current_env = {
@@ -686,6 +694,8 @@ class SandboxPlatform:
             for item in (deployment.spec.template.spec.containers[0].env or [])
             if item.value is not None
         }
+        for key in remove:
+            current_env.pop(key, None)
         current_env.update(values)
         env_items = [{"name": key, "value": value} for key, value in sorted(current_env.items())]
         env_items.extend(self._secret_env_payload(spec.secret_env))

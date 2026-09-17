@@ -46,12 +46,15 @@ function renderOverview(data) {
   $("#manage-subscription").hidden=!account.can_manage_subscription;
   $("#plan-actions").hidden=Boolean(account.has_active_subscription);
   const sandboxBody=$("#sandbox-rows");
-  sandboxBody.innerHTML=data.sandboxes.length ? data.sandboxes.map((item)=>`<tr><td><strong>${escapeHtml(item.sandbox)}</strong></td><td>${statusBadge(item)}</td><td>${escapeHtml(item.runtime || "gVisor")}</td><td>${escapeHtml(item.gpu?.type || "CPU")}</td><td>${item.ready ? "Ready" : "—"}</td></tr>`).join("") : `<tr><td colspan="5" class="empty">No sandboxes yet. Create one from ChatGPT or Claude using the connected MCP app.</td></tr>`;
+  sandboxBody.innerHTML=data.sandboxes.length ? data.sandboxes.map((item)=>{
+    const storageProfile=item.storage?.type === "persistent" ? "Persistent" : item.storage?.type === "disposable" ? "Disposable" : "Temporary";
+    return `<tr><td><strong>${escapeHtml(item.sandbox)}</strong></td><td>${statusBadge(item)}</td><td>${storageProfile}</td><td>${escapeHtml(item.gpu?.type || "CPU")}</td></tr>`;
+  }).join("") : `<tr><td colspan="4" class="empty">No sandboxes yet. Create one from ChatGPT or Claude using the connected MCP app.</td></tr>`;
   const storageBody=$("#storage-rows");
-  storageBody.innerHTML=data.storage.length ? data.storage.map((item)=>`<tr><td><strong>${escapeHtml(item.storage)}</strong></td><td>${escapeHtml(item.size)}</td><td>${escapeHtml(item.phase)}</td><td>${escapeHtml(item.active_sandboxes.join(", ") || "Not attached")}</td></tr>`).join("") : `<tr><td colspan="4" class="empty">No persistent EBS storage on this plan.</td></tr>`;
+  storageBody.innerHTML=data.storage.length ? data.storage.map((item)=>`<tr><td><strong>${escapeHtml(item.storage)}</strong></td><td>${escapeHtml(item.size)}</td><td>${escapeHtml(item.phase)}</td><td>${escapeHtml(item.active_sandboxes.join(", ") || "Not attached")}</td></tr>`).join("") : `<tr><td colspan="4" class="empty">No persistent storage on this plan.</td></tr>`;
   const select=$("#workspace-sandbox");
-  const ebsSandboxes=new Set(data.storage.flatMap((item)=>item.active_sandboxes));
-  select.innerHTML=`<option value="">Select a sandbox</option>`+data.sandboxes.filter((item)=>item.ready&&ebsSandboxes.has(item.sandbox)).map((item)=>`<option value="${escapeHtml(item.sandbox)}">${escapeHtml(item.sandbox)}</option>`).join("");
+  const persistentSandboxes=new Set(data.storage.flatMap((item)=>item.active_sandboxes));
+  select.innerHTML=`<option value="">Select a sandbox</option>`+data.sandboxes.filter((item)=>item.ready&&persistentSandboxes.has(item.sandbox)).map((item)=>`<option value="${escapeHtml(item.sandbox)}">${escapeHtml(item.sandbox)}</option>`).join("");
 }
 
 async function openBilling(path, body={}) {
@@ -71,7 +74,7 @@ async function openBilling(path, body={}) {
 
 async function loadOverview() {
   try { renderOverview(await api("/dashboard/api/overview")); }
-  catch(error) { $("#sandbox-rows").innerHTML=`<tr><td colspan="5" class="empty error">${escapeHtml(error.message)}</td></tr>`; }
+  catch(error) { $("#sandbox-rows").innerHTML=`<tr><td colspan="4" class="empty error">${escapeHtml(error.message)}</td></tr>`; }
 }
 
 async function loadS3() {

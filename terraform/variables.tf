@@ -523,6 +523,25 @@ variable "chatgpt_mcp_hostname" {
   default     = "sandbox.vizpageai.com"
 }
 
+variable "atl_sandbox_hostname" {
+  description = "Canonical public hostname for the ATL Sandbox website and dashboard."
+  type        = string
+  default     = "atl.vizpageai.com"
+}
+
+variable "atl_sandbox_certificate_arn" {
+  description = "ACM certificate ARN for the canonical ATL Sandbox website hostname."
+  type        = string
+  default     = null
+
+  validation {
+    condition = !var.enable_production_alb || (
+      var.atl_sandbox_certificate_arn != null && startswith(var.atl_sandbox_certificate_arn, "arn:aws:acm:")
+    )
+    error_message = "atl_sandbox_certificate_arn must be set to an ACM certificate ARN when enable_production_alb is true."
+  }
+}
+
 variable "chatgpt_mcp_certificate_arn" {
   description = "ACM certificate ARN used by the production MCP ALB HTTPS listener."
   type        = string
