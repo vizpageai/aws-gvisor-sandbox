@@ -508,7 +508,7 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:17531180eb3326a4e199f68aa64d9c0bb7864e088589540336906ed3ea91f5ef
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:6373658519ef91913c69c367047ddb3c50163c2050ccd3cb75dbd01ce5b16af3
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
@@ -518,6 +518,11 @@ spec:
           value: https://atl.vizpageai.com/mcp
         - name: GVISOR_APP_OAUTH_ISSUER
           value: https://cognito-idp.us-east-1.amazonaws.com/us-east-1_hT4ArhIzL
+        # OpenAI requires RFC 8414 metadata to advertise PKCE S256. Cognito
+        # supports PKCE but omits that discovery field, so ATL publishes the
+        # standards-compliant metadata facade while retaining Cognito tokens.
+        - name: GVISOR_APP_OAUTH_METADATA_ISSUER
+          value: https://atl.vizpageai.com
         - name: GVISOR_APP_OAUTH_AUDIENCE
           value: https://atl.vizpageai.com/mcp
         - name: GVISOR_APP_COGNITO_DOMAIN
@@ -750,7 +755,7 @@ spec:
         - name: GVISOR_APP_CHECKPOINT_RESTORE
           value: "true"
         - name: GVISOR_APP_CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:17531180eb3326a4e199f68aa64d9c0bb7864e088589540336906ed3ea91f5ef
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:6373658519ef91913c69c367047ddb3c50163c2050ccd3cb75dbd01ce5b16af3
         - name: GVISOR_APP_MAX_INSTANT_WORKSPACE_GIB
           value: "20"
         # Common disposable CPU profiles claim one-time-use, tenant-neutral
@@ -776,6 +781,14 @@ spec:
           value: https://atl.vizpageai.com/mcp/read
         - name: GVISOR_APP_WRITE_SCOPE
           value: https://atl.vizpageai.com/mcp/write
+        - name: GVISOR_APP_MCP_PUBLICATION_MODE
+          value: "true"
+        - name: GVISOR_APP_OPENAI_DOMAIN_VERIFICATION_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: gvisor-chatgpt-app-secrets
+              key: openai-domain-verification-token
+              optional: true
         startupProbe:
           httpGet: {path: /health, port: 8000}
           periodSeconds: 2

@@ -113,6 +113,26 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldH
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 OPEN_WORLD_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True)
+OVERWRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
+OPEN_WORLD_DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+
+# These tools remain available to the website or private developer deployments,
+# but are not eligible for the public ChatGPT/Codex plugin catalog. The public
+# catalog must not initiate digital-service commerce or return authentication
+# secrets such as capability tokens, device codes, and signed private URLs.
+PUBLIC_PLUGIN_EXCLUDED_TOOLS = frozenset(
+    {
+        "list_subscription_plans",
+        "create_subscription_checkout",
+        "purchase_compute_credits",
+        "create_billing_portal",
+        "issue_sandbox_control_capability",
+        "start_codex_device_login",
+        "get_codex_login_status",
+        "start_codex_session",
+        "create_private_object_url",
+    }
+)
 MAX_CODE_BYTES = 256_000
 MAX_TEXT_BYTES = 1_000_000
 MAX_OUTPUT_CHARS = 100_000
@@ -659,7 +679,7 @@ def _dashboard_open(value: str | None, *, ttl: int | None = None) -> dict[str, A
 
 
 def _dashboard_asset(name: str) -> bytes:
-    if name not in {"dashboard.css", "dashboard.js"}:
+    if name not in {"dashboard.css", "dashboard.js", "atl-sandbox-logo.svg"}:
         raise KeyError(name)
     return (Path(__file__).with_name("static") / name).read_bytes()
 
@@ -2185,20 +2205,21 @@ def _prepare_codex(handle: Any) -> str:
 def _auth() -> tuple[TokenVerifier, AuthSettings]:
     resource = os.environ["GVISOR_APP_RESOURCE_URL"].rstrip("/")
     issuer = os.getenv("GVISOR_APP_OAUTH_ISSUER")
+    metadata_issuer = os.getenv("GVISOR_APP_OAUTH_METADATA_ISSUER", "").rstrip("/")
     audience = os.getenv("GVISOR_APP_OAUTH_AUDIENCE", resource)
     dev_token = os.getenv("GVISOR_APP_DEV_TOKEN")
     if issuer:
         verifier: TokenVerifier = JwtTokenVerifier(issuer, audience, os.getenv("GVISOR_APP_JWKS_URL"))
-        issuer_url = issuer
+        issuer_url = metadata_issuer or issuer
     elif dev_token:
         verifier = DevelopmentTokenVerifier(dev_token)
-        issuer_url = resource
+        issuer_url = metadata_issuer or resource
     else:
         raise RuntimeError("Set GVISOR_APP_OAUTH_ISSUER or GVISOR_APP_DEV_TOKEN")
     settings = AuthSettings(
         issuer_url=TypeAdapter(AnyHttpUrl).validate_python(issuer_url),
         resource_server_url=TypeAdapter(AnyHttpUrl).validate_python(resource),
-        required_scopes=[_read_scope(), _write_scope()],
+        required_scopes=["openid", "email", _read_scope(), _write_scope()],
     )
     return verifier, settings
 
@@ -2461,6 +2482,107 @@ def create_app() -> FastMCP:
             headers={"Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff"},
         )
 
+    @app.custom_route("/assets/atl-sandbox-logo.svg", methods=["GET"], name="atl-logo", include_in_schema=False)
+    async def atl_logo(_: Request) -> Response:
+        return Response(
+            _dashboard_asset("atl-sandbox-logo.svg"),
+            media_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.custom_route(
+        "/.well-known/oauth-authorization-server",
+        methods=["GET"],
+        name="oauth-authorization-server-metadata",
+        include_in_schema=False,
+    )
+    async def oauth_authorization_server_metadata(_: Request) -> Response:
+        configured_issuer = os.getenv("GVISOR_APP_OAUTH_METADATA_ISSUER", "").rstrip("/")
+        issuer = f"{configured_issuer}/" if configured_issuer else ""
+        token_issuer = os.getenv("GVISOR_APP_OAUTH_ISSUER", "").rstrip("/")
+        if not issuer or not token_issuer:
+            return Response(status_code=404, headers={"Cache-Control": "no-store"})
+        return JSONResponse(
+            {
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}login",
+                "token_endpoint": _cognito_url("oauth2/token"),
+                "userinfo_endpoint": _cognito_url("oauth2/userInfo"),
+                "revocation_endpoint": _cognito_url("oauth2/revoke"),
+                "jwks_uri": f"{token_issuer}/.well-known/jwks.json",
+                "response_types_supported": ["code"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "scopes_supported": ["openid", "email", "profile", _read_scope(), _write_scope()],
+                "token_endpoint_auth_methods_supported": ["none"],
+                # Retain the singular compatibility field while clients move to RFC 8414's plural field.
+                "token_endpoint_auth_method": "none",
+                "code_challenge_methods_supported": ["S256"],
+            },
+            headers={"Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.custom_route("/login", methods=["GET"], name="oauth-login", include_in_schema=False)
+    async def oauth_login(request: Request) -> Response:
+        params = request.query_params
+        if not params:
+            return RedirectResponse("/dashboard/login", status_code=303)
+        client_id = os.environ["GVISOR_APP_COGNITO_CLIENT_ID"]
+        resource = os.environ["GVISOR_APP_RESOURCE_URL"].rstrip("/")
+        redirect_uri = params.get("redirect_uri", "")
+        parsed_redirect = urllib.parse.urlsplit(redirect_uri)
+        allowed_redirect = (
+            parsed_redirect.scheme == "https"
+            and parsed_redirect.hostname == "chatgpt.com"
+            and (
+                parsed_redirect.path == "/connector_platform_oauth_redirect"
+                or re.fullmatch(r"/connector/oauth/[A-Za-z0-9_-]+", parsed_redirect.path) is not None
+            )
+            and not parsed_redirect.query
+            and not parsed_redirect.fragment
+        )
+        scope = params.get("scope", "")
+        requested_scopes = set(scope.split())
+        allowed_scopes = {"openid", "email", "profile", _read_scope(), _write_scope()}
+        challenge = params.get("code_challenge", "")
+        valid = (
+            params.get("client_id") == client_id
+            and params.get("response_type") == "code"
+            and params.get("resource") == resource
+            and params.get("code_challenge_method") == "S256"
+            and re.fullmatch(r"[A-Za-z0-9_-]{43,128}", challenge) is not None
+            and bool(params.get("state"))
+            and len(params.get("state", "")) <= 2048
+            and allowed_redirect
+            and bool(requested_scopes.intersection({_read_scope(), _write_scope()}))
+            and requested_scopes.issubset(allowed_scopes)
+        )
+        if not valid:
+            return JSONResponse(
+                {"error": "invalid_request", "error_description": "Invalid ATL OAuth authorization request"},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+        forwarded_names = (
+            "client_id",
+            "response_type",
+            "redirect_uri",
+            "scope",
+            "resource",
+            "state",
+            "code_challenge",
+            "code_challenge_method",
+            "nonce",
+            "prompt",
+            "login_hint",
+            "ui_locales",
+        )
+        forwarded = {name: params[name] for name in forwarded_names if name in params}
+        return RedirectResponse(
+            f"{_cognito_url('oauth2/authorize')}?{urllib.parse.urlencode(forwarded)}",
+            status_code=302,
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
+
     @app.custom_route("/dashboard/login", methods=["GET"], name="dashboard-login", include_in_schema=False)
     async def dashboard_login(_: Request) -> Response:
         state = secrets.token_urlsafe(32)
@@ -2626,6 +2748,25 @@ def create_app() -> FastMCP:
     async def health(_: Request) -> Response:
         return JSONResponse({"status": "ok", "version": APP_VERSION})
 
+    @app.custom_route(
+        "/.well-known/openai-apps-challenge",
+        methods=["GET"],
+        name="openai-domain-verification",
+        include_in_schema=False,
+    )
+    async def openai_domain_verification(_: Request) -> Response:
+        token = os.getenv("GVISOR_APP_OPENAI_DOMAIN_VERIFICATION_TOKEN", "")
+        if not token:
+            return Response(status_code=404, headers={"Cache-Control": "no-store"})
+        if token != token.strip() or any(character in token for character in "\r\n") or len(token) > 2048:
+            LOGGER.error("Invalid OpenAI domain verification token configuration")
+            return Response(status_code=500, headers={"Cache-Control": "no-store"})
+        return Response(
+            token,
+            media_type="text/plain",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
     @app.custom_route("/ready", methods=["GET"], name="ready", include_in_schema=False)
     async def ready(_: Request) -> Response:
         required = ("GVISOR_APP_RESOURCE_URL", "GVISOR_APP_S3_BUCKET", "GVISOR_APP_USER_TABLE")
@@ -2646,10 +2787,14 @@ PostgreSQL resources assigned to your account. Stripe processes payment informat
 complete payment-card details.
 
 We use service providers only to operate the service, comply with law, prevent abuse, and protect users. We do
-not sell personal information. Operational and security logs have bounded retention; backup copies expire under
-the configured backup lifecycle. You may request access, export, correction, or deletion using the contact below.
-Do not place secrets or regulated personal data in generated code or public websites unless you have configured
-appropriate safeguards. Public website publishing intentionally makes selected artifacts available to anyone.
+not sell personal information. Control-plane logs are retained for 14 days; access, security, and audit logs are
+retained for up to 90 days; job and run history is retained for 30 days. Workspace backups expire after 7 days and
+database backups after 14 days. Account records and user-created workspace, database, and object content remain
+until the account owner deletes them or requests deletion. After deletion, residual backup copies expire within
+14 days, while billing records may be retained where law requires. You may request access, export, correction, or
+deletion using the contact below. Do not submit payment-card data, health information, government identifiers,
+passwords, API keys, authentication tokens, or other access credentials. Public website publishing intentionally
+makes selected artifacts available to anyone.
 """,
         )
 
@@ -2678,7 +2823,8 @@ without implied warranties and liability is limited to amounts paid for the serv
 Do not use the service for malware, credential theft, unauthorized access or scanning, denial of service, spam,
 cryptocurrency mining, evasion of security controls, exploitation, illegal content, privacy violations, or harm to
 people or systems. Do not attempt to reach cloud metadata, private platform services, other tenants, or the private
-control plane.
+control plane. Do not submit payment-card data, protected health information, government identifiers, passwords,
+API keys, authentication tokens, one-time codes, or other access credentials through plugin tools.
 We may block traffic, suspend workloads, preserve evidence, and terminate accounts to prevent abuse or comply with
 law. Report suspected abuse or security vulnerabilities using the contact below.
 """,
@@ -3291,10 +3437,10 @@ explicitly included in your subscription.
         platform._core_api().delete_namespaced_persistent_volume_claim(pvc_name, platform.namespace)
         return {"storage": alias, "deleted": True, "recoverable": False}
 
-    @app.tool(title="Write object storage text", annotations=WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Write object storage text", annotations=OVERWRITE, meta=write_auth, structured_output=True)
     @_offload
     def write_object_storage_text(path: str, content: str, content_type: str | None = None) -> dict[str, Any]:
-        """Write UTF-8 content directly to the authenticated user's private object directory."""
+        """Create or overwrite UTF-8 content in the user's private object directory. Never include credentials."""
         _require_scope(_write_scope())
         relative = _artifact_prefix(path)
         if not relative:
@@ -3514,7 +3660,7 @@ explicitly included in your subscription.
         _require_scope(_read_scope())
         return _automation_store().get_run(_tenant_id(), run_id)
 
-    @app.tool(title="Cancel automation run", annotations=WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Cancel automation run", annotations=DELETE, meta=write_auth, structured_output=True)
     @_offload
     def cancel_automation_run(run_id: str) -> dict[str, Any]:
         """Request cancellation and terminate a running scheduled command on a best-effort basis."""
@@ -4146,10 +4292,10 @@ explicitly included in your subscription.
             **status,
         }
 
-    @app.tool(title="Run Python code", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Run Python code", annotations=OPEN_WORLD_DESTRUCTIVE, meta=write_auth, structured_output=True)
     @_offload
     def run_python(sandbox: str, code: str, timeout_seconds: int = 300) -> dict[str, Any]:
-        """Run AI-generated Python inside the user's ATL sandbox and return bounded output and exit status."""
+        """Run Python that may access the internet or irreversibly change sandbox data. Never include credentials."""
         _require_scope(_write_scope())
         if len(code.encode()) > MAX_CODE_BYTES:
             raise ValueError("code exceeds 256 KB")
@@ -4162,10 +4308,10 @@ explicitly included in your subscription.
         truncated = len(output) > MAX_OUTPUT_CHARS
         return {"exit_code": result.exit_code, "output": output[:MAX_OUTPUT_CHARS], "truncated": truncated}
 
-    @app.tool(title="Run command", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Run command", annotations=OPEN_WORLD_DESTRUCTIVE, meta=write_auth, structured_output=True)
     @_offload
     def run_command(sandbox: str, argv: list[str], timeout_seconds: int = 300) -> dict[str, Any]:
-        """Run an argument-vector command without a shell inside the user's ATL sandbox."""
+        """Run a command that may access the internet or irreversibly change sandbox data. Never include credentials."""
         _require_scope(_write_scope())
         if not argv or len(argv) > 128 or any(len(item) > 8192 for item in argv):
             raise ValueError("argv must contain 1-128 bounded arguments")
@@ -4185,7 +4331,7 @@ explicitly included in your subscription.
         handle = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox))
         return {"terminals": [asdict(item) for item in handle.list_terminals()]}
 
-    @app.tool(title="Start terminal session", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Start terminal session", annotations=OPEN_WORLD_DESTRUCTIVE, meta=write_auth, structured_output=True)
     @_offload
     def start_terminal_session(
         sandbox: str,
@@ -4194,7 +4340,7 @@ explicitly included in your subscription.
         columns: int = 120,
         rows: int = 30,
     ) -> dict[str, Any]:
-        """Start a durable tmux-backed PTY command. Use read/write terminal tools for subsequent interaction."""
+        """Start a durable tmux-backed PTY command. Never enter passwords, API keys, tokens, or other credentials."""
         _require_scope(_write_scope())
         if not argv or len(argv) > 128 or any(len(item) > 8192 for item in argv):
             raise ValueError("argv must contain 1-128 bounded arguments")
@@ -4217,7 +4363,7 @@ explicitly included in your subscription.
         handle = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox))
         return _terminal_payload(handle.terminal_status(terminal), handle.read_terminal(terminal, lines=lines))
 
-    @app.tool(title="Write terminal session", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Write terminal session", annotations=OPEN_WORLD_DESTRUCTIVE, meta=write_auth, structured_output=True)
     @_offload
     def write_terminal_session(
         sandbox: str,
@@ -4239,7 +4385,7 @@ explicitly included in your subscription.
         ]
         | None = None,
     ) -> dict[str, Any]:
-        """Send literal text and/or one allowlisted control key to a running terminal PTY."""
+        """Send text or one control key to a PTY. Never send passwords, API keys, tokens, or other credentials."""
         _require_scope(_write_scope())
         if key == "enter" and press_enter:
             raise ValueError("choose key=enter or press_enter, not both")
@@ -4318,7 +4464,7 @@ explicitly included in your subscription.
             "truncated": len(result.output) > MAX_OUTPUT_CHARS,
         }
 
-    @app.tool(title="Start interactive Codex", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Start interactive Codex", annotations=OPEN_WORLD_DESTRUCTIVE, meta=write_auth, structured_output=True)
     @_offload
     def start_codex_session(sandbox: str, terminal: str = "codex") -> dict[str, Any]:
         """Start Codex in a durable PTY after device login; use terminal read/write tools to interact with it."""
@@ -4336,10 +4482,10 @@ explicitly included in your subscription.
         time.sleep(0.5)
         return {**_terminal_payload(status, handle.read_terminal(terminal, lines=500)), "codex_version": version}
 
-    @app.tool(title="Write workspace file", annotations=WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Write workspace file", annotations=OVERWRITE, meta=write_auth, structured_output=True)
     @_offload
     def write_workspace_file(sandbox: str, path: str, content: str) -> dict[str, Any]:
-        """Write a UTF-8 artifact into the user's persistent workspace."""
+        """Create or overwrite a UTF-8 artifact in the user's workspace. Never include credentials."""
         _require_scope(_write_scope())
         if len(content.encode()) > MAX_TEXT_BYTES:
             raise ValueError("content exceeds 1 MB")
@@ -4369,12 +4515,12 @@ explicitly included in your subscription.
         ]
         return {"artifacts": artifacts, "truncated": response.get("IsTruncated", False)}
 
-    @app.tool(title="Save workspace file to object storage", annotations=WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Save workspace file to object storage", annotations=OVERWRITE, meta=write_auth, structured_output=True)
     @_offload
     def save_workspace_file_to_object_storage(
         sandbox: str, workspace_path: str, artifact_key: str
     ) -> dict[str, Any]:
-        """Copy a bounded workspace file to this user's server-enforced object directory."""
+        """Copy a bounded non-secret file to this user's object directory. Never copy credentials or tokens."""
         _require_scope(_write_scope())
         remote_path = _workspace_path(workspace_path)
         content = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).get_bytes(remote_path)
@@ -4396,7 +4542,7 @@ explicitly included in your subscription.
         )
         return {"artifact_key": relative_key, "bytes": len(content), "content_type": content_type}
 
-    @app.tool(title="Write object text artifact", annotations=WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Write object text artifact", annotations=OVERWRITE, meta=write_auth, structured_output=True)
     @_offload
     def write_object_text_artifact(
         sandbox: str,
@@ -4404,7 +4550,7 @@ explicitly included in your subscription.
         content: str,
         content_type: str | None = None,
     ) -> dict[str, Any]:
-        """Write UTF-8 text to tenant-scoped object storage without starting sandbox compute."""
+        """Write non-secret UTF-8 text to tenant-scoped storage. Never include credentials or tokens."""
         _require_scope(_write_scope())
         encoded = content.encode("utf-8")
         if len(encoded) > MAX_TEXT_BYTES:
@@ -4982,6 +5128,10 @@ explicitly included in your subscription.
             "storage_retained": True,
             "object_storage_deleted": False,
         }
+
+    if os.getenv("GVISOR_APP_MCP_PUBLICATION_MODE", "true").lower() in {"1", "true", "yes"}:
+        for tool_name in PUBLIC_PLUGIN_EXCLUDED_TOOLS:
+            app.remove_tool(tool_name)
 
     _bootstrap_neutral_pool()
     _start_neutral_pool_reconciler()

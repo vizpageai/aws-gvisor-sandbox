@@ -479,6 +479,161 @@ class ChatGptAppTests(unittest.TestCase):
                         self.assertEqual(response.status_code, 200)
                         self.assertEqual(response.headers["x-content-type-options"], "nosniff")
                         self.assertIn("help@example.com", response.text)
+                privacy = client.get("/privacy")
+                self.assertIn("retained for 14 days", privacy.text)
+                self.assertIn("retained for up to 90 days", privacy.text)
+                self.assertIn("job and run history is retained for 30 days", privacy.text)
+
+    def test_publication_assets_and_domain_challenge(self) -> None:
+        base = {
+            "GVISOR_APP_RESOURCE_URL": "https://atl.example/mcp",
+            "GVISOR_APP_DEV_TOKEN": "secret",
+        }
+        with patch.dict(os.environ, base, clear=True):
+            app = server.create_app()
+            with TestClient(app.streamable_http_app()) as client:
+                missing = client.get("/.well-known/openai-apps-challenge")
+                logo = client.get("/assets/atl-sandbox-logo.svg")
+            self.assertEqual(missing.status_code, 404)
+            self.assertEqual(logo.status_code, 200)
+            self.assertEqual(logo.headers["content-type"], "image/svg+xml")
+            self.assertIn("ATL Sandbox", logo.text)
+
+        token = "openai-domain-verification-example_123"
+        with patch.dict(
+            os.environ,
+            {**base, "GVISOR_APP_OPENAI_DOMAIN_VERIFICATION_TOKEN": token},
+            clear=True,
+        ):
+            app = server.create_app()
+            with TestClient(app.streamable_http_app()) as client:
+                response = client.get("/.well-known/openai-apps-challenge")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.text, token)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+
+    def test_atl_oauth_metadata_advertises_pkce_and_login_forwards_safely(self) -> None:
+        environment = {
+            "GVISOR_APP_RESOURCE_URL": "https://atl.example/mcp",
+            "GVISOR_APP_DEV_TOKEN": "secret",
+            "GVISOR_APP_OAUTH_METADATA_ISSUER": "https://atl.example",
+            "GVISOR_APP_OAUTH_ISSUER": "https://identity.example/pool",
+            "GVISOR_APP_COGNITO_DOMAIN": "https://login.example.com",
+            "GVISOR_APP_COGNITO_CLIENT_ID": "public-client",
+            "GVISOR_APP_READ_SCOPE": "https://atl.example/mcp/read",
+            "GVISOR_APP_WRITE_SCOPE": "https://atl.example/mcp/write",
+        }
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch.object(server, "JwtTokenVerifier", return_value=MagicMock()),
+        ):
+            app = server.create_app()
+            with TestClient(app.streamable_http_app(), base_url="https://atl.example") as client:
+                metadata = client.get("/.well-known/oauth-authorization-server")
+                protected = client.get("/.well-known/oauth-protected-resource/mcp")
+                bare_login = client.get("/login", follow_redirects=False)
+                login = client.get(
+                    "/login",
+                    params={
+                        "client_id": "public-client",
+                        "response_type": "code",
+                        "redirect_uri": "https://chatgpt.com/connector/oauth/qzGZj6OCLH0A",
+                        "scope": (
+                            "openid email profile https://atl.example/mcp/read "
+                            "https://atl.example/mcp/write"
+                        ),
+                        "resource": "https://atl.example/mcp",
+                        "state": "review-state",
+                        "code_challenge": "A" * 43,
+                        "code_challenge_method": "S256",
+                    },
+                    follow_redirects=False,
+                )
+                mcp_only_login = client.get(
+                    "/login",
+                    params={
+                        "client_id": "public-client",
+                        "response_type": "code",
+                        "redirect_uri": "https://chatgpt.com/connector/oauth/qzGZj6OCLH0A",
+                        "scope": "https://atl.example/mcp/read https://atl.example/mcp/write",
+                        "resource": "https://atl.example/mcp",
+                        "state": "review-state",
+                        "code_challenge": "A" * 43,
+                        "code_challenge_method": "S256",
+                    },
+                    follow_redirects=False,
+                )
+                invalid = client.get(
+                    "/login",
+                    params={
+                        "client_id": "public-client",
+                        "response_type": "code",
+                        "redirect_uri": "https://attacker.example/callback",
+                        "scope": "openid email",
+                        "resource": "https://atl.example/mcp",
+                        "state": "review-state",
+                        "code_challenge": "A" * 43,
+                        "code_challenge_method": "S256",
+                    },
+                    follow_redirects=False,
+                )
+
+        self.assertEqual(metadata.status_code, 200)
+        self.assertEqual(metadata.json()["issuer"], "https://atl.example/")
+        self.assertEqual(metadata.json()["authorization_endpoint"], "https://atl.example/login")
+        self.assertEqual(metadata.json()["code_challenge_methods_supported"], ["S256"])
+        self.assertEqual(metadata.json()["token_endpoint_auth_methods_supported"], ["none"])
+        self.assertEqual(protected.status_code, 200)
+        self.assertEqual(protected.json()["authorization_servers"], ["https://atl.example/"])
+        self.assertEqual(
+            protected.json()["scopes_supported"],
+            ["openid", "email", "https://atl.example/mcp/read", "https://atl.example/mcp/write"],
+        )
+        self.assertEqual(bare_login.status_code, 303)
+        self.assertEqual(bare_login.headers["location"], "/dashboard/login")
+        self.assertEqual(login.status_code, 302)
+        target = urllib.parse.urlparse(login.headers["location"])
+        self.assertEqual(f"{target.scheme}://{target.netloc}{target.path}", "https://login.example.com/oauth2/authorize")
+        forwarded = urllib.parse.parse_qs(target.query)
+        self.assertEqual(forwarded["code_challenge_method"], ["S256"])
+        self.assertEqual(forwarded["resource"], ["https://atl.example/mcp"])
+        self.assertEqual(mcp_only_login.status_code, 302)
+        self.assertEqual(invalid.status_code, 400)
+
+    def test_publication_mode_removes_ineligible_tools_and_marks_destructive_actions(self) -> None:
+        environment = {
+            "GVISOR_APP_RESOURCE_URL": "https://atl.example/mcp",
+            "GVISOR_APP_DEV_TOKEN": "secret",
+        }
+        with patch.dict(os.environ, environment, clear=True):
+            app = server.create_app()
+            tools = asyncio.run(app.list_tools())
+
+        by_name = {tool.name: tool for tool in tools}
+        self.assertTrue(server.PUBLIC_PLUGIN_EXCLUDED_TOOLS.isdisjoint(by_name))
+        for name in (
+            "run_python",
+            "run_command",
+            "start_terminal_session",
+            "write_terminal_session",
+            "write_workspace_file",
+            "write_object_storage_text",
+            "save_workspace_file_to_object_storage",
+            "write_object_text_artifact",
+            "cancel_automation_run",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(by_name[name].annotations.readOnlyHint)
+                self.assertTrue(by_name[name].annotations.destructiveHint)
+
+        with patch.dict(
+            os.environ,
+            {**environment, "GVISOR_APP_MCP_PUBLICATION_MODE": "false"},
+            clear=True,
+        ):
+            private_app = server.create_app()
+            private_names = {tool.name for tool in asyncio.run(private_app.list_tools())}
+        self.assertTrue(server.PUBLIC_PLUGIN_EXCLUDED_TOOLS.issubset(private_names))
 
     def test_product_home_is_public_but_dashboard_data_requires_login(self) -> None:
         with patch.dict(
@@ -1822,6 +1977,7 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
                     "GVISOR_APP_PUBLIC_SITE_BUCKET": "public-origin",
                     "GVISOR_APP_CLOUDFRONT_DOMAIN": "sites.example.cloudfront.net",
                     "GVISOR_APP_STORAGE_SIGNING_SECRET": "s" * 32,
+                    "GVISOR_APP_MCP_PUBLICATION_MODE": "false",
                 },
                 clear=True,
             ),
