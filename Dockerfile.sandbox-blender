@@ -1,0 +1,10 @@
+ARG SOURCE_IMAGE=045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:018a6758e3a03ab83d34046c336c1c07c9f524b7009f8f2c4879c83ba6d56ef1
+FROM ${SOURCE_IMAGE}
+
+# The upstream Blender build can render image sequences but does not expose
+# FFmpeg as an active Blender output format. Keep frame rendering separate and
+# provide a small, conventional encoder for reliable MP4 assembly.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && ffmpeg -version | head -1

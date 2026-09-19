@@ -508,7 +508,7 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:6373658519ef91913c69c367047ddb3c50163c2050ccd3cb75dbd01ce5b16af3
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:f5fa2ea209563d523da56d01fa7e2981e5a2982e67ad5642eb86df5c55fcc466
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
@@ -670,16 +670,16 @@ spec:
           value: gvisor-chatgpt-sites-045064753427-us-east-1
         - name: GVISOR_APP_CLOUDFRONT_DOMAIN
           value: dqr8e5esvkyjm.cloudfront.net
-        # Optional public-app module. All switches default off so sandbox
-        # behavior is unchanged until an operator enables the feature.
+        # Public preview/deployment module. Keep these explicit so a manifest
+        # rollout cannot silently remove the corresponding MCP tools.
         - name: GVISOR_APP_PUBLIC_APPS_ENABLED
-          value: "false"
+          value: "true"
         - name: GVISOR_APP_PUBLIC_APP_PREVIEWS_ENABLED
-          value: "false"
+          value: "true"
         - name: GVISOR_APP_PUBLIC_APP_DEPLOYMENTS_ENABLED
-          value: "false"
+          value: "true"
         - name: GVISOR_APP_PUBLIC_APP_SCALING_ENABLED
-          value: "false"
+          value: "true"
         - name: GVISOR_APP_PUBLIC_APP_DOMAIN
           value: apps.vizpageai.com
         - name: GVISOR_APP_PUBLIC_APP_ALB_GROUP
@@ -718,7 +718,7 @@ spec:
         - name: GVISOR_APP_STORAGE_RECONCILE_TIMEOUT_SECONDS
           value: "20"
         - name: GVISOR_APP_ALLOWED_IMAGES
-          value: docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65,docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03,docker.io/library/gcc@sha256:3ae15afe768b06d0c0fe088d822ba5f8045c26630bdacc8d8e7713cf5d8e7289,docker.io/library/rust@sha256:f75071363e7f4771769d4cf81b1b7b290e607f4d4459e8731f6abdcee9982dc8,045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:018a6758e3a03ab83d34046c336c1c07c9f524b7009f8f2c4879c83ba6d56ef1
+          value: docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65,docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03,docker.io/library/gcc@sha256:3ae15afe768b06d0c0fe088d822ba5f8045c26630bdacc8d8e7713cf5d8e7289,docker.io/library/rust@sha256:f75071363e7f4771769d4cf81b1b7b290e607f4d4459e8731f6abdcee9982dc8,045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:3f659f1ad356397ad92e23ad9adeca913dc4899d618163f39b05f00b831163cc
         - name: GVISOR_APP_CODEX_IMAGE
           value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:ca7ee2bcd059fbeac67d706502611a1a1754f5668973b2b2e0f6e3a04bb1350f
         - name: GVISOR_APP_ALLOWED_CODEX_IMAGES
@@ -732,16 +732,16 @@ spec:
         - name: GVISOR_APP_DEFAULT_GPU_TYPE
           value: t4-16gb
         - name: GVISOR_APP_ALLOWED_GPU_IMAGES
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:c0002fce939def52def3d00a8bf9c3e9cd0d26f1ae89b215db64c50123b5dd2c,045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:018a6758e3a03ab83d34046c336c1c07c9f524b7009f8f2c4879c83ba6d56ef1
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:c0002fce939def52def3d00a8bf9c3e9cd0d26f1ae89b215db64c50123b5dd2c,045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:3f659f1ad356397ad92e23ad9adeca913dc4899d618163f39b05f00b831163cc
         - name: GVISOR_APP_GPU_SANDBOX_TTL
           value: "7200"
-        # Maintain one fully initialized, tenant-neutral G6f Pod. The backing
-        # node uses a pre-baked GRID/gVisor AMI, so replacement does no package
-        # installation or reboot during the user request path.
+        # Maintain one fully initialized, tenant-neutral restricted G6f Pod.
+        # The backing node uses a pre-baked GRID/gVisor AMI, so replacement
+        # does no package installation or reboot during the user request path.
         - name: GVISOR_APP_INSTANT_GPU_POOL_ENABLED
           value: "true"
         - name: GVISOR_APP_INSTANT_GPU_POOL_SIZE
-          value: "0"
+          value: "1"
         # Developer slots remain separate because Linux capabilities are part
         # of the immutable Pod security context and cannot change at claim.
         - name: GVISOR_APP_INSTANT_GPU_DEVELOPER_POOL_SIZE
@@ -759,15 +759,19 @@ spec:
         - name: GVISOR_APP_MAX_INSTANT_WORKSPACE_GIB
           value: "20"
         # Common disposable CPU profiles claim one-time-use, tenant-neutral
-        # gVisor Pods. Slots contain no tenant identity until an atomic claim.
+        # gVisor Pods. Keep exactly one ready slot per approved image for fast
+        # startup. Durable/EBS, developer-profile, and GPU sandboxes never use
+        # this pool. Slots contain no tenant identity until an atomic claim.
         - name: GVISOR_APP_NEUTRAL_POOL_ENABLED
           value: "true"
         - name: GVISOR_APP_NEUTRAL_POOL_NAMESPACE
           value: gvisor-instant-pool
         - name: GVISOR_APP_NEUTRAL_POOL_IMAGES
-          value: python,node
+          # One exact restricted/2-GiB/4-GiB-workspace slot is maintained for
+          # each alias, including Blender with its image already unpacked.
+          value: python,node,blender
         - name: GVISOR_APP_NEUTRAL_POOL_SIZE
-          value: "0"
+          value: "1"
         - name: GVISOR_APP_NEUTRAL_POOL_IDLE_SECONDS
           value: "900"
         - name: GVISOR_APP_NEUTRAL_POOL_RECONCILE_SECONDS
@@ -782,7 +786,10 @@ spec:
         - name: GVISOR_APP_WRITE_SCOPE
           value: https://atl.vizpageai.com/mcp/write
         - name: GVISOR_APP_MCP_PUBLICATION_MODE
-          value: "true"
+          # Expose the complete authenticated ATL toolset in ChatGPT. OAuth
+          # scopes, tenant ownership checks, and per-tool approval annotations
+          # remain enforced for sensitive billing, login, and capability calls.
+          value: "false"
         - name: GVISOR_APP_OPENAI_DOMAIN_VERIFICATION_TOKEN
           valueFrom:
             secretKeyRef:

@@ -20,6 +20,7 @@ from kubernetes.stream import stream
 from .types import (
     GPU,
     CommandResult,
+    CommandStillRunning,
     ComputeResources,
     DatabaseProxy,
     EBSBlockStorage,
@@ -622,27 +623,31 @@ class SandboxPlatform:
         # Secret bytes travel on the exec stdin channel. They never appear in
         # the command query string where Kubernetes audit logs could retain
         # them as request metadata.
-        websocket = stream(
-            self._core_api().connect_get_namespaced_pod_exec,
-            pod_name,
-            self.namespace,
-            container="database-sidecar",
-            command=["/bin/sh", "-c", command],
-            stderr=True,
-            stdin=True,
-            stdout=True,
-            tty=False,
-            _request_timeout=10,
-            _preload_content=False,
-        )
+        exec_api, exec_client = self._isolated_exec_api()
+        websocket = None
         try:
+            websocket = stream(
+                exec_api.connect_get_namespaced_pod_exec,
+                pod_name,
+                self.namespace,
+                container="database-sidecar",
+                command=["/bin/sh", "-c", command],
+                stderr=True,
+                stdin=True,
+                stdout=True,
+                tty=False,
+                _request_timeout=10,
+                _preload_content=False,
+            )
             websocket.write_stdin(payload)
             websocket.run_forever(timeout=10)
             return_code = websocket.returncode
             if isinstance(return_code, int) and return_code != 0:
                 raise RuntimeError("database sidecar identity activation failed")
         finally:
-            websocket.close()
+            if websocket is not None:
+                websocket.close()
+            exec_client.close()
 
     def _activate_disposable_pod(self, pod_name: str, environment: Mapping[str, str]) -> None:
         for key in environment:
@@ -657,18 +662,22 @@ class SandboxPlatform:
             'mv "$root/session-env.pending" "$root/session-env"; '
             'touch "$root/activated"'
         )
-        stream(
-            self._core_api().connect_get_namespaced_pod_exec,
-            pod_name,
-            self.namespace,
-            container="sandbox",
-            command=["sh", "-c", command],
-            stderr=True,
-            stdin=False,
-            stdout=True,
-            tty=False,
-            _request_timeout=10,
-        )
+        exec_api, exec_client = self._isolated_exec_api()
+        try:
+            stream(
+                exec_api.connect_get_namespaced_pod_exec,
+                pod_name,
+                self.namespace,
+                container="sandbox",
+                command=["sh", "-c", command],
+                stderr=True,
+                stdin=False,
+                stdout=True,
+                tty=False,
+                _request_timeout=10,
+            )
+        finally:
+            exec_client.close()
 
     def update_env(
         self,
@@ -1939,6 +1948,18 @@ class SandboxPlatform:
     def _core_api(self):
         return self._apis()[0]
 
+    def _isolated_exec_api(self):
+        """Create a CoreV1Api whose request method is safe for one exec stream.
+
+        kubernetes.stream.stream temporarily replaces ``api_client.request``.
+        Reusing the platform's shared client therefore corrupts concurrent
+        ordinary API calls (for example status while a long render is running).
+        """
+        from kubernetes import client
+
+        api_client = client.ApiClient(configuration=self._core_api().api_client.configuration)
+        return client.CoreV1Api(api_client), api_client
+
     def _apps_api(self):
         return self._apis()[1]
 
@@ -1978,24 +1999,29 @@ class SandboxHandle:
         return self._exec_in_pod(pod, command, timeout_seconds=timeout_seconds)
 
     def _exec_in_pod(self, pod: object, command: Sequence[str], *, timeout_seconds: int) -> str:
-        return stream(
-            self.platform._core_api().connect_get_namespaced_pod_exec,
-            cast(Any, pod).metadata.name,
-            self.platform.namespace,
-            container="sandbox",
-            command=list(command),
-            stderr=True,
-            stdin=False,
-            stdout=True,
-            tty=False,
-            _request_timeout=timeout_seconds,
-        )
+        exec_api, exec_client = self.platform._isolated_exec_api()
+        try:
+            return stream(
+                exec_api.connect_get_namespaced_pod_exec,
+                cast(Any, pod).metadata.name,
+                self.platform.namespace,
+                container="sandbox",
+                command=list(command),
+                stderr=True,
+                stdin=False,
+                stdout=True,
+                tty=False,
+                _request_timeout=timeout_seconds,
+            )
+        finally:
+            exec_client.close()
 
     def run(self, command: Sequence[str], *, timeout_seconds: int = 300) -> CommandResult:
         marker = f"__SANDBOX_EXIT_{uuid.uuid4().hex}__"
         shell_command = shlex.join(list(command))
         pod = self.platform._ready_sandbox_pod(self.name, timeout_seconds)
         annotations = pod.metadata.annotations or {}
+        request_id: str | None = None
         if annotations.get(PROCESS_SUPERVISOR_ANNOTATION) in PROCESS_SUPERVISOR_SCRIPTS:
             request_id = uuid.uuid4().hex
             request = f"{PROCESS_SUPERVISOR_ROOT}/requests/{request_id}"
@@ -2007,14 +2033,26 @@ class SandboxHandle:
                 f"{shlex.quote(PROCESS_SUPERVISOR_ROOT + '/queue')}; "
                 'while [ ! -f "$request/status" ]; do sleep 0.05; done; '
                 'cat "$request/output"; code=$(cat "$request/status"); '
-                f"printf '\\n{marker}%s\\n' \"$code\"; "
-                'rm -rf -- "$request"'
+                f"printf '\\n{marker}%s\\n' \"$code\""
             )
-            output = self._exec_in_pod(
-                pod,
-                ["sh", "-c", client],
-                timeout_seconds=timeout_seconds,
-            )
+            try:
+                output = self._exec_in_pod(
+                    pod,
+                    ["sh", "-c", client],
+                    timeout_seconds=timeout_seconds,
+                )
+            except Exception as exec_error:
+                # A Kubernetes exec WebSocket can expire while PID 1's
+                # supervisor intentionally keeps the child alive. Recover the
+                # durable result when it raced the timeout, otherwise return a
+                # pollable request instead of inviting callers to replay work.
+                try:
+                    result = self.command_result(request_id, timeout_seconds=min(timeout_seconds, 30))
+                except Exception:
+                    raise exec_error
+                if result is None:
+                    raise CommandStillRunning(request_id) from exec_error
+                return result
         else:
             # Compatibility for sandboxes created before the supervisor rollout.
             output = self._exec_in_pod(
@@ -2024,7 +2062,53 @@ class SandboxHandle:
             )
         before, separator, after = output.rpartition(marker)
         if not separator:
-            raise RuntimeError("Sandbox command ended without an exit-code marker")
+            if request_id is None:
+                raise RuntimeError("Sandbox command ended without an exit-code marker")
+            result = self.command_result(request_id, timeout_seconds=min(timeout_seconds, 30))
+            if result is None:
+                raise CommandStillRunning(request_id)
+            return result
+        result = CommandResult(output=before.rstrip("\r\n"), exit_code=int(after.strip()))
+        if annotations.get(PROCESS_SUPERVISOR_ANNOTATION) in PROCESS_SUPERVISOR_SCRIPTS:
+            try:
+                self._exec_in_pod(
+                    pod,
+                    ["sh", "-c", f"rm -rf -- {shlex.quote(request)}"],
+                    timeout_seconds=min(timeout_seconds, 30),
+                )
+            except Exception:
+                # Result delivery must not fail merely because best-effort
+                # cleanup lost its short Kubernetes exec connection.
+                pass
+        return result
+
+    def command_result(self, request_id: str, *, timeout_seconds: int = 30) -> CommandResult | None:
+        """Return a completed supervised command, or None while it runs."""
+        if not re.fullmatch(r"[a-f0-9]{32}", request_id):
+            raise ValueError("request_id must be the 32-character identifier returned by run")
+        pod = self.platform._ready_sandbox_pod(self.name, timeout_seconds)
+        request = f"{PROCESS_SUPERVISOR_ROOT}/requests/{request_id}"
+        marker = f"__SANDBOX_RESULT_{uuid.uuid4().hex}__"
+        pending = f"__SANDBOX_PENDING_{uuid.uuid4().hex}__"
+        missing = f"__SANDBOX_MISSING_{uuid.uuid4().hex}__"
+        client = (
+            "set -eu; "
+            f"request={shlex.quote(request)}; "
+            'if [ -f "$request/status" ]; then '
+            'cat "$request/output"; code=$(cat "$request/status"); '
+            f"printf '\\n{marker}%s\\n' \"$code\"; "
+            'elif [ -d "$request" ]; then '
+            f"printf '%s\\n' {shlex.quote(pending)}; "
+            f"else printf '%s\\n' {shlex.quote(missing)}; fi"
+        )
+        output = self._exec_in_pod(pod, ["sh", "-c", client], timeout_seconds=timeout_seconds)
+        if pending in output:
+            return None
+        if missing in output:
+            raise RuntimeError("sandbox command result is no longer available")
+        before, separator, after = output.rpartition(marker)
+        if not separator:
+            raise RuntimeError("sandbox command result did not include an exit-code marker")
         return CommandResult(output=before.rstrip("\r\n"), exit_code=int(after.strip()))
 
     def run_python(self, code: str, *, timeout_seconds: int = 300) -> CommandResult:

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 from gvisor_sandbox import (
     GPU,
     CommandResult,
+    CommandStillRunning,
     ComputeResources,
     DatabaseProxy,
     EBSBlockStorage,
@@ -399,8 +400,10 @@ class PlatformResourceTests(unittest.TestCase):
         core = MagicMock()
         core.list_namespaced_pod.return_value.items = [pod]
         apps = MagicMock()
+        exec_client = MagicMock()
         with (
             patch.object(self.platform, "_core_api", return_value=core),
+            patch.object(self.platform, "_isolated_exec_api", return_value=(core, exec_client)),
             patch.object(self.platform, "_apps_api", return_value=apps),
             patch("gvisor_sandbox.platform.stream") as exec_stream,
         ):
@@ -508,8 +511,10 @@ class PlatformResourceTests(unittest.TestCase):
             for name in ("ca.crt", "client.crt", "client.key")
         }
         apps = MagicMock()
+        exec_client = MagicMock()
         with (
             patch.object(self.platform, "_core_api", return_value=core),
+            patch.object(self.platform, "_isolated_exec_api", return_value=(core, exec_client)),
             patch.object(self.platform, "_apps_api", return_value=apps),
             patch("gvisor_sandbox.platform.stream") as exec_stream,
         ):
@@ -940,6 +945,31 @@ class PlatformResourceTests(unittest.TestCase):
 
 
 class AgentHandleTests(unittest.TestCase):
+    def test_exec_uses_an_isolated_api_client(self) -> None:
+        platform = SandboxPlatform(namespace="sandboxes")
+        shared_core = MagicMock()
+        configuration = object()
+        shared_core.api_client.configuration = configuration
+        exec_client = MagicMock()
+        exec_core = MagicMock()
+        pod = SimpleNamespace(metadata=SimpleNamespace(name="agent-pod"))
+        handle = SandboxHandle(platform, "agent")
+
+        with (
+            patch.object(platform, "_core_api", return_value=shared_core),
+            patch("kubernetes.client.ApiClient", return_value=exec_client) as client_factory,
+            patch("kubernetes.client.CoreV1Api", return_value=exec_core) as core_factory,
+            patch("gvisor_sandbox.platform.stream", return_value="ok") as stream_mock,
+        ):
+            output = handle._exec_in_pod(pod, ["printf", "ok"], timeout_seconds=30)
+
+        self.assertEqual(output, "ok")
+        client_factory.assert_called_once_with(configuration=configuration)
+        core_factory.assert_called_once_with(exec_client)
+        self.assertIs(stream_mock.call_args.args[0], exec_core.connect_get_namespaced_pod_exec)
+        self.assertIsNot(stream_mock.call_args.args[0], shared_core.connect_get_namespaced_pod_exec)
+        exec_client.close.assert_called_once_with()
+
     def test_run_returns_output_and_exit_code(self) -> None:
         pod = SimpleNamespace(metadata=SimpleNamespace(annotations={}))
         platform = SimpleNamespace(_ready_sandbox_pod=MagicMock(return_value=pod))
@@ -977,12 +1007,51 @@ class AgentHandleTests(unittest.TestCase):
         ):
             result = handle.run(["python", "worker.py"])
 
-        client = exec_mock.call_args.args[1]
+        client = exec_mock.call_args_list[0].args[1]
         self.assertEqual(client[:2], ["sh", "-c"])
         self.assertIn(f"{PROCESS_SUPERVISOR_ROOT}/requests/request", client[2])
         self.assertIn(f"{PROCESS_SUPERVISOR_ROOT}/queue", client[2])
         self.assertIn("python worker.py", client[2])
         self.assertEqual(result, CommandResult(output="done", exit_code=0))
+
+    def test_run_returns_pollable_request_when_supervised_command_outlives_exec(self) -> None:
+        pod = SimpleNamespace(
+            metadata=SimpleNamespace(
+                annotations={PROCESS_SUPERVISOR_ANNOTATION: PROCESS_SUPERVISOR_VERSION}
+            )
+        )
+        platform = SimpleNamespace(_ready_sandbox_pod=MagicMock(return_value=pod))
+        handle = SandboxHandle(platform, "agent")
+        ids = [SimpleNamespace(hex="marker"), SimpleNamespace(hex="a" * 32)]
+        with (
+            patch("gvisor_sandbox.platform.uuid.uuid4", side_effect=ids),
+            patch.object(handle, "_exec_in_pod", return_value="partial output"),
+            patch.object(handle, "command_result", return_value=None) as result_mock,
+        ):
+            with self.assertRaises(CommandStillRunning) as raised:
+                handle.run(["blender", "-b", "scene.blend"], timeout_seconds=300)
+
+        self.assertEqual(raised.exception.request_id, "a" * 32)
+        result_mock.assert_called_once_with("a" * 32, timeout_seconds=30)
+
+    def test_command_result_reads_completed_supervisor_request_idempotently(self) -> None:
+        pod = SimpleNamespace(metadata=SimpleNamespace(annotations={}))
+        platform = SimpleNamespace(_ready_sandbox_pod=MagicMock(return_value=pod))
+        handle = SandboxHandle(platform, "agent")
+        ids = [
+            SimpleNamespace(hex="1" * 32),
+            SimpleNamespace(hex="2" * 32),
+            SimpleNamespace(hex="3" * 32),
+        ]
+        output = "rendered\n__SANDBOX_RESULT_" + "1" * 32 + "__0\n"
+        with (
+            patch("gvisor_sandbox.platform.uuid.uuid4", side_effect=ids),
+            patch.object(handle, "_exec_in_pod", return_value=output) as exec_mock,
+        ):
+            result = handle.command_result("a" * 32)
+
+        self.assertEqual(result, CommandResult(output="rendered", exit_code=0))
+        self.assertNotIn("rm -rf", exec_mock.call_args.args[1][2])
 
     def test_start_terminal_uses_detached_tmux_pty_and_bounded_history(self) -> None:
         handle = SandboxHandle(SimpleNamespace(), "agent")

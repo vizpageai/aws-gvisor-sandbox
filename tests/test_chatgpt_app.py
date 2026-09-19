@@ -428,12 +428,17 @@ class ChatGptAppTests(unittest.TestCase):
         self.assertIn("/cgpt-c2adeaed6ed66c8b-demo/home", env["SANDBOX_STORAGE_ENDPOINT"])
         self.assertIn("/cgpt-c2adeaed6ed66c8b-demo/objects", env["SANDBOX_ARTIFACT_STORAGE_ENDPOINT"])
         self.assertIn("SANDBOX_STORAGE_TOKEN", env)
-        public_environment = str(env).lower()
+        # JWT signatures are random base64url and can coincidentally contain a
+        # provider-name substring; inspect only the user-visible configuration.
+        public_environment = str({key: value for key, value in env.items() if key != "SANDBOX_STORAGE_TOKEN"}).lower()
         for private_term in ("aws", "amazon", "gvisor", "ec2", "s3"):
             self.assertNotIn(private_term, public_environment)
 
     def test_workspace_path_blocks_traversal(self) -> None:
         self.assertEqual(server._workspace_path("reports/result.txt"), "/workspace/reports/result.txt")
+        self.assertEqual(server._workspace_path("/workspace/reports/result.txt"), "/workspace/reports/result.txt")
+        with self.assertRaisesRegex(ValueError, "stay within /workspace"):
+            server._workspace_path("/etc/passwd")
         with self.assertRaises(ValueError):
             server._workspace_path("../secret")
         with self.assertRaises(PermissionError):
@@ -611,6 +616,9 @@ class ChatGptAppTests(unittest.TestCase):
 
         by_name = {tool.name: tool for tool in tools}
         self.assertTrue(server.PUBLIC_PLUGIN_EXCLUDED_TOOLS.isdisjoint(by_name))
+        self.assertIn("download_object_artifact", by_name)
+        self.assertIn("download_workspace_artifact", by_name)
+        self.assertIn("publish_static_website", by_name)
         for name in (
             "run_python",
             "run_command",
@@ -619,6 +627,7 @@ class ChatGptAppTests(unittest.TestCase):
             "write_workspace_file",
             "write_object_storage_text",
             "save_workspace_file_to_object_storage",
+            "download_workspace_artifact",
             "write_object_text_artifact",
             "cancel_automation_run",
         ):
@@ -634,6 +643,60 @@ class ChatGptAppTests(unittest.TestCase):
             private_app = server.create_app()
             private_names = {tool.name for tool in asyncio.run(private_app.list_tools())}
         self.assertTrue(server.PUBLIC_PLUGIN_EXCLUDED_TOOLS.issubset(private_names))
+
+    def test_private_catalog_keeps_complete_product_surface(self) -> None:
+        environment = {
+            "GVISOR_APP_RESOURCE_URL": "https://atl.example/mcp",
+            "GVISOR_APP_DEV_TOKEN": "secret",
+            "GVISOR_APP_MCP_PUBLICATION_MODE": "false",
+            "GVISOR_APP_PUBLIC_APPS_ENABLED": "true",
+            "GVISOR_APP_PUBLIC_APP_PREVIEWS_ENABLED": "true",
+            "GVISOR_APP_PUBLIC_APP_DEPLOYMENTS_ENABLED": "true",
+            "GVISOR_APP_PUBLIC_APP_SCALING_ENABLED": "true",
+        }
+        with patch.dict(os.environ, environment, clear=True):
+            names = {tool.name for tool in server.create_app()._tool_manager.list_tools()}
+
+        expected = {
+            "register_user",
+            "list_sandboxes",
+            "get_sandbox",
+            "create_sandbox",
+            "create_gpu_sandbox",
+            "start_sandbox",
+            "stop_sandbox",
+            "delete_sandbox",
+            "list_gpu_types",
+            "list_sandbox_environments",
+            "run_python",
+            "run_command",
+            "get_command_result",
+            "start_terminal_session",
+            "read_terminal_session",
+            "write_terminal_session",
+            "read_workspace_file",
+            "write_workspace_file",
+            "list_object_artifacts",
+            "save_workspace_file_to_object_storage",
+            "download_workspace_artifact",
+            "download_object_artifact",
+            "publish_static_website",
+            "create_sandbox_automation",
+            "submit_sandbox_job",
+            "list_sandbox_jobs",
+            "list_automation_runs",
+            "get_user_database",
+            "get_billing_account",
+            "purchase_compute_credits",
+            "create_codex_sandbox",
+            "start_codex_device_login",
+            "list_public_apps",
+            "expose_sandbox_app",
+            "deploy_sandbox_app",
+            "scale_deployed_app",
+            "delete_deployed_app",
+        }
+        self.assertEqual(expected.difference(names), set())
 
     def test_product_home_is_public_but_dashboard_data_requires_login(self) -> None:
         with patch.dict(
@@ -948,6 +1011,41 @@ class ChatGptAppTests(unittest.TestCase):
         )
         self.assertNotIn("AWS_ACCESS_KEY_ID", s3.put_object.call_args.kwargs)
 
+    def test_private_artifact_download_is_a_tenant_scoped_s3_url(self) -> None:
+        s3 = MagicMock()
+        s3.generate_presigned_url.return_value = "https://artifacts.example/flowers.png?signature=temporary"
+        tenant = {
+            "tenant_id": "a" * 24,
+            "namespace": "tenant-" + "a" * 24,
+            "status": "active",
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://atl.example/mcp",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_S3_BUCKET": "artifacts",
+                },
+                clear=True,
+            ),
+            patch.object(server, "_tenant_record", return_value=tenant),
+            patch.object(server, "_s3_client", return_value=s3),
+        ):
+            url = server._artifact_download_url(
+                "demo",
+                "render/flowers.png",
+                expires_seconds=300,
+            )
+
+        self.assertEqual(url, "https://artifacts.example/flowers.png?signature=temporary")
+        self.assertEqual(
+            s3.generate_presigned_url.call_args.kwargs["Params"]["Key"],
+            f"users/{'a' * 24}/sandboxes/demo/render/flowers.png",
+        )
+        self.assertEqual(s3.generate_presigned_url.call_args.kwargs["ExpiresIn"], 300)
+        self.assertIn("attachment", s3.generate_presigned_url.call_args.kwargs["Params"]["ResponseContentDisposition"])
+
     def test_explicit_s3_gateway_streams_large_artifact_as_multipart(self) -> None:
         s3 = MagicMock()
         s3.create_multipart_upload.return_value = {"UploadId": "upload-1"}
@@ -1000,6 +1098,45 @@ class ChatGptAppTests(unittest.TestCase):
 
             self.assertEqual(server._allowed_image("node:24-slim"), server.CPU_IMAGE_ALIASES["node"])
             self.assertEqual(server._allowed_image("blender"), server.BLENDER_IMAGE)
+
+    def test_blender_cpu_request_has_render_baseline(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(server._cpu_request_for_image("python"), "500m")
+            self.assertEqual(server._cpu_request_for_image("blender"), "1")
+        with patch.dict(os.environ, {"GVISOR_APP_BLENDER_CPU_REQUEST": "2"}, clear=True):
+            self.assertEqual(server._cpu_request_for_image("blender"), "2")
+
+    def test_blender_neutral_pool_profile_matches_claim_resources(self) -> None:
+        platform = MagicMock()
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "KUBERNETES_SERVICE_HOST": "kubernetes.default.svc",
+                    "GVISOR_APP_NEUTRAL_POOL_ENABLED": "true",
+                    "GVISOR_APP_NEUTRAL_POOL_IMAGES": "blender",
+                },
+                clear=True,
+            ),
+            patch.object(server, "database_enabled", return_value=False),
+            patch.object(server, "_neutral_platform", return_value=platform),
+            patch.object(server, "_replenish_neutral_pool") as replenish,
+        ):
+            self.assertTrue(
+                server._neutral_pool_eligible(
+                    image="blender",
+                    security_profile="restricted",
+                    memory_gib=2,
+                    workspace_size_gib=4,
+                )
+            )
+            server._bootstrap_neutral_pool()
+
+        spec = replenish.call_args.args[1]
+        self.assertEqual(spec.image, server.BLENDER_IMAGE)
+        self.assertEqual(spec.resources.cpu, "1")
+        self.assertEqual(spec.resources.memory, "2Gi")
+        self.assertEqual(spec.ephemeral_workspace.size_gib, 4)
 
     def test_gpu_image_allowlist(self) -> None:
         image = "pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime"
@@ -1656,6 +1793,31 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(spec.env["SANDBOX_GPU_MEMORY_GB"], "24")
 
+    async def test_create_retry_returns_existing_sandbox_without_duplicate_compute(self) -> None:
+        platform = MagicMock()
+        platform.status.return_value = self._status()
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {"GVISOR_APP_RESOURCE_URL": "https://sandbox.example", "GVISOR_APP_DEV_TOKEN": "secret"},
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_sandbox_platform", return_value=platform),
+        ):
+            app = server.create_app()
+            result = await app.call_tool("create_sandbox", {"sandbox": "existing"})
+
+        self.assertTrue(result[1]["already_exists"])
+        platform.create.assert_not_called()
+
     async def test_blackwell_gpu_uses_diversified_instance_family(self) -> None:
         token = AccessToken(
             token="secret",
@@ -1960,6 +2122,7 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         )
         s3 = MagicMock()
         s3.generate_presigned_url.return_value = "https://signed.example/index.html"
+        s3.head_object.return_value = {"ContentLength": 20, "ContentType": "text/html"}
         s3.list_objects_v2.return_value = {
             "Contents": [
                 {"Key": "users/c2adeaed6ed66c8b/sandboxes/demo/site/index.html", "ETag": '"a"', "Size": 20},
@@ -1967,6 +2130,8 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
             ],
             "IsTruncated": False,
         }
+        platform = MagicMock()
+        platform.sandbox.return_value.get_bytes.return_value = b"workspace artifact"
         with (
             patch.dict(
                 os.environ,
@@ -1983,6 +2148,7 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(server, "get_access_token", return_value=token),
             patch.object(server, "_s3_client", return_value=s3),
+            patch.object(server, "_sandbox_platform", return_value=platform),
         ):
             app = server.create_app()
             await app.call_tool(
@@ -1993,14 +2159,48 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
                 "create_private_object_url",
                 {"sandbox": "demo", "artifact_key": "site/index.html", "expires_seconds": 300},
             )
+            download = await app.call_tool(
+                "download_object_artifact",
+                {"sandbox": "demo", "artifact_key": "site/index.html", "expires_seconds": 300},
+            )
+            workspace_download = await app.call_tool(
+                "download_workspace_artifact",
+                {"sandbox": "demo", "workspace_path": "/workspace/result.png", "expires_seconds": 300},
+            )
+            saved_workspace = await app.call_tool(
+                "save_workspace_file_to_object_storage",
+                {
+                    "sandbox": "demo",
+                    "workspace_path": "/workspace/flowers.png",
+                    "artifact_key": "blender/flowers/flowers.png",
+                },
+            )
             await app.call_tool(
                 "publish_static_website",
                 {"sandbox": "demo", "source_prefix": "site", "site": "demo-site"},
             )
 
-        put = s3.put_object.call_args.kwargs
+        put = s3.put_object.call_args_list[0].kwargs
         self.assertEqual(put["Bucket"], "private-artifacts")
         self.assertEqual(put["ContentType"], "text/html")
+        self.assertIsNone(download.structuredContent)
+        self.assertEqual(download.content[0].type, "text")
+        self.assertIn("https://signed.example/index.html", download.content[0].text)
+        self.assertIn("temporary S3 download link", download.content[0].text)
+        self.assertEqual(platform.sandbox.return_value.get_bytes.call_count, 2)
+        platform.sandbox.return_value.get_bytes.assert_any_call("/workspace/result.png")
+        platform.sandbox.return_value.get_bytes.assert_any_call("/workspace/flowers.png")
+        self.assertIsNone(workspace_download.structuredContent)
+        self.assertIn("https://signed.example/index.html", workspace_download.content[0].text)
+        self.assertIsNone(saved_workspace.structuredContent)
+        self.assertEqual(saved_workspace.content[0].type, "text")
+        self.assertIn("flowers.png is ready", saved_workspace.content[0].text)
+        self.assertIn("https://signed.example/index.html", saved_workspace.content[0].text)
+        workspace_put = [
+            call.kwargs for call in s3.put_object.call_args_list if call.kwargs["Key"].endswith("/result.png")
+        ]
+        self.assertEqual(len(workspace_put), 1)
+        self.assertEqual(workspace_put[0]["Body"], b"workspace artifact")
         self.assertEqual(s3.copy_object.call_count, 2)
         for call in s3.copy_object.call_args_list:
             self.assertEqual(call.kwargs["Bucket"], "public-origin")

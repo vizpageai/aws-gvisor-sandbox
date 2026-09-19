@@ -108,7 +108,8 @@ Reviewed common profiles (`python` and `node`, restricted, 2 GiB memory and a
 4 GiB workspace) use a shared tenant-neutral pool in the dedicated
 `gvisor-instant-pool` namespace. The optional 3 GiB fractional L4 profile uses
 the same tenant-neutral claim protocol but has a distinct GPU pool key and
-dedicated G6f capacity. Other profiles retain the tenant-local pool fallback.
+one ready restricted G6f slot. The separate developer G6f pool remains disabled
+by default. Other profiles retain the tenant-local pool fallback.
 Durable EBS, Codex, full-GPU, and checkpointable sandboxes never use the neutral
 pool.
 
@@ -132,11 +133,15 @@ per-database authentication lookup reject cross-tenant database selection, so
 labels or client-supplied connection fields cannot select another tenant.
 
 `GVISOR_APP_NEUTRAL_POOL_SIZE` controls ready slots per enabled exact profile;
-the production manifest uses one. The control plane continuously reconciles
-missing slots after node failure. Idle neutral slots remain voluntarily
-evictable so Karpenter can consolidate underused nodes; claimed durable
-sandboxes use `karpenter.sh/do-not-disrupt` to protect checkpointable work.
-Unclaimed slots rotate after 15 minutes. Set
+the production manifest uses one ready Python slot, one ready Node slot, and
+one ready Blender slot. The Blender slot uses the restricted profile, 2 GiB of
+memory, and a 4 GiB disposable workspace; requests must use that exact profile
+to receive the warm-start path.
+Only eligible instant sandboxes can claim them; durable/EBS,
+developer-profile, checkpointable, and GPU sandboxes do not use this pool. The
+control plane continuously reconciles missing slots after a claim or node
+failure. Idle neutral slots remain voluntarily evictable so Karpenter can
+consolidate underused nodes. Unclaimed slots rotate after 15 minutes. Set
 `GVISOR_APP_NEUTRAL_POOL_ENABLED=false` to return entirely to tenant-local
 pooling. Keep `GVISOR_APP_INSTANT_WARM_POOL_PER_TENANT=0` in the shared-pool
 deployment so registered users do not each incur an idle warm Pod.
@@ -238,10 +243,19 @@ ChatGPT can use `write_object_storage_text`, `list_object_storage`, and
 `read_object_storage_text` without first creating a sandbox. It can write sandbox
 artifacts directly with `write_object_text_artifact`, copy a
 workspace file with `save_workspace_file_to_object_storage`, list/read stored artifacts,
-and create an expiring URL for one private object with
-`create_private_object_url`. A private URL signs only one object, so a private
-HTML preview should inline its CSS, JavaScript, and images. Multi-file sites
-should be explicitly published through CloudFront.
+and return a stored file to ChatGPT with `download_object_artifact`.
+`save_workspace_file_to_object_storage` now returns a temporary download reference in
+the upload response, so older clients do not need a second tool call. Prefer
+`download_workspace_artifact` when the file is still in `/workspace`: it accepts
+either `result.png` or `/workspace/result.png`, copies the file into the tenant's
+object prefix, and returns the download reference in one operation. Both download
+tools, as well as the save tool, return a short-lived, read-only S3 URL for exactly
+one tenant-scoped object as plain MCP text. ChatGPT should give that clickable link
+to the user instead of attempting connector-side attachment conversion. Private
+developer deployments can also expose
+the lower-level `create_private_object_url` tool. A private URL signs only one
+object, so a private HTML preview should inline its CSS, JavaScript, and images.
+Multi-file sites should be explicitly published through CloudFront.
 
 Every newly created sandbox receives these variables automatically:
 
@@ -290,14 +304,16 @@ Pass Terraform outputs into `GVISOR_APP_PUBLIC_SITE_BUCKET` and
 
 ## Optional public sandbox applications
 
-The public-app module is disabled by default and has separate switches for
-temporary previews and production copies:
+The library defaults the public-app module off, but the production manifest in
+this repository explicitly enables temporary previews, production copies, and
+scaling. Keep all four values in the deployed manifest so a later rollout does
+not silently remove these MCP tools:
 
 ```text
-GVISOR_APP_PUBLIC_APPS_ENABLED=false
-GVISOR_APP_PUBLIC_APP_PREVIEWS_ENABLED=false
-GVISOR_APP_PUBLIC_APP_DEPLOYMENTS_ENABLED=false
-GVISOR_APP_PUBLIC_APP_SCALING_ENABLED=false
+GVISOR_APP_PUBLIC_APPS_ENABLED=true
+GVISOR_APP_PUBLIC_APP_PREVIEWS_ENABLED=true
+GVISOR_APP_PUBLIC_APP_DEPLOYMENTS_ENABLED=true
+GVISOR_APP_PUBLIC_APP_SCALING_ENABLED=true
 ```
 
 When enabled, `expose_sandbox_app` creates a temporary HTTPS route to one port
@@ -481,6 +497,19 @@ images. Call `list_sandbox_environments`, then select `python`, `node`, `cpp`,
 sandboxes accept the advertised `cuda` and `blender-gpu` aliases separately.
 Arbitrary registry references remain rejected. The private polyglot build is
 not in the production CPU allowlist.
+
+The `blender` environment reserves one vCPU by default (override with
+`GVISOR_APP_BLENDER_CPU_REQUEST`). It is intended for headless modeling,
+imports/exports, Workbench renders, and Cycles CPU renders. Eevee depends on a
+graphics context and is not an efficient CPU-only headless render path. Use
+`blender-gpu` with Cycles CUDA for GPU rendering. Long animations should run as
+an asynchronous scheduled job or terminal command and write frames to the
+workspace or object storage instead of waiting in one MCP command response.
+The curated Blender image includes the external `ffmpeg` encoder because the
+upstream Blender build renders PNG sequences but does not enable Blender's
+native FFmpeg output. Render lossless numbered PNG frames first, then encode
+them with `ffmpeg`; upload the MP4 to ATL object storage before deleting an
+instant sandbox.
 
 CPU sandboxes default to the `restricted` security profile, which drops every
 Linux capability. Select `developer` only when runtime system-package installation

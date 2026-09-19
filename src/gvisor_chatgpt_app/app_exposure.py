@@ -469,12 +469,15 @@ class PublicAppResources:
             lambda: self.networking.delete_namespaced_network_policy(app.resource_name, app.namespace),
             lambda: self.core.delete_namespaced_service(app.resource_name, app.namespace),
         )
+        failures: list[Exception] = []
         for operation in operations:
             try:
                 operation()
             except Exception as exc:
                 if getattr(exc, "status", None) != 404:
-                    raise
+                    failures.append(exc)
+        if failures:
+            raise failures[0]
 
 
 def preview_expiration(seconds: int) -> int:

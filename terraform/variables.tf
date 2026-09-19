@@ -66,7 +66,7 @@ variable "gvisor_node_instance_types" {
 variable "gvisor_max_size" {
   description = "Maximum number of nodes in the CPU Karpenter NodePool."
   type        = number
-  default     = 4
+  default     = 8
 }
 
 variable "gvisor_warm_pool_replicas" {

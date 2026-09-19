@@ -30,13 +30,14 @@ from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import AnyHttpUrl, TypeAdapter
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 
 from gvisor_sandbox import (
     GPU,
+    CommandStillRunning,
     ComputeResources,
     DatabaseProxy,
     EBSBlockStorage,
@@ -137,7 +138,7 @@ MAX_CODE_BYTES = 256_000
 MAX_TEXT_BYTES = 1_000_000
 MAX_OUTPUT_CHARS = 100_000
 INTERNAL_SANDBOX_RE = re.compile(r"cgpt-([0-9a-f]{16}|[0-9a-f]{24})-([a-z0-9](?:[-a-z0-9]{0,28}[a-z0-9])?)")
-BLENDER_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:018a6758e3a03ab83d34046c336c1c07c9f524b7009f8f2c4879c83ba6d56ef1"
+BLENDER_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:3f659f1ad356397ad92e23ad9adeca913dc4899d618163f39b05f00b831163cc"
 CPU_IMAGE_ALIASES = {
     "python": "docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65",
     "node": "docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03",
@@ -264,8 +265,14 @@ def _offload(function: Callable[P, R]) -> Callable[P, Awaitable[R]]:
     @functools.wraps(function)
     async def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
         def guarded_call() -> R:
-            _enforce_request_guard(function.__name__)
-            return function(*args, **kwargs)
+            try:
+                _enforce_request_guard(function.__name__)
+                return function(*args, **kwargs)
+            except Exception:
+                # Log the tool name and traceback, never arguments: commands,
+                # source code, paths, and tenant data may be sensitive.
+                LOGGER.exception("MCP tool %s failed", function.__name__)
+                raise
 
         return await asyncio.to_thread(guarded_call)
 
@@ -908,13 +915,20 @@ def _sandbox_name(alias: str) -> str:
 
 
 def _workspace_path(path: str) -> str:
-    relative = PurePosixPath(path.lstrip("/"))
+    candidate = PurePosixPath(path.strip())
+    if candidate.is_absolute():
+        try:
+            relative = candidate.relative_to("/workspace")
+        except ValueError as exc:
+            raise ValueError("path must stay within /workspace") from exc
+    else:
+        relative = candidate
     if len(relative.parts) >= 2 and relative.parts[0] == ".codex" and relative.parts[1].startswith("auth.json"):
         raise PermissionError("Codex credentials cannot be accessed through MCP file or artifact tools")
-    candidate = PurePosixPath("/workspace") / relative
-    if ".." in candidate.parts or not str(candidate).startswith("/workspace/"):
+    resolved = PurePosixPath("/workspace") / relative
+    if ".." in relative.parts or not str(resolved).startswith("/workspace/"):
         raise ValueError("path must stay within /workspace")
-    return str(candidate)
+    return str(resolved)
 
 
 def _s3_prefix(alias: str) -> str:
@@ -999,6 +1013,56 @@ def _storage_request_allowed(sandbox_name: str, authorization: str | None) -> bo
         )
     except (jwt.PyJWTError, RuntimeError, ValueError):
         return False
+
+
+def _artifact_download_url(
+    sandbox: str,
+    artifact_key: str,
+    *,
+    expires_seconds: int,
+) -> str:
+    """Issue a short-lived S3 URL for exactly one tenant-scoped artifact."""
+
+    if not 60 <= expires_seconds <= 3600:
+        raise ValueError("expires_seconds must be between 60 and 3600")
+    relative_key = _artifact_prefix(artifact_key)
+    if not relative_key:
+        raise ValueError("artifact_key must name an object")
+    bucket = os.environ["GVISOR_APP_S3_BUCKET"]
+    key = f"{_s3_prefix(sandbox)}/{relative_key}"
+    filename = urllib.parse.quote(PurePosixPath(relative_key).name, safe="")
+    return _s3_client().generate_presigned_url(
+        "get_object",
+        Params={
+            "Bucket": bucket,
+            "Key": key,
+            "ResponseContentDisposition": f"attachment; filename*=UTF-8''{filename}",
+        },
+        ExpiresIn=expires_seconds,
+    )
+
+
+def _artifact_tool_result(
+    *,
+    sandbox: str,
+    artifact_key: str,
+    size: int,
+    content_type: str,
+    expires_seconds: int,
+) -> CallToolResult:
+    url = _artifact_download_url(sandbox, artifact_key, expires_seconds=expires_seconds)
+    filename = PurePosixPath(artifact_key).name
+    return CallToolResult(
+        content=[
+            TextContent(
+                type="text",
+                text=(
+                    f"{filename} is ready ({size} bytes, {content_type}). "
+                    f"Give the user this temporary S3 download link, which expires in {expires_seconds} seconds: {url}"
+                ),
+            )
+        ]
+    )
 
 
 def _sandbox_s3_env(alias: str) -> dict[str, str]:
@@ -1091,6 +1155,14 @@ def _allowed_gpu_image(image: str) -> str:
     return resolved
 
 
+def _cpu_request_for_image(image: str) -> str:
+    """Give render workloads a usable baseline without changing other pools."""
+
+    if _allowed_image(image) == BLENDER_IMAGE:
+        return os.getenv("GVISOR_APP_BLENDER_CPU_REQUEST", "1")
+    return "500m"
+
+
 def _enabled_gpu_profiles() -> dict[str, GPUProfile]:
     configured = os.getenv("GVISOR_APP_GPU_TYPES", ",".join(GPU_PROFILES)).split(",")
     enabled: dict[str, GPUProfile] = {}
@@ -1178,6 +1250,7 @@ def _instant_sandbox_spec(
         image=_allowed_image(image),
         security_profile=security_profile,
         resources=ComputeResources(
+            cpu=_cpu_request_for_image(image),
             memory=f"{memory_gib}Gi",
             ephemeral_storage=f"{workspace_size_gib + 1}Gi",
         ),
@@ -1368,7 +1441,11 @@ def _bootstrap_neutral_pool() -> None:
         spec = SandboxSpec(
             image=_allowed_image(image),
             security_profile="restricted",
-            resources=ComputeResources(memory="2Gi", ephemeral_storage="5Gi"),
+            resources=ComputeResources(
+                cpu=_cpu_request_for_image(image),
+                memory="2Gi",
+                ephemeral_storage="5Gi",
+            ),
             database_proxy=proxy,
             ephemeral_workspace=EphemeralWorkspace(size_gib=4),
             node_selector=_instant_node_selector(),
@@ -2178,6 +2255,23 @@ def _status_payload(status: Any, alias: str) -> dict[str, Any]:
     return data
 
 
+def _existing_sandbox_payload(alias: str) -> dict[str, Any] | None:
+    """Make create retries idempotent across tenant and neutral namespaces."""
+
+    try:
+        platform = _sandbox_platform(alias)
+    except Exception as exc:
+        if getattr(exc, "status", None) == 404:
+            return None
+        raise
+    status = platform.status(_sandbox_name(alias))
+    if not isinstance(getattr(status, "phase", None), str):
+        return None
+    payload = _status_payload(status, alias)
+    payload["already_exists"] = True
+    return payload
+
+
 def _terminal_payload(status: Any, output: str | None = None) -> dict[str, Any]:
     data = asdict(status)
     if output is not None:
@@ -2236,6 +2330,8 @@ def create_app() -> FastMCP:
             "Poll get_sandbox until ready is true before running code. "
             "Use sandbox automation tools for cron schedules and desired-state control; never request infrastructure access. "
             "For Codex, create a codex sandbox, use device-code login, and interact through durable terminal tools. "
+            "When the user asks to receive a generated file, use download_workspace_artifact with either its relative "
+            "workspace path or absolute /workspace path. "
             "Never request, read, or transmit API keys or Codex auth.json credentials. "
             "Never delete persistent storage unless explicitly requested."
         ),
@@ -3720,11 +3816,23 @@ explicitly included in your subscription.
                 {"image": "node", "description": "Node.js 24"},
                 {"image": "cpp", "description": "GCC C/C++ toolchain"},
                 {"image": "rust", "description": "Rust toolchain"},
-                {"image": "blender", "description": "Blender headless and desktop tools"},
+                {
+                    "image": "blender",
+                    "description": (
+                        "Blender headless modeling, export, CPU rendering, and external FFmpeg encoding. "
+                        "Use Cycles or Workbench for CPU renders; Eevee is not optimized "
+                        "for the headless CPU runtime. For the fastest warm start, use "
+                        "startup_class=instant, security_profile=restricted, memory_gib=2, "
+                        "and workspace_size_gib=4."
+                    ),
+                },
             ],
             "gpu": [
                 {"image": "cuda", "description": "CUDA 12.8 development environment"},
-                {"image": "blender-gpu", "description": "Blender with an attached supported GPU"},
+                {
+                    "image": "blender-gpu",
+                    "description": "Blender with an attached GPU for Cycles CUDA rendering",
+                },
             ],
             "custom_images_allowed": False,
             "selection": "Pass an image alias to create_sandbox or create_gpu_sandbox.",
@@ -3756,6 +3864,9 @@ explicitly included in your subscription.
         """
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
+        existing = _existing_sandbox_payload(alias)
+        if existing is not None:
+            return existing
         instant = startup_class == "instant"
         record = _tenant_record()
         selected = _authorize_sandbox_creation(record, alias, instant=instant, gpu=False)
@@ -3841,7 +3952,11 @@ explicitly included in your subscription.
             spec = SandboxSpec(
                 image=_allowed_image(image),
                 security_profile=security_profile,
-                resources=ComputeResources(memory=f"{memory_gib}Gi", ephemeral_storage="4Gi"),
+                resources=ComputeResources(
+                    cpu=_cpu_request_for_image(image),
+                    memory=f"{memory_gib}Gi",
+                    ephemeral_storage="4Gi",
+                ),
                 env={**_sandbox_s3_env(alias), **_database_environment(record)},
                 database_proxy=_database_proxy(record),
                 ephemeral_workspace=_instant_workspace(workspace_size_gib),
@@ -3865,7 +3980,11 @@ explicitly included in your subscription.
             spec = SandboxSpec(
                 image=_allowed_image(image),
                 security_profile=security_profile,
-                resources=ComputeResources(memory=f"{memory_gib}Gi", ephemeral_storage="4Gi"),
+                resources=ComputeResources(
+                    cpu=_cpu_request_for_image(image),
+                    memory=f"{memory_gib}Gi",
+                    ephemeral_storage="4Gi",
+                ),
                 env=environment,
                 database_proxy=_database_proxy(record),
                 ebs=volume,
@@ -3908,6 +4027,9 @@ explicitly included in your subscription.
         """
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
+        existing = _existing_sandbox_payload(alias)
+        if existing is not None:
+            return existing
         internal_name = _sandbox_name(alias)
         image = _allowed_codex_image(os.getenv("GVISOR_APP_CODEX_IMAGE", DEFAULT_CODEX_IMAGE))
         initial = _tenant_record()
@@ -3989,6 +4111,9 @@ explicitly included in your subscription.
             raise ValueError("named persistent storage cannot be attached to an instant GPU sandbox")
         if not instant and storage_size_gib > selected.ebs_gib:
             raise PermissionError(f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace")
+        existing = _existing_sandbox_payload(alias)
+        if existing is not None:
+            return existing
 
         instant_pool = (
             instant
@@ -4295,29 +4420,70 @@ explicitly included in your subscription.
     @app.tool(title="Run Python code", annotations=OPEN_WORLD_DESTRUCTIVE, meta=write_auth, structured_output=True)
     @_offload
     def run_python(sandbox: str, code: str, timeout_seconds: int = 300) -> dict[str, Any]:
-        """Run Python that may access the internet or irreversibly change sandbox data. Never include credentials."""
+        """Run Python. Long commands return a request_id that can be polled with get_command_result."""
         _require_scope(_write_scope())
         if len(code.encode()) > MAX_CODE_BYTES:
             raise ValueError("code exceeds 256 KB")
         if not 1 <= timeout_seconds <= int(os.getenv("GVISOR_APP_MAX_RUN_SECONDS", "900")):
             raise ValueError("timeout_seconds is outside the configured limit")
-        result = (
-            _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run_python(code, timeout_seconds=timeout_seconds)
-        )
+        try:
+            result = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run_python(
+                code, timeout_seconds=timeout_seconds
+            )
+        except CommandStillRunning as exc:
+            return {
+                "status": "running",
+                "request_id": exc.request_id,
+                "output": "",
+                "truncated": False,
+            }
         output = result.output
         truncated = len(output) > MAX_OUTPUT_CHARS
-        return {"exit_code": result.exit_code, "output": output[:MAX_OUTPUT_CHARS], "truncated": truncated}
+        return {
+            "status": "completed",
+            "exit_code": result.exit_code,
+            "output": output[:MAX_OUTPUT_CHARS],
+            "truncated": truncated,
+        }
 
     @app.tool(title="Run command", annotations=OPEN_WORLD_DESTRUCTIVE, meta=write_auth, structured_output=True)
     @_offload
     def run_command(sandbox: str, argv: list[str], timeout_seconds: int = 300) -> dict[str, Any]:
-        """Run a command that may access the internet or irreversibly change sandbox data. Never include credentials."""
+        """Run a command. Long commands return a request_id that can be polled with get_command_result."""
         _require_scope(_write_scope())
         if not argv or len(argv) > 128 or any(len(item) > 8192 for item in argv):
             raise ValueError("argv must contain 1-128 bounded arguments")
-        result = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run(argv, timeout_seconds=timeout_seconds)
+        try:
+            result = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run(
+                argv, timeout_seconds=timeout_seconds
+            )
+        except CommandStillRunning as exc:
+            return {
+                "status": "running",
+                "request_id": exc.request_id,
+                "output": "",
+                "truncated": False,
+            }
         output = result.output
         return {
+            "status": "completed",
+            "exit_code": result.exit_code,
+            "output": output[:MAX_OUTPUT_CHARS],
+            "truncated": len(output) > MAX_OUTPUT_CHARS,
+        }
+
+    @app.tool(title="Get command result", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
+    def get_command_result(sandbox: str, request_id: str) -> dict[str, Any]:
+        """Poll a long-running run_command or run_python request without replaying it."""
+        _require_scope(_read_scope())
+        result = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).command_result(request_id)
+        if result is None:
+            return {"status": "running", "request_id": request_id}
+        output = result.output
+        return {
+            "status": "completed",
+            "request_id": request_id,
             "exit_code": result.exit_code,
             "output": output[:MAX_OUTPUT_CHARS],
             "truncated": len(output) > MAX_OUTPUT_CHARS,
@@ -4515,12 +4681,16 @@ explicitly included in your subscription.
         ]
         return {"artifacts": artifacts, "truncated": response.get("IsTruncated", False)}
 
-    @app.tool(title="Save workspace file to object storage", annotations=OVERWRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Save workspace file to object storage", annotations=OVERWRITE, meta=write_auth, structured_output=False)
     @_offload
     def save_workspace_file_to_object_storage(
         sandbox: str, workspace_path: str, artifact_key: str
-    ) -> dict[str, Any]:
-        """Copy a bounded non-secret file to this user's object directory. Never copy credentials or tokens."""
+    ) -> CallToolResult:
+        """Copy a bounded non-secret file to object storage and return it to ChatGPT.
+
+        workspace_path may be relative to /workspace or an absolute /workspace path. The returned temporary,
+        read-only file reference avoids requiring a second download tool call. Never copy credentials or tokens.
+        """
         _require_scope(_write_scope())
         remote_path = _workspace_path(workspace_path)
         content = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).get_bytes(remote_path)
@@ -4533,14 +4703,72 @@ explicitly included in your subscription.
         bucket = os.environ["GVISOR_APP_S3_BUCKET"]
         key = f"{_s3_prefix(sandbox)}/{relative_key}"
         content_type = _content_type(relative_key)
-        _s3_client().put_object(
+        client = _s3_client()
+        client.put_object(
             Bucket=bucket,
             Key=key,
             Body=content,
             ContentType=content_type,
             **_put_encryption(),
         )
-        return {"artifact_key": relative_key, "bytes": len(content), "content_type": content_type}
+        expires_seconds = 900
+        return _artifact_tool_result(
+            sandbox=sandbox,
+            artifact_key=relative_key,
+            size=len(content),
+            content_type=content_type,
+            expires_seconds=expires_seconds,
+        )
+
+    @app.tool(
+        title="Download workspace artifact",
+        annotations=OVERWRITE,
+        meta=write_auth,
+        structured_output=False,
+    )
+    @_offload
+    def download_workspace_artifact(
+        sandbox: str,
+        workspace_path: str,
+        artifact_key: str = "",
+        expires_seconds: int = 900,
+    ) -> CallToolResult:
+        """Return a workspace file as a downloadable ChatGPT artifact in one operation.
+
+        Use this when the user asks to receive a generated file. workspace_path may be relative to /workspace or an
+        absolute /workspace path. The file is copied to tenant-isolated object storage and exposed through a temporary,
+        read-only reference; sandbox credentials and raw base64 are never returned.
+        """
+        _require_scope(_write_scope())
+        if not 60 <= expires_seconds <= 3600:
+            raise ValueError("expires_seconds must be between 60 and 3600")
+        remote_path = _workspace_path(workspace_path)
+        content = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).get_bytes(remote_path)
+        max_bytes = int(os.getenv("GVISOR_APP_MAX_S3_ARTIFACT_BYTES", "10000000"))
+        if len(content) > max_bytes:
+            raise ValueError(f"artifact exceeds configured {max_bytes}-byte limit")
+        requested_key = artifact_key.strip() or PurePosixPath(remote_path).name
+        relative_key = _artifact_prefix(requested_key)
+        if not relative_key:
+            raise ValueError("artifact_key must name an object")
+        bucket = os.environ["GVISOR_APP_S3_BUCKET"]
+        key = f"{_s3_prefix(sandbox)}/{relative_key}"
+        content_type = _content_type(relative_key)
+        client = _s3_client()
+        client.put_object(
+            Bucket=bucket,
+            Key=key,
+            Body=content,
+            ContentType=content_type,
+            **_put_encryption(),
+        )
+        return _artifact_tool_result(
+            sandbox=sandbox,
+            artifact_key=relative_key,
+            size=len(content),
+            content_type=content_type,
+            expires_seconds=expires_seconds,
+        )
 
     @app.tool(title="Write object text artifact", annotations=OVERWRITE, meta=write_auth, structured_output=True)
     @_offload
@@ -4549,7 +4777,7 @@ explicitly included in your subscription.
         artifact_key: str,
         content: str,
         content_type: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> CallToolResult:
         """Write non-secret UTF-8 text to tenant-scoped storage. Never include credentials or tokens."""
         _require_scope(_write_scope())
         encoded = content.encode("utf-8")
@@ -4614,6 +4842,38 @@ explicitly included in your subscription.
             ExpiresIn=expires_seconds,
         )
         return {"artifact_key": relative_key, "url": url, "expires_seconds": expires_seconds, "private": True}
+
+    @app.tool(title="Download object artifact", annotations=READ_ONLY, meta=read_auth, structured_output=False)
+    @_offload
+    def download_object_artifact(
+        sandbox: str,
+        artifact_key: str,
+        expires_seconds: int = 900,
+    ) -> dict[str, Any]:
+        """Return one tenant-scoped object as an MCP file reference that ChatGPT can download.
+
+        Use this after list_object_artifacts or save_workspace_file_to_object_storage when the user asks to receive
+        a generated file in the conversation. The reference grants temporary read-only access to exactly one object.
+        """
+        _require_scope(_read_scope())
+        if not 60 <= expires_seconds <= 3600:
+            raise ValueError("expires_seconds must be between 60 and 3600")
+        relative_key = _artifact_prefix(artifact_key)
+        if not relative_key:
+            raise ValueError("artifact_key must name an object")
+        bucket = os.environ["GVISOR_APP_S3_BUCKET"]
+        key = f"{_s3_prefix(sandbox)}/{relative_key}"
+        client = _s3_client()
+        metadata = client.head_object(Bucket=bucket, Key=key)
+        content_type = metadata.get("ContentType") or _content_type(relative_key)
+        size = int(metadata.get("ContentLength", 0))
+        return _artifact_tool_result(
+            sandbox=sandbox,
+            artifact_key=relative_key,
+            size=size,
+            content_type=content_type,
+            expires_seconds=expires_seconds,
+        )
 
     @app.tool(title="Publish static website", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
     @_offload
@@ -5066,7 +5326,11 @@ explicitly included in your subscription.
                     raise ValueError("temporary previews must be removed with disable_sandbox_app")
                 remove_app_resources(item)
                 platform = _platform()
-                platform.delete(item.internal_sandbox, delete_storage=False)
+                try:
+                    platform.delete(item.internal_sandbox, delete_storage=False)
+                except Exception as exc:
+                    if getattr(exc, "status", None) != 404:
+                        raise
                 persistent_volume_deleted = False
                 if item.storage:
                     try:
