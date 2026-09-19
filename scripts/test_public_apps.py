@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-import contextlib
 import json
 import os
 import time
@@ -88,8 +87,8 @@ async def main(cleanup_only: bool, production_only: bool = False) -> None:
         await ignore("delete_deployed_app", app_name=APPS["next_production"])
         await ignore("delete_sandbox", sandbox=FASTAPI_SANDBOX)
         await ignore("delete_sandbox", sandbox=NEXT_SANDBOX)
-        await ignore("delete_persistent_storage", storage=FASTAPI_STORAGE, confirm_storage=FASTAPI_STORAGE)
-        await ignore("delete_persistent_storage", storage=NEXT_STORAGE, confirm_storage=NEXT_STORAGE)
+        await ignore("delete_ebs_storage", storage=FASTAPI_STORAGE, confirm_storage=FASTAPI_STORAGE)
+        await ignore("delete_ebs_storage", storage=NEXT_STORAGE, confirm_storage=NEXT_STORAGE)
 
     async def wait_ready(name: str, timeout: int = 600) -> None:
         deadline = time.monotonic() + timeout
@@ -105,10 +104,12 @@ async def main(cleanup_only: bool, production_only: bool = False) -> None:
             await ignore("disable_sandbox_app", app_name=APPS["fastapi_preview"])
             await ignore("disable_sandbox_app", app_name=APPS["next_preview"])
             results: dict[str, Any] = {}
-            with contextlib.suppress(Exception):
+            try:
                 results["fastapi_production"] = await call(
                     "list_public_apps"
                 )
+            except Exception:
+                pass
             await ignore("delete_deployed_app", app_name=APPS["next_production"])
             results["next_production"] = await call(
                 "deploy_sandbox_app",
@@ -137,8 +138,8 @@ async def main(cleanup_only: bool, production_only: bool = False) -> None:
             print(json.dumps({"cleaned": True}), flush=True)
             return
 
-        await call("create_persistent_storage", storage=FASTAPI_STORAGE, size_gib=8)
-        await call("create_persistent_storage", storage=NEXT_STORAGE, size_gib=8)
+        await call("create_ebs_storage", storage=FASTAPI_STORAGE, size_gib=8)
+        await call("create_ebs_storage", storage=NEXT_STORAGE, size_gib=8)
         await call(
             "create_sandbox",
             sandbox=FASTAPI_SANDBOX,

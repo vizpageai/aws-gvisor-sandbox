@@ -1,1 +1,2 @@
-"""ATL Sandbox app for tenant-scoped agent compute."""
+"""ChatGPT App for tenant-scoped AWS gVisor sandboxes."""
+

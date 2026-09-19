@@ -1,11 +1,5 @@
 # Changelog
 
-- Renamed the user-facing service to ATL Sandbox and replaced provider-specific
-  storage/runtime terminology in the website and MCP schema. Tenant responses
-  now use explicit allowlists so worker names, namespaces, runtime classes,
-  private image locations, and checkpoint placement details remain internal.
-  Sandbox storage access now uses ATL-neutral endpoint/token variables and
-  removes legacy provider variables whenever an older sandbox is restarted.
 - Added Free, Personal, Builder, and Advanced consumer subscriptions with
   Stripe-hosted checkout, signed/idempotent webhook fulfillment, prepaid credit
   packs, plan quotas, minute-level compute metering, and hard balance stops.

@@ -4,7 +4,6 @@ from .platform import JobHandle, SandboxHandle, SandboxPlatform
 from .types import (
     GPU,
     CommandResult,
-    CommandStillRunning,
     ComputeResources,
     DatabaseProxy,
     EBSBlockStorage,
@@ -26,7 +25,6 @@ __version__ = "0.8.0"
 __all__ = [
     "AwsSandbox",
     "CommandResult",
-    "CommandStillRunning",
     "ComputeResources",
     "DatabaseProxy",
     "EBSBlockStorage",

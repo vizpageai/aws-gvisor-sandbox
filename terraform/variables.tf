@@ -66,7 +66,7 @@ variable "gvisor_node_instance_types" {
 variable "gvisor_max_size" {
   description = "Maximum number of nodes in the CPU Karpenter NodePool."
   type        = number
-  default     = 8
+  default     = 4
 }
 
 variable "gvisor_warm_pool_replicas" {
@@ -521,25 +521,6 @@ variable "chatgpt_mcp_hostname" {
   description = "Public DNS hostname routed to the production MCP ALB."
   type        = string
   default     = "sandbox.vizpageai.com"
-}
-
-variable "atl_sandbox_hostname" {
-  description = "Canonical public hostname for the ATL Sandbox website and dashboard."
-  type        = string
-  default     = "atl.vizpageai.com"
-}
-
-variable "atl_sandbox_certificate_arn" {
-  description = "ACM certificate ARN for the canonical ATL Sandbox website hostname."
-  type        = string
-  default     = null
-
-  validation {
-    condition = !var.enable_production_alb || (
-      var.atl_sandbox_certificate_arn != null && startswith(var.atl_sandbox_certificate_arn, "arn:aws:acm:")
-    )
-    error_message = "atl_sandbox_certificate_arn must be set to an ACM certificate ARN when enable_production_alb is true."
-  }
 }
 
 variable "chatgpt_mcp_certificate_arn" {

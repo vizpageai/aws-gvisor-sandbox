@@ -240,17 +240,6 @@ class CommandResult:
         return self.exit_code == 0
 
 
-class CommandStillRunning(TimeoutError):
-    """A supervised command outlived its synchronous exec connection."""
-
-    def __init__(self, request_id: str) -> None:
-        self.request_id = request_id
-        super().__init__(
-            f"sandbox command is still running (request_id={request_id}); "
-            "poll its result instead of replaying the command"
-        )
-
-
 @dataclass(frozen=True)
 class TerminalStatus:
     """State for one durable PTY session hosted by tmux inside a sandbox."""

@@ -30,14 +30,13 @@ from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl, TypeAdapter
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 
 from gvisor_sandbox import (
     GPU,
-    CommandStillRunning,
     ComputeResources,
     DatabaseProxy,
     EBSBlockStorage,
@@ -114,31 +113,11 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldH
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 OPEN_WORLD_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True)
-OVERWRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
-OPEN_WORLD_DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
-
-# These tools remain available to the website or private developer deployments,
-# but are not eligible for the public ChatGPT/Codex plugin catalog. The public
-# catalog must not initiate digital-service commerce or return authentication
-# secrets such as capability tokens, device codes, and signed private URLs.
-PUBLIC_PLUGIN_EXCLUDED_TOOLS = frozenset(
-    {
-        "list_subscription_plans",
-        "create_subscription_checkout",
-        "purchase_compute_credits",
-        "create_billing_portal",
-        "issue_sandbox_control_capability",
-        "start_codex_device_login",
-        "get_codex_login_status",
-        "start_codex_session",
-        "create_private_object_url",
-    }
-)
 MAX_CODE_BYTES = 256_000
 MAX_TEXT_BYTES = 1_000_000
 MAX_OUTPUT_CHARS = 100_000
 INTERNAL_SANDBOX_RE = re.compile(r"cgpt-([0-9a-f]{16}|[0-9a-f]{24})-([a-z0-9](?:[-a-z0-9]{0,28}[a-z0-9])?)")
-BLENDER_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:3f659f1ad356397ad92e23ad9adeca913dc4899d618163f39b05f00b831163cc"
+BLENDER_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:018a6758e3a03ab83d34046c336c1c07c9f524b7009f8f2c4879c83ba6d56ef1"
 CPU_IMAGE_ALIASES = {
     "python": "docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65",
     "node": "docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03",
@@ -161,14 +140,6 @@ GPU_IMAGE_ALIASES = {
 DEFAULT_CODEX_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:ca7ee2bcd059fbeac67d706502611a1a1754f5668973b2b2e0f6e3a04bb1350f"
 TENANT_RESOURCES_VERSION = "20260909.1"
 NEUTRAL_POOL_NAMESPACE_DEFAULT = "gvisor-instant-pool"
-LEGACY_PROVIDER_ENVIRONMENT = (
-    "AWS_REGION",
-    "AWS_DEFAULT_REGION",
-    "SANDBOX_S3_BUCKET",
-    "SANDBOX_S3_PREFIX",
-    "SANDBOX_S3_URI",
-    "SANDBOX_ARTIFACT_S3_PREFIX",
-)
 ON_DEMAND_NODE_SELECTOR = {"karpenter.sh/capacity-type": "on-demand"}
 _TENANT_RECORD_CACHE: ContextVar[tuple[str, str, float, dict[str, str]] | None] = ContextVar(
     "gvisor_tenant_record_cache", default=None
@@ -265,14 +236,8 @@ def _offload(function: Callable[P, R]) -> Callable[P, Awaitable[R]]:
     @functools.wraps(function)
     async def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
         def guarded_call() -> R:
-            try:
-                _enforce_request_guard(function.__name__)
-                return function(*args, **kwargs)
-            except Exception:
-                # Log the tool name and traceback, never arguments: commands,
-                # source code, paths, and tenant data may be sensitive.
-                LOGGER.exception("MCP tool %s failed", function.__name__)
-                raise
+            _enforce_request_guard(function.__name__)
+            return function(*args, **kwargs)
 
         return await asyncio.to_thread(guarded_call)
 
@@ -622,7 +587,7 @@ def _database_access(record: dict[str, str]) -> GatewayAccess | None:
     if not database_enabled():
         return None
     if not database_gateway_enabled():
-        raise RuntimeError("direct sandbox-to-database access is forbidden; enable the database gateway")
+        raise RuntimeError("direct sandbox-to-Aurora access is forbidden; enable the database gateway")
     if record.get("database_status") != "active":
         raise RuntimeError("tenant database is not active")
     return gateway_access(record["tenant_id"])
@@ -686,7 +651,7 @@ def _dashboard_open(value: str | None, *, ttl: int | None = None) -> dict[str, A
 
 
 def _dashboard_asset(name: str) -> bytes:
-    if name not in {"dashboard.css", "dashboard.js", "atl-sandbox-logo.svg"}:
+    if name not in {"dashboard.css", "dashboard.js"}:
         raise KeyError(name)
     return (Path(__file__).with_name("static") / name).read_bytes()
 
@@ -710,13 +675,13 @@ def _dashboard_headers(*, html_response: bool = False) -> dict[str, str]:
 def _landing_html() -> str:
     return """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ATL Sandbox — secure compute for AI agents</title><meta name="description" content="Run AI-generated Python, Node, C++, Rust and CUDA code in isolated ATL sandboxes.">
+<title>VizPageAI Sandbox — secure compute for AI agents</title><meta name="description" content="Run AI-generated Python, Node, C++, Rust and CUDA code in isolated AWS gVisor sandboxes.">
 <link rel="stylesheet" href="/assets/dashboard.css?v=20260912-pricing1"></head><body>
-<header class="shell nav"><a class="brand" href="/"><span class="mark"></span>ATL Sandbox</a><nav class="navlinks"><a href="#platform">Platform</a><a href="#pricing">Pricing</a><a href="/terms">Terms</a><a href="/support">Support</a><a class="button secondary" href="/dashboard/login">Sign in</a></nav></header>
-<main><section class="shell hero"><div><span class="eyebrow">Secure agent compute</span><h1>Give your AI agent a <span class="gradient">real workspace.</span></h1><p class="lede">Run generated code, build applications, use GPUs, and keep the files that matter—with tenant-isolated compute, persistent workspaces, private object storage, and PostgreSQL.</p><div class="actions"><a class="button" href="/dashboard/login">Open your dashboard</a><a class="button secondary" href="#platform">Explore the platform</a></div><div class="proof"><span>Python, Node, C++, Rust</span><span>CUDA GPU profiles</span><span>Passwordless database</span></div></div>
-<div class="terminal" aria-label="Example sandbox session"><div class="terminal-bar"><i class="dot"></i><i class="dot"></i><i class="dot"></i><span class="terminal-label">agent / secure sandbox</span></div><pre><span class="comment"># ChatGPT asks ATL Sandbox to run generated code</span>
+<header class="shell nav"><a class="brand" href="/"><span class="mark"></span>VizPageAI Sandbox</a><nav class="navlinks"><a href="#platform">Platform</a><a href="#pricing">Pricing</a><a href="/terms">Terms</a><a href="/support">Support</a><a class="button secondary" href="/dashboard/login">Sign in</a></nav></header>
+<main><section class="shell hero"><div><span class="eyebrow">AWS gVisor compute</span><h1>Give your AI agent a <span class="gradient">real workspace.</span></h1><p class="lede">Run generated code, build applications, use GPUs, and keep the files that matter—with tenant-isolated compute, EBS workspaces, S3 objects, and PostgreSQL.</p><div class="actions"><a class="button" href="/dashboard/login">Open your dashboard</a><a class="button secondary" href="#platform">Explore the platform</a></div><div class="proof"><span>Python, Node, C++, Rust</span><span>CUDA GPU profiles</span><span>Passwordless database</span></div></div>
+<div class="terminal" aria-label="Example sandbox session"><div class="terminal-bar"><i class="dot"></i><i class="dot"></i><i class="dot"></i><span class="terminal-label">agent / secure sandbox</span></div><pre><span class="comment"># ChatGPT asks VizPageAI to run generated code</span>
 <span class="prompt">›</span> create sandbox <span class="value">web-studio</span> --instant
-  isolation <span class="value">enabled</span>
+  runtime   <span class="value">gVisor</span>
   compute   <span class="value">2 vCPU · 4 GiB</span>
   database  <span class="value">connected</span>
   status    <span class="value">ready</span>
@@ -725,31 +690,31 @@ def _landing_html() -> str:
   42 tests passed
   output saved to <span class="value">/workspace/dist</span>
 
-<span class="prompt">›</span> publish artifacts
-  <span class="warn">https://sites.atl-sandbox.example/…/index.html</span></pre></div></section>
-<section id="platform" class="section"><div class="shell"><span class="eyebrow">One connected workspace</span><h2>Built for people who create with AI.</h2><div class="grid3"><article class="card"><span class="card-index">01 / COMPUTE</span><h3>Run the whole stack</h3><p>Execute Python, Node, C++, Rust, CUDA, terminals, builds, tests, and long-running agent tasks.</p></article><article class="card"><span class="card-index">02 / STORAGE</span><h3>Keep what matters</h3><p>Choose disposable speed or durable workspaces. Move artifacts through credential-free, tenant-scoped object storage.</p></article><article class="card"><span class="card-index">03 / ISOLATION</span><h3>Private by default</h3><p>Layered isolation, opaque tenant identity, scoped storage, and a database gateway form the security boundary.</p></article></div></div></section>
+<span class="prompt">›</span> publish artifacts to S3
+  <span class="warn">https://…cloudfront.net/…/index.html</span></pre></div></section>
+<section id="platform" class="section"><div class="shell"><span class="eyebrow">One connected workspace</span><h2>Built for people who create with AI, not cluster operators.</h2><div class="grid3"><article class="card"><span class="card-index">01 / COMPUTE</span><h3>Run the whole stack</h3><p>Execute Python, Node, C++, Rust, CUDA, terminals, builds, tests, and long-running agent tasks.</p></article><article class="card"><span class="card-index">02 / STORAGE</span><h3>Keep what matters</h3><p>Choose disposable speed or durable EBS. Move artifacts through a credential-free, tenant-scoped S3 gateway.</p></article><article class="card"><span class="card-index">03 / ISOLATION</span><h3>Private by default</h3><p>gVisor, Kubernetes policy, opaque tenant identity, scoped storage, and a database gateway form the security boundary.</p></article></div></div></section>
 <section id="pricing" class="section pricing-section"><div class="shell"><span class="eyebrow">Simple monthly plans</span><div class="pricing-heading"><h2>Start free. Add power when your projects need it.</h2><p>Compute is prepaid with no surprise overages. Small CPU usage is $0.08 per hour; GPU and larger CPU profiles consume credit at current service rates.</p></div><div class="pricing-grid">
-<article class="price-card"><div class="price-top"><span class="plan-name">Free</span><p><strong>$0</strong><span>/month</span></p></div><div class="credit">$0.80 compute credit <span>10 small CPU hours</span></div><ul><li>1 concurrent sandbox</li><li>1-hour maximum run</li><li>1 GB object storage</li><li>250 MB PostgreSQL</li><li>Public static site</li></ul><a class="button secondary price-action" href="/dashboard/login">Start free</a></article>
-<article class="price-card featured"><div class="popular">Most popular</div><div class="price-top"><span class="plan-name">Personal</span><p><strong>$10</strong><span>/month</span></p></div><div class="credit">$7 compute credit <span>87.5 small CPU hours</span></div><ul><li>3 concurrent sandboxes</li><li>Instant and durable compute</li><li>GPU access and 5 schedules</li><li>8 GB workspace and 10 GB object storage</li><li>2 GB PostgreSQL</li><li>12-hour maximum run</li></ul><a class="button price-action" href="/dashboard/login">Choose Personal</a></article>
-<article class="price-card"><div class="price-top"><span class="plan-name">Builder</span><p><strong>$25</strong><span>/month</span></p></div><div class="credit">$20 compute credit <span>250 small CPU hours</span></div><ul><li>10 concurrent sandboxes</li><li>GPU access and 25 schedules</li><li>25 GB workspace and 50 GB object storage</li><li>5 GB PostgreSQL</li><li>5 published sites</li><li>24-hour maximum run</li></ul><a class="button secondary price-action" href="/dashboard/login">Choose Builder</a></article>
-<article class="price-card"><div class="price-top"><span class="plan-name">Advanced</span><p><strong>$40</strong><span>/month</span></p></div><div class="credit">$35 compute credit <span>437.5 small CPU hours</span></div><ul><li>20 concurrent sandboxes</li><li>Unlimited single-run duration</li><li>Unlimited schedules</li><li>50 GB workspace and 100 GB object storage</li><li>20 GB PostgreSQL</li><li>20 published sites</li></ul><a class="button secondary price-action" href="/dashboard/login">Choose Advanced</a></article>
+<article class="price-card"><div class="price-top"><span class="plan-name">Free</span><p><strong>$0</strong><span>/month</span></p></div><div class="credit">$0.80 compute credit <span>10 small CPU hours</span></div><ul><li>1 concurrent sandbox</li><li>1-hour maximum run</li><li>1 GB S3 storage</li><li>250 MB PostgreSQL</li><li>Public static site</li></ul><a class="button secondary price-action" href="/dashboard/login">Start free</a></article>
+<article class="price-card featured"><div class="popular">Most popular</div><div class="price-top"><span class="plan-name">Personal</span><p><strong>$10</strong><span>/month</span></p></div><div class="credit">$7 compute credit <span>87.5 small CPU hours</span></div><ul><li>3 concurrent sandboxes</li><li>Instant and durable compute</li><li>GPU access and 5 schedules</li><li>8 GB EBS and 10 GB S3</li><li>2 GB PostgreSQL</li><li>12-hour maximum run</li></ul><a class="button price-action" href="/dashboard/login">Choose Personal</a></article>
+<article class="price-card"><div class="price-top"><span class="plan-name">Builder</span><p><strong>$25</strong><span>/month</span></p></div><div class="credit">$20 compute credit <span>250 small CPU hours</span></div><ul><li>10 concurrent sandboxes</li><li>GPU access and 25 schedules</li><li>25 GB EBS and 50 GB S3</li><li>5 GB PostgreSQL</li><li>5 published sites</li><li>24-hour maximum run</li></ul><a class="button secondary price-action" href="/dashboard/login">Choose Builder</a></article>
+<article class="price-card"><div class="price-top"><span class="plan-name">Advanced</span><p><strong>$40</strong><span>/month</span></p></div><div class="credit">$35 compute credit <span>437.5 small CPU hours</span></div><ul><li>20 concurrent sandboxes</li><li>Unlimited single-run duration</li><li>Unlimited schedules</li><li>50 GB EBS and 100 GB S3</li><li>20 GB PostgreSQL</li><li>20 published sites</li></ul><a class="button secondary price-action" href="/dashboard/login">Choose Advanced</a></article>
 </div><p class="pricing-note">Credits are metered in 60-second increments. Purchased $5, $10, and $25 credit packs do not expire. Advanced removes the run-duration limit; compute still stops when available credit is exhausted.</p></div></section></main>
-<footer class="shell footer"><span>© 2026 ATL Sandbox</span><div><a href="/privacy">Privacy</a><a href="/acceptable-use">Acceptable use</a><a href="/support">Support</a></div></footer></body></html>"""
+<footer class="shell footer"><span>© 2026 VizPageAI</span><div><a href="/privacy">Privacy</a><a href="/acceptable-use">Acceptable use</a><a href="/support">Support</a></div></footer></body></html>"""
 
 
 def _dashboard_html() -> str:
     return """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Your sandboxes — ATL Sandbox</title><link rel="stylesheet" href="/assets/dashboard.css?v=20260917-atl1"><script src="/assets/dashboard.js?v=20260917-atl1" defer></script></head><body>
-<header class="shell nav"><a class="brand" href="/"><span class="mark"></span>ATL Sandbox</a><nav class="navlinks"><a href="/support">Support</a><a class="button secondary" href="/dashboard/logout">Sign out</a></nav></header>
+<title>Your sandboxes — VizPageAI</title><link rel="stylesheet" href="/assets/dashboard.css?v=20260913-promo1"><script src="/assets/dashboard.js?v=20260913-promo1" defer></script></head><body>
+<header class="shell nav"><a class="brand" href="/"><span class="mark"></span>VizPageAI Sandbox</a><nav class="navlinks"><a href="/support">Support</a><a class="button secondary" href="/dashboard/logout">Sign out</a></nav></header>
 <main class="shell"><div class="dash-title"><div><span class="eyebrow">Account workspace</span><h1>Your sandboxes</h1></div><p>Inspect compute and storage assigned to your authenticated account. Infrastructure credentials and tenant identifiers never enter the browser.</p></div>
-<section class="stats"><div class="stat"><span>Sandboxes</span><strong id="sandbox-count">—</strong></div><div class="stat"><span>Persistent volumes</span><strong id="storage-count">—</strong></div><div class="stat"><span>Current plan</span><strong id="plan-name">—</strong></div><div class="stat"><span>Credit remaining</span><strong id="credit-remaining">—</strong></div></section>
-<div class="tabs" role="tablist"><button class="tab active" data-panel="sandboxes-panel">Sandboxes</button><button class="tab" data-panel="billing-panel">Subscription</button><button class="tab" data-panel="ebs-panel">Persistent storage</button><button class="tab" data-panel="s3-panel">Object files</button></div>
-<section id="sandboxes-panel" class="panel active"><div class="toolbar"><h2>Compute</h2><span class="eyebrow">Live account view</span></div><div class="table-wrap"><table><thead><tr><th>Name</th><th>State</th><th>Storage profile</th><th>Accelerator</th></tr></thead><tbody id="sandbox-rows"><tr><td colspan="4" class="empty">Loading sandboxes…</td></tr></tbody></table></div></section>
+<section class="stats"><div class="stat"><span>Sandboxes</span><strong id="sandbox-count">—</strong></div><div class="stat"><span>EBS volumes</span><strong id="storage-count">—</strong></div><div class="stat"><span>Current plan</span><strong id="plan-name">—</strong></div><div class="stat"><span>Credit remaining</span><strong id="credit-remaining">—</strong></div></section>
+<div class="tabs" role="tablist"><button class="tab active" data-panel="sandboxes-panel">Sandboxes</button><button class="tab" data-panel="billing-panel">Subscription</button><button class="tab" data-panel="ebs-panel">EBS storage</button><button class="tab" data-panel="s3-panel">S3 files</button></div>
+<section id="sandboxes-panel" class="panel active"><div class="toolbar"><h2>Compute</h2><span class="eyebrow">Live account view</span></div><div class="table-wrap"><table><thead><tr><th>Name</th><th>State</th><th>Runtime</th><th>Accelerator</th><th>Availability</th></tr></thead><tbody id="sandbox-rows"><tr><td colspan="5" class="empty">Loading sandboxes…</td></tr></tbody></table></div></section>
 <section id="billing-panel" class="panel"><div class="toolbar"><div><h2>Subscription and usage</h2><p class="lede">Compute stops when remaining prepaid credit reaches zero. No automatic overage charges.</p></div><button id="manage-subscription" class="button secondary" hidden>Manage subscription</button></div><div class="billing-grid"><article class="billing-card"><span class="eyebrow">Plan</span><strong id="billing-plan">—</strong><p id="billing-status">Loading subscription status…</p></article><article class="billing-card"><span class="eyebrow">Used this period</span><strong id="billing-used">—</strong><p id="billing-period">Current billing period</p></article><article class="billing-card"><span class="eyebrow">Remaining credit</span><strong id="billing-remaining">—</strong><p><span id="billing-included">—</span> included + <span id="billing-purchased">—</span> purchased</p></article></div><div class="usage-track" role="meter" aria-label="Compute credit used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="usage-fill"></span></div><p id="billing-message" class="lede"></p><div id="plan-actions"><div class="promo-entry"><label for="promotion-code">Promo code <span>(optional)</span></label><input id="promotion-code" maxlength="80" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Enter code before choosing Advanced"></div><div class="plan-actions"><button class="button secondary subscribe-plan" data-plan="personal">Personal · $10/mo</button><button class="button secondary subscribe-plan" data-plan="builder">Builder · $25/mo</button><button class="button subscribe-plan" data-plan="advanced">Advanced · $40/mo</button></div></div></section>
-<section id="ebs-panel" class="panel"><div class="toolbar"><div><h2>Persistent workspaces</h2><p class="lede">Volumes are visible only through sandboxes that currently own the attachment.</p></div></div><div class="table-wrap"><table><thead><tr><th>Storage</th><th>Size</th><th>State</th><th>Attached sandbox</th></tr></thead><tbody id="storage-rows"></tbody></table></div><div class="toolbar spaced"><h2>Read workspace text</h2><div class="controls"><select id="workspace-sandbox"><option value="">Select a sandbox</option></select><input id="workspace-path" value="README.md" aria-label="Workspace path"><button id="workspace-open" class="button">Open</button></div></div><pre id="workspace-viewer" class="viewer">Choose a running sandbox and enter a relative path inside /workspace.</pre></section>
-<section id="s3-panel" class="panel"><div class="toolbar"><div><h2>Object storage</h2><p class="lede">Browse the private object directory derived from your signed-in identity.</p></div><div class="controls"><input id="s3-prefix" placeholder="Optional prefix" aria-label="Object prefix"><button id="s3-refresh" class="button">Browse</button></div></div><div class="table-wrap"><table><thead><tr><th>Object</th><th>Size</th><th>Modified</th></tr></thead><tbody id="s3-rows"><tr><td colspan="3" class="empty">Loading objects…</td></tr></tbody></table></div><pre id="s3-viewer" class="viewer">Select a UTF-8 text object to preview up to 1 MB.</pre></section></main>
-<footer class="shell footer"><span>Tenant-isolated storage</span><div><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/support">Support</a></div></footer></body></html>"""
+<section id="ebs-panel" class="panel"><div class="toolbar"><div><h2>Persistent EBS</h2><p class="lede">Volumes are visible only through sandboxes that currently own the attachment.</p></div></div><div class="table-wrap"><table><thead><tr><th>Storage</th><th>Size</th><th>State</th><th>Attached sandbox</th></tr></thead><tbody id="storage-rows"></tbody></table></div><div class="toolbar spaced"><h2>Read workspace text</h2><div class="controls"><select id="workspace-sandbox"><option value="">Select a sandbox</option></select><input id="workspace-path" value="README.md" aria-label="Workspace path"><button id="workspace-open" class="button">Open</button></div></div><pre id="workspace-viewer" class="viewer">Choose a running sandbox and enter a relative path inside /workspace.</pre></section>
+<section id="s3-panel" class="panel"><div class="toolbar"><div><h2>S3 home</h2><p class="lede">Browse the private S3 directory derived from your signed-in identity.</p></div><div class="controls"><input id="s3-prefix" placeholder="Optional prefix" aria-label="S3 prefix"><button id="s3-refresh" class="button">Browse</button></div></div><div class="table-wrap"><table><thead><tr><th>Object</th><th>Size</th><th>Modified</th></tr></thead><tbody id="s3-rows"><tr><td colspan="3" class="empty">Loading S3 objects…</td></tr></tbody></table></div><pre id="s3-viewer" class="viewer">Select a UTF-8 text object to preview up to 1 MB.</pre></section></main>
+<footer class="shell footer"><span>Tenant-isolated AWS storage</span><div><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/support">Support</a></div></footer></body></html>"""
 
 
 def _cognito_url(path: str) -> str:
@@ -915,20 +880,13 @@ def _sandbox_name(alias: str) -> str:
 
 
 def _workspace_path(path: str) -> str:
-    candidate = PurePosixPath(path.strip())
-    if candidate.is_absolute():
-        try:
-            relative = candidate.relative_to("/workspace")
-        except ValueError as exc:
-            raise ValueError("path must stay within /workspace") from exc
-    else:
-        relative = candidate
+    relative = PurePosixPath(path.lstrip("/"))
     if len(relative.parts) >= 2 and relative.parts[0] == ".codex" and relative.parts[1].startswith("auth.json"):
         raise PermissionError("Codex credentials cannot be accessed through MCP file or artifact tools")
-    resolved = PurePosixPath("/workspace") / relative
-    if ".." in relative.parts or not str(resolved).startswith("/workspace/"):
+    candidate = PurePosixPath("/workspace") / relative
+    if ".." in candidate.parts or not str(candidate).startswith("/workspace/"):
         raise ValueError("path must stay within /workspace")
-    return str(resolved)
+    return str(candidate)
 
 
 def _s3_prefix(alias: str) -> str:
@@ -1015,56 +973,6 @@ def _storage_request_allowed(sandbox_name: str, authorization: str | None) -> bo
         return False
 
 
-def _artifact_download_url(
-    sandbox: str,
-    artifact_key: str,
-    *,
-    expires_seconds: int,
-) -> str:
-    """Issue a short-lived S3 URL for exactly one tenant-scoped artifact."""
-
-    if not 60 <= expires_seconds <= 3600:
-        raise ValueError("expires_seconds must be between 60 and 3600")
-    relative_key = _artifact_prefix(artifact_key)
-    if not relative_key:
-        raise ValueError("artifact_key must name an object")
-    bucket = os.environ["GVISOR_APP_S3_BUCKET"]
-    key = f"{_s3_prefix(sandbox)}/{relative_key}"
-    filename = urllib.parse.quote(PurePosixPath(relative_key).name, safe="")
-    return _s3_client().generate_presigned_url(
-        "get_object",
-        Params={
-            "Bucket": bucket,
-            "Key": key,
-            "ResponseContentDisposition": f"attachment; filename*=UTF-8''{filename}",
-        },
-        ExpiresIn=expires_seconds,
-    )
-
-
-def _artifact_tool_result(
-    *,
-    sandbox: str,
-    artifact_key: str,
-    size: int,
-    content_type: str,
-    expires_seconds: int,
-) -> CallToolResult:
-    url = _artifact_download_url(sandbox, artifact_key, expires_seconds=expires_seconds)
-    filename = PurePosixPath(artifact_key).name
-    return CallToolResult(
-        content=[
-            TextContent(
-                type="text",
-                text=(
-                    f"{filename} is ready ({size} bytes, {content_type}). "
-                    f"Give the user this temporary S3 download link, which expires in {expires_seconds} seconds: {url}"
-                ),
-            )
-        ]
-    )
-
-
 def _sandbox_s3_env(alias: str) -> dict[str, str]:
     return _sandbox_s3_env_for_tenant(_tenant_id(), alias)
 
@@ -1077,17 +985,26 @@ def _sandbox_s3_env_for_tenant(tenant_id: str, alias: str) -> dict[str, str]:
         raise ValueError("invalid tenant identifier")
     alias = _safe_alias(alias)
     internal_name = f"cgpt-{tenant_id}-{alias}"
+    prefix = f"users/{tenant_id}/home"
+    artifact_prefix = f"users/{tenant_id}/sandboxes/{alias}"
     endpoint = os.getenv(
         "GVISOR_APP_SANDBOX_STORAGE_ENDPOINT",
-        "http://atl-sandbox-storage:8000/storage/v1",
+        "http://gvisor-chatgpt-storage:8000/storage/v1",
     ).rstrip("/")
+    region = os.getenv("AWS_REGION", "us-east-1")
     proxy = os.getenv(
         "GVISOR_APP_SANDBOX_EGRESS_PROXY",
-        "http://atl-sandbox-egress.default.svc.cluster.local:3128",
+        "http://gvisor-egress-proxy.default.svc.cluster.local:3128",
     )
-    no_proxy = "127.0.0.1,localhost,atl-sandbox-storage.default.svc.cluster.local"
+    no_proxy = "127.0.0.1,localhost,gvisor-chatgpt-storage.default.svc.cluster.local"
     return {
+        "AWS_REGION": region,
+        "AWS_DEFAULT_REGION": region,
+        "SANDBOX_S3_BUCKET": bucket,
+        "SANDBOX_S3_PREFIX": prefix,
+        "SANDBOX_S3_URI": f"s3://{bucket}/{prefix}",
         "SANDBOX_STORAGE_ENDPOINT": f"{endpoint}/{internal_name}/home",
+        "SANDBOX_ARTIFACT_S3_PREFIX": artifact_prefix,
         "SANDBOX_ARTIFACT_STORAGE_ENDPOINT": f"{endpoint}/{internal_name}/objects",
         "SANDBOX_STORAGE_TOKEN": _storage_token(internal_name),
         "HTTP_PROXY": proxy,
@@ -1155,14 +1072,6 @@ def _allowed_gpu_image(image: str) -> str:
     return resolved
 
 
-def _cpu_request_for_image(image: str) -> str:
-    """Give render workloads a usable baseline without changing other pools."""
-
-    if _allowed_image(image) == BLENDER_IMAGE:
-        return os.getenv("GVISOR_APP_BLENDER_CPU_REQUEST", "1")
-    return "500m"
-
-
 def _enabled_gpu_profiles() -> dict[str, GPUProfile]:
     configured = os.getenv("GVISOR_APP_GPU_TYPES", ",".join(GPU_PROFILES)).split(",")
     enabled: dict[str, GPUProfile] = {}
@@ -1199,7 +1108,7 @@ def _allowed_codex_image(image: str) -> str:
 
 def _sandbox_storage(ebs_size_gib: int) -> EBSBlockStorage:
     if not 1 <= ebs_size_gib <= int(os.getenv("GVISOR_APP_MAX_EBS_GIB", "50")):
-        raise ValueError("storage_size_gib is outside the configured limit")
+        raise ValueError("ebs_size_gib is outside the configured limit")
     return EBSBlockStorage(
         size_gib=ebs_size_gib,
         storage_class_name=os.getenv("GVISOR_APP_STORAGE_CLASS", "gvisor-gp3-encrypted"),
@@ -1250,7 +1159,6 @@ def _instant_sandbox_spec(
         image=_allowed_image(image),
         security_profile=security_profile,
         resources=ComputeResources(
-            cpu=_cpu_request_for_image(image),
             memory=f"{memory_gib}Gi",
             ephemeral_storage=f"{workspace_size_gib + 1}Gi",
         ),
@@ -1441,11 +1349,7 @@ def _bootstrap_neutral_pool() -> None:
         spec = SandboxSpec(
             image=_allowed_image(image),
             security_profile="restricted",
-            resources=ComputeResources(
-                cpu=_cpu_request_for_image(image),
-                memory="2Gi",
-                ephemeral_storage="5Gi",
-            ),
+            resources=ComputeResources(memory="2Gi", ephemeral_storage="5Gi"),
             database_proxy=proxy,
             ephemeral_workspace=EphemeralWorkspace(size_gib=4),
             node_selector=_instant_node_selector(),
@@ -2224,27 +2128,15 @@ def _assert_storage_available(storage: EBSBlockStorage, *, exclude: str | None =
     consumers = _platform().storage_consumers(storage.pvc_name or "", exclude=exclude)
     if consumers:
         raise RuntimeError(
-        "persistent storage is already attached to an active sandbox; stop it first: " + ", ".join(consumers)
+            "EBS storage is already attached to an active sandbox; stop it first: " + ", ".join(consumers)
         )
 
 
 def _status_payload(status: Any, alias: str) -> dict[str, Any]:
-    # Build the public contract from an allowlist. SandboxStatus also contains
-    # trusted placement fields (namespace, node, runtime class, and private
-    # image URI) which must never cross the tenant-facing API boundary.
-    raw_gpu = asdict(status.gpu) if status.gpu is not None else None
-    data: dict[str, Any] = {
-        "sandbox": alias,
-        "phase": status.phase,
-        "ready": status.ready,
-        "stopped": status.stopped,
-        "security_profile": getattr(status.security_profile, "value", str(status.security_profile)),
-    }
-    if status.workspace_type is not None:
-        data["storage"] = {
-            "type": "persistent" if status.workspace_type == "ebs" else "disposable",
-            "size_gib": status.workspace_size_gib,
-        }
+    data = asdict(status)
+    data["sandbox"] = alias
+    data.pop("name", None)
+    raw_gpu = data.get("gpu")
     if raw_gpu:
         profile = GPU_PROFILES.get(raw_gpu["type"])
         data["gpu"] = (
@@ -2253,23 +2145,6 @@ def _status_payload(status: Any, alias: str) -> dict[str, Any]:
             else {"type": raw_gpu["type"], "count": raw_gpu["count"]}
         )
     return data
-
-
-def _existing_sandbox_payload(alias: str) -> dict[str, Any] | None:
-    """Make create retries idempotent across tenant and neutral namespaces."""
-
-    try:
-        platform = _sandbox_platform(alias)
-    except Exception as exc:
-        if getattr(exc, "status", None) == 404:
-            return None
-        raise
-    status = platform.status(_sandbox_name(alias))
-    if not isinstance(getattr(status, "phase", None), str):
-        return None
-    payload = _status_payload(status, alias)
-    payload["already_exists"] = True
-    return payload
 
 
 def _terminal_payload(status: Any, output: str | None = None) -> dict[str, Any]:
@@ -2299,21 +2174,20 @@ def _prepare_codex(handle: Any) -> str:
 def _auth() -> tuple[TokenVerifier, AuthSettings]:
     resource = os.environ["GVISOR_APP_RESOURCE_URL"].rstrip("/")
     issuer = os.getenv("GVISOR_APP_OAUTH_ISSUER")
-    metadata_issuer = os.getenv("GVISOR_APP_OAUTH_METADATA_ISSUER", "").rstrip("/")
     audience = os.getenv("GVISOR_APP_OAUTH_AUDIENCE", resource)
     dev_token = os.getenv("GVISOR_APP_DEV_TOKEN")
     if issuer:
         verifier: TokenVerifier = JwtTokenVerifier(issuer, audience, os.getenv("GVISOR_APP_JWKS_URL"))
-        issuer_url = metadata_issuer or issuer
+        issuer_url = issuer
     elif dev_token:
         verifier = DevelopmentTokenVerifier(dev_token)
-        issuer_url = metadata_issuer or resource
+        issuer_url = resource
     else:
         raise RuntimeError("Set GVISOR_APP_OAUTH_ISSUER or GVISOR_APP_DEV_TOKEN")
     settings = AuthSettings(
         issuer_url=TypeAdapter(AnyHttpUrl).validate_python(issuer_url),
         resource_server_url=TypeAdapter(AnyHttpUrl).validate_python(resource),
-        required_scopes=["openid", "email", _read_scope(), _write_scope()],
+        required_scopes=[_read_scope(), _write_scope()],
     )
     return verifier, settings
 
@@ -2323,15 +2197,13 @@ def create_app() -> FastMCP:
     read_auth = {"securitySchemes": [{"type": "oauth2", "scopes": [_read_scope()]}]}
     write_auth = {"securitySchemes": [{"type": "oauth2", "scopes": [_read_scope(), _write_scope()]}]}
     app = FastMCP(
-        "ATL Sandbox",
+        "AWS gVisor Sandbox",
         instructions=(
-            "Use these tools when the user asks to run generated code or retain artifacts in ATL Sandbox. "
-            "Create and lifecycle tools return promptly while capacity starts in the background. "
+            "Use these tools when the user asks to run generated code or retain artifacts in their AWS sandbox. "
+            "Create and lifecycle tools return promptly while Kubernetes completes work in the background. "
             "Poll get_sandbox until ready is true before running code. "
-            "Use sandbox automation tools for cron schedules and desired-state control; never request infrastructure access. "
+            "Use sandbox automation tools for cron schedules and desired-state control; never request Kubernetes access. "
             "For Codex, create a codex sandbox, use device-code login, and interact through durable terminal tools. "
-            "When the user asks to receive a generated file, use download_workspace_artifact with either its relative "
-            "workspace path or absolute /workspace path. "
             "Never request, read, or transmit API keys or Codex auth.json credentials. "
             "Never delete persistent storage unless explicitly requested."
         ),
@@ -2395,6 +2267,7 @@ def create_app() -> FastMCP:
                     "storage": (claim.metadata.labels or {}).get("gvisor-sandbox/storage"),
                     "size": str(claim.spec.resources.requests["storage"]),
                     "phase": claim.status.phase,
+                    "access_mode": claim.spec.access_modes[0],
                     "active_sandboxes": [
                         name.removeprefix(sandbox_prefix) for name in consumers if name.startswith(sandbox_prefix)
                     ],
@@ -2578,107 +2451,6 @@ def create_app() -> FastMCP:
             headers={"Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff"},
         )
 
-    @app.custom_route("/assets/atl-sandbox-logo.svg", methods=["GET"], name="atl-logo", include_in_schema=False)
-    async def atl_logo(_: Request) -> Response:
-        return Response(
-            _dashboard_asset("atl-sandbox-logo.svg"),
-            media_type="image/svg+xml",
-            headers={"Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff"},
-        )
-
-    @app.custom_route(
-        "/.well-known/oauth-authorization-server",
-        methods=["GET"],
-        name="oauth-authorization-server-metadata",
-        include_in_schema=False,
-    )
-    async def oauth_authorization_server_metadata(_: Request) -> Response:
-        configured_issuer = os.getenv("GVISOR_APP_OAUTH_METADATA_ISSUER", "").rstrip("/")
-        issuer = f"{configured_issuer}/" if configured_issuer else ""
-        token_issuer = os.getenv("GVISOR_APP_OAUTH_ISSUER", "").rstrip("/")
-        if not issuer or not token_issuer:
-            return Response(status_code=404, headers={"Cache-Control": "no-store"})
-        return JSONResponse(
-            {
-                "issuer": issuer,
-                "authorization_endpoint": f"{issuer}login",
-                "token_endpoint": _cognito_url("oauth2/token"),
-                "userinfo_endpoint": _cognito_url("oauth2/userInfo"),
-                "revocation_endpoint": _cognito_url("oauth2/revoke"),
-                "jwks_uri": f"{token_issuer}/.well-known/jwks.json",
-                "response_types_supported": ["code"],
-                "grant_types_supported": ["authorization_code", "refresh_token"],
-                "scopes_supported": ["openid", "email", "profile", _read_scope(), _write_scope()],
-                "token_endpoint_auth_methods_supported": ["none"],
-                # Retain the singular compatibility field while clients move to RFC 8414's plural field.
-                "token_endpoint_auth_method": "none",
-                "code_challenge_methods_supported": ["S256"],
-            },
-            headers={"Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff"},
-        )
-
-    @app.custom_route("/login", methods=["GET"], name="oauth-login", include_in_schema=False)
-    async def oauth_login(request: Request) -> Response:
-        params = request.query_params
-        if not params:
-            return RedirectResponse("/dashboard/login", status_code=303)
-        client_id = os.environ["GVISOR_APP_COGNITO_CLIENT_ID"]
-        resource = os.environ["GVISOR_APP_RESOURCE_URL"].rstrip("/")
-        redirect_uri = params.get("redirect_uri", "")
-        parsed_redirect = urllib.parse.urlsplit(redirect_uri)
-        allowed_redirect = (
-            parsed_redirect.scheme == "https"
-            and parsed_redirect.hostname == "chatgpt.com"
-            and (
-                parsed_redirect.path == "/connector_platform_oauth_redirect"
-                or re.fullmatch(r"/connector/oauth/[A-Za-z0-9_-]+", parsed_redirect.path) is not None
-            )
-            and not parsed_redirect.query
-            and not parsed_redirect.fragment
-        )
-        scope = params.get("scope", "")
-        requested_scopes = set(scope.split())
-        allowed_scopes = {"openid", "email", "profile", _read_scope(), _write_scope()}
-        challenge = params.get("code_challenge", "")
-        valid = (
-            params.get("client_id") == client_id
-            and params.get("response_type") == "code"
-            and params.get("resource") == resource
-            and params.get("code_challenge_method") == "S256"
-            and re.fullmatch(r"[A-Za-z0-9_-]{43,128}", challenge) is not None
-            and bool(params.get("state"))
-            and len(params.get("state", "")) <= 2048
-            and allowed_redirect
-            and bool(requested_scopes.intersection({_read_scope(), _write_scope()}))
-            and requested_scopes.issubset(allowed_scopes)
-        )
-        if not valid:
-            return JSONResponse(
-                {"error": "invalid_request", "error_description": "Invalid ATL OAuth authorization request"},
-                status_code=400,
-                headers={"Cache-Control": "no-store"},
-            )
-        forwarded_names = (
-            "client_id",
-            "response_type",
-            "redirect_uri",
-            "scope",
-            "resource",
-            "state",
-            "code_challenge",
-            "code_challenge_method",
-            "nonce",
-            "prompt",
-            "login_hint",
-            "ui_locales",
-        )
-        forwarded = {name: params[name] for name in forwarded_names if name in params}
-        return RedirectResponse(
-            f"{_cognito_url('oauth2/authorize')}?{urllib.parse.urlencode(forwarded)}",
-            status_code=302,
-            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
-        )
-
     @app.custom_route("/dashboard/login", methods=["GET"], name="dashboard-login", include_in_schema=False)
     async def dashboard_login(_: Request) -> Response:
         state = secrets.token_urlsafe(32)
@@ -2741,7 +2513,7 @@ def create_app() -> FastMCP:
 
     @app.custom_route("/dashboard/logout", methods=["GET"], name="dashboard-logout", include_in_schema=False)
     async def dashboard_logout(_: Request) -> Response:
-        logout_uri = os.getenv("GVISOR_APP_DASHBOARD_LOGOUT_URL", "https://atl.vizpageai.com/")
+        logout_uri = os.getenv("GVISOR_APP_DASHBOARD_LOGOUT_URL", "https://sandbox.vizpageai.com/")
         query = urllib.parse.urlencode(
             {"client_id": os.environ["GVISOR_APP_COGNITO_CLIENT_ID"], "logout_uri": logout_uri}
         )
@@ -2844,25 +2616,6 @@ def create_app() -> FastMCP:
     async def health(_: Request) -> Response:
         return JSONResponse({"status": "ok", "version": APP_VERSION})
 
-    @app.custom_route(
-        "/.well-known/openai-apps-challenge",
-        methods=["GET"],
-        name="openai-domain-verification",
-        include_in_schema=False,
-    )
-    async def openai_domain_verification(_: Request) -> Response:
-        token = os.getenv("GVISOR_APP_OPENAI_DOMAIN_VERIFICATION_TOKEN", "")
-        if not token:
-            return Response(status_code=404, headers={"Cache-Control": "no-store"})
-        if token != token.strip() or any(character in token for character in "\r\n") or len(token) > 2048:
-            LOGGER.error("Invalid OpenAI domain verification token configuration")
-            return Response(status_code=500, headers={"Cache-Control": "no-store"})
-        return Response(
-            token,
-            media_type="text/plain",
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-        )
-
     @app.custom_route("/ready", methods=["GET"], name="ready", include_in_schema=False)
     async def ready(_: Request) -> Response:
         required = ("GVISOR_APP_RESOURCE_URL", "GVISOR_APP_S3_BUCKET", "GVISOR_APP_USER_TABLE")
@@ -2874,37 +2627,32 @@ def create_app() -> FastMCP:
     @app.custom_route("/privacy", methods=["GET"], name="privacy", include_in_schema=False)
     async def privacy(_: Request) -> Response:
         return policy_response(
-            "ATL Sandbox Privacy Policy",
+            "VizPageAI Sandbox Privacy Policy",
             """
 We process account identifiers, subscription and usage records, sandbox configuration, logs, and content you
 choose to store so we can authenticate users, operate and secure sandboxes, meter usage, and provide support.
-Sandbox files may be stored in encrypted persistent workspaces, private object storage, account records, and
-PostgreSQL resources assigned to your account. Stripe processes payment information; ATL Sandbox does not store
-complete payment-card details.
+Sandbox files may be stored in encrypted AWS EBS, S3, DynamoDB, and PostgreSQL resources assigned to your account.
+Stripe processes payment information; VizPageAI does not store complete payment-card details.
 
 We use service providers only to operate the service, comply with law, prevent abuse, and protect users. We do
-not sell personal information. Control-plane logs are retained for 14 days; access, security, and audit logs are
-retained for up to 90 days; job and run history is retained for 30 days. Workspace backups expire after 7 days and
-database backups after 14 days. Account records and user-created workspace, database, and object content remain
-until the account owner deletes them or requests deletion. After deletion, residual backup copies expire within
-14 days, while billing records may be retained where law requires. You may request access, export, correction, or
-deletion using the contact below. Do not submit payment-card data, health information, government identifiers,
-passwords, API keys, authentication tokens, or other access credentials. Public website publishing intentionally
-makes selected artifacts available to anyone.
+not sell personal information. Operational and security logs have bounded retention; backup copies expire under
+the configured backup lifecycle. You may request access, export, correction, or deletion using the contact below.
+Do not place secrets or regulated personal data in generated code or public websites unless you have configured
+appropriate safeguards. Public website publishing intentionally makes selected artifacts available to anyone.
 """,
         )
 
     @app.custom_route("/terms", methods=["GET"], name="terms", include_in_schema=False)
     async def terms(_: Request) -> Response:
         return policy_response(
-            "ATL Sandbox Terms of Service",
+            "VizPageAI Sandbox Terms of Service",
             """
 You must be legally able to accept these terms and are responsible for code, data, agents, and websites run under
 your account. The service is provided with resource, runtime, and usage limits and may stop workloads when limits,
 credits, or safety controls are reached. Spot-backed workloads may be interrupted and experimental checkpoint
 features do not guarantee preservation of live process or GPU state.
 
-You retain rights to your content and grant ATL Sandbox only the permission needed to host, process, secure, and
+You retain rights to your content and grant VizPageAI only the permission needed to host, process, secure, and
 deliver it. You must have rights to uploaded content and must not use the service unlawfully or contrary to the
 Acceptable Use Policy. Availability is not guaranteed. To the extent permitted by law, the service is provided
 without implied warranties and liability is limited to amounts paid for the service during the prior three months.
@@ -2914,13 +2662,11 @@ without implied warranties and liability is limited to amounts paid for the serv
     @app.custom_route("/acceptable-use", methods=["GET"], name="acceptable-use", include_in_schema=False)
     async def acceptable_use(_: Request) -> Response:
         return policy_response(
-            "ATL Sandbox Acceptable Use Policy",
+            "VizPageAI Sandbox Acceptable Use Policy",
             """
 Do not use the service for malware, credential theft, unauthorized access or scanning, denial of service, spam,
 cryptocurrency mining, evasion of security controls, exploitation, illegal content, privacy violations, or harm to
-people or systems. Do not attempt to reach cloud metadata, private platform services, other tenants, or the private
-control plane. Do not submit payment-card data, protected health information, government identifiers, passwords,
-API keys, authentication tokens, one-time codes, or other access credentials through plugin tools.
+people or systems. Do not attempt to reach cloud metadata, private platform services, other tenants, or Kubernetes.
 We may block traffic, suspend workloads, preserve evidence, and terminate accounts to prevent abuse or comply with
 law. Report suspected abuse or security vulnerabilities using the contact below.
 """,
@@ -2929,7 +2675,7 @@ law. Report suspected abuse or security vulnerabilities using the contact below.
     @app.custom_route("/support", methods=["GET"], name="support", include_in_schema=False)
     async def support(_: Request) -> Response:
         return policy_response(
-            "ATL Sandbox Support",
+            "VizPageAI Sandbox Support",
             """
 Contact us for account access, billing, privacy, deletion, security, abuse, or service reliability issues. Include
 the sandbox name and approximate event time, but never send passwords, access tokens, private keys, or payment-card
@@ -3426,17 +3172,17 @@ explicitly included in your subscription.
 
     @app.tool(title="Register user storage", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
-    def register_user(default_storage_size_gib: int = 8) -> dict[str, Any]:
-        """Register the authenticated user and provision isolated workspace and object storage."""
+    def register_user(default_ebs_size_gib: int = 8) -> dict[str, Any]:
+        """Register the authenticated user and idempotently provision isolated default EBS and S3 storage."""
         _require_scope(_write_scope())
         initial = _tenant_record()
         selected = _effective_plan(initial)
         record = _ensure_tenant_resources(
-            default_storage_size_gib,
+            default_ebs_size_gib,
             provision_default_storage=selected.ebs_gib > 0,
         )
         volume = (
-            _ensure_user_storage("default", min(default_storage_size_gib, selected.ebs_gib))
+            _ensure_user_storage("default", min(default_ebs_size_gib, selected.ebs_gib))
             if selected.ebs_gib > 0
             else None
         )
@@ -3455,18 +3201,22 @@ explicitly included in your subscription.
             _replenish_instant_pool(_platform(), pool_spec)
         return {
             "registered": True,
+            "tenant": record["tenant_id"],
+            "namespace": record["namespace"],
             "plan": selected.name,
-            "default_storage": "default" if volume else None,
-            "default_storage_size_gib": volume.size_gib if volume else 0,
-            "object_storage": "ready",
+            "default_ebs_storage": "default" if volume else None,
+            "default_ebs_size_gib": volume.size_gib if volume else 0,
+            "s3_uri": f"s3://{os.environ['GVISOR_APP_S3_BUCKET']}/{_user_s3_prefix()}",
             "database": {
                 "enabled": database_enabled(),
                 "status": record.get("database_status", "disabled"),
+                "name": record.get("database_name"),
                 "connection": "passwordless loopback DATABASE_URL via tenant-bound mTLS identity and shared gateway"
                 if database_enabled()
                 else None,
             },
-            "isolation": "tenant-isolated compute, storage, network, and database access",
+            "isolation": "namespace, quota, network policy, gVisor, scoped S3 gateway"
+            + (", RWOP EBS" if volume else ", ephemeral workspace"),
             "instant_warm_pool": "provisioning",
         }
 
@@ -3479,41 +3229,45 @@ explicitly included in your subscription.
         return {
             "enabled": database_enabled(),
             "status": record.get("database_status", "not-provisioned" if database_enabled() else "disabled"),
-            "engine": "PostgreSQL" if database_enabled() else None,
+            "database": record.get("database_name"),
+            "cell": record.get("database_cell", os.getenv("GVISOR_APP_DATABASE_CELL_ID", "primary")),
+            "engine": "Aurora PostgreSQL Serverless v2" if database_enabled() else None,
             "available_in_sandboxes_as": "passwordless loopback DATABASE_URL"
             if record.get("database_status") == "active"
             else None,
         }
 
-    @app.tool(title="Create persistent storage", annotations=WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Create EBS storage", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
-    def create_persistent_storage(storage: str, size_gib: int = 8) -> dict[str, Any]:
-        """Create encrypted persistent storage owned by the authenticated user."""
+    def create_ebs_storage(storage: str, size_gib: int = 8) -> dict[str, Any]:
+        """Create encrypted single-pod EBS storage in the authenticated user's namespace."""
         _require_scope(_write_scope())
         selected = _effective_plan()
         if selected.ebs_gib == 0:
-            raise PermissionError("persistent storage requires Personal or higher")
+            raise PermissionError("persistent EBS storage requires Personal or higher")
         if size_gib > selected.ebs_gib:
             raise PermissionError(f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace")
         volume = _ensure_user_storage(storage, size_gib)
         return {
             "storage": _storage_alias(storage),
             "size_gib": volume.size_gib,
+            "access_mode": volume.access_mode,
+            "storage_class": volume.storage_class_name,
             "mount_path": volume.mount_path,
         }
 
-    @app.tool(title="List persistent storage", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @app.tool(title="List EBS storage", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
-    def list_persistent_storage() -> dict[str, Any]:
-        """List only the authenticated user's persistent storage and attachment state."""
+    def list_ebs_storage() -> dict[str, Any]:
+        """List only the authenticated user's persistent EBS claims and attachment state."""
         _require_scope(_read_scope())
         _ensure_tenant_resources()
         return {"storage": dashboard_ebs_storage()}
 
-    @app.tool(title="Delete persistent storage", annotations=DELETE, meta=write_auth, structured_output=True)
+    @app.tool(title="Delete EBS storage", annotations=DELETE, meta=write_auth, structured_output=True)
     @_offload
-    def delete_persistent_storage(storage: str, confirm_storage: str) -> dict[str, Any]:
-        """Permanently delete named persistent storage after exact confirmation; default storage cannot be deleted."""
+    def delete_ebs_storage(storage: str, confirm_storage: str) -> dict[str, Any]:
+        """Permanently delete named EBS storage after exact confirmation; default storage cannot be deleted."""
         _require_scope(_write_scope())
         alias = _storage_alias(storage)
         if alias == "default":
@@ -3533,10 +3287,10 @@ explicitly included in your subscription.
         platform._core_api().delete_namespaced_persistent_volume_claim(pvc_name, platform.namespace)
         return {"storage": alias, "deleted": True, "recoverable": False}
 
-    @app.tool(title="Write object storage text", annotations=OVERWRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Write user S3 text", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
-    def write_object_storage_text(path: str, content: str, content_type: str | None = None) -> dict[str, Any]:
-        """Create or overwrite UTF-8 content in the user's private object directory. Never include credentials."""
+    def write_user_s3_text(path: str, content: str, content_type: str | None = None) -> dict[str, Any]:
+        """Write UTF-8 content directly to the authenticated user's default S3 home directory."""
         _require_scope(_write_scope())
         relative = _artifact_prefix(path)
         if not relative:
@@ -3555,17 +3309,18 @@ explicitly included in your subscription.
         )
         return {"path": relative, "bytes": len(encoded), "content_type": media_type}
 
-    @app.tool(title="List object storage", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @app.tool(title="List user S3 home", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
-    def list_object_storage(prefix: str = "") -> dict[str, Any]:
-        """List the authenticated user's private object directory."""
+    def list_user_s3_home(prefix: str = "") -> dict[str, Any]:
+        """List the authenticated user's default S3 home directory."""
         _require_scope(_read_scope())
-        return dashboard_s3_objects(prefix)
+        result = dashboard_s3_objects(prefix)
+        return {"s3_uri": f"s3://{os.environ['GVISOR_APP_S3_BUCKET']}/{_user_s3_prefix()}", **result}
 
-    @app.tool(title="Read object storage text", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @app.tool(title="Read user S3 text", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
-    def read_object_storage_text(path: str) -> dict[str, Any]:
-        """Read a bounded UTF-8 object from the authenticated user's private object directory."""
+    def read_user_s3_text(path: str) -> dict[str, Any]:
+        """Read a bounded UTF-8 object from the authenticated user's default S3 home directory."""
         _require_scope(_read_scope())
         return dashboard_s3_text(path)
 
@@ -3580,7 +3335,7 @@ explicitly included in your subscription.
     ) -> dict[str, Any]:
         """Issue a short-lived virtual-API capability bound to this tenant and one owned sandbox.
 
-        This is an application token, not an infrastructure credential.
+        This is an application token, not a Kubernetes or AWS credential.
         """
         _require_scope(_write_scope())
         alias = _assert_owned_sandbox(sandbox)
@@ -3598,7 +3353,7 @@ explicitly included in your subscription.
             "sandbox": alias,
             "capabilities": sorted(capabilities),
             "endpoint": f"{os.environ['GVISOR_APP_RESOURCE_URL'].removesuffix('/mcp')}/control/v1",
-            "contains_infrastructure_credentials": False,
+            "contains_kubernetes_credentials": False,
         }
 
     @app.tool(title="Create sandbox automation", annotations=WRITE, meta=write_auth, structured_output=True)
@@ -3622,10 +3377,10 @@ explicitly included in your subscription.
         """Create a restricted SandboxSchedule or desired-state SandboxController.
 
         Exec schedules may start a stopped sandbox, wait for readiness, and clean it up after the run.
-        Durable sandboxes retain persistent storage; instant sandboxes delete their disposable runtime. Instant
-        exec schedules retry infrastructure failures in a fresh sandbox up to max_attempts. Nonzero command exits
+        Durable sandboxes retain EBS; instant sandboxes delete their disposable runtime Pod. Instant exec
+        schedules retry infrastructure failures in a fresh Pod up to max_attempts. Nonzero command exits
         are application results and are not retried.
-        Infrastructure placement, identity, storage, network, and security fields are not accepted.
+        No Kubernetes image, service account, volume, node, network, or security fields are accepted.
         """
         _require_scope(_write_scope())
         if kind == "SandboxJob":
@@ -3756,7 +3511,7 @@ explicitly included in your subscription.
         _require_scope(_read_scope())
         return _automation_store().get_run(_tenant_id(), run_id)
 
-    @app.tool(title="Cancel automation run", annotations=DELETE, meta=write_auth, structured_output=True)
+    @app.tool(title="Cancel automation run", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
     def cancel_automation_run(run_id: str) -> dict[str, Any]:
         """Request cancellation and terminate a running scheduled command on a best-effort basis."""
@@ -3766,7 +3521,7 @@ explicitly included in your subscription.
     @app.tool(title="List sandboxes", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
     def list_sandboxes() -> dict[str, Any]:
-        """List this user's ATL sandboxes and their lifecycle state."""
+        """List this user's AWS gVisor sandboxes and their lifecycle state."""
         _require_scope(_read_scope())
         return {"sandboxes": dashboard_sandboxes()}
 
@@ -3783,7 +3538,7 @@ explicitly included in your subscription.
     def list_gpu_types() -> dict[str, Any]:
         """List GPU models and memory sizes available for new GPU sandboxes.
 
-        The response intentionally describes GPU capabilities without exposing backing infrastructure.
+        The response intentionally describes GPU capabilities without exposing the backing EC2 instance type.
         """
         _require_scope(_read_scope())
         profiles = _enabled_gpu_profiles()
@@ -3816,23 +3571,11 @@ explicitly included in your subscription.
                 {"image": "node", "description": "Node.js 24"},
                 {"image": "cpp", "description": "GCC C/C++ toolchain"},
                 {"image": "rust", "description": "Rust toolchain"},
-                {
-                    "image": "blender",
-                    "description": (
-                        "Blender headless modeling, export, CPU rendering, and external FFmpeg encoding. "
-                        "Use Cycles or Workbench for CPU renders; Eevee is not optimized "
-                        "for the headless CPU runtime. For the fastest warm start, use "
-                        "startup_class=instant, security_profile=restricted, memory_gib=2, "
-                        "and workspace_size_gib=4."
-                    ),
-                },
+                {"image": "blender", "description": "Blender headless and desktop tools"},
             ],
             "gpu": [
                 {"image": "cuda", "description": "CUDA 12.8 development environment"},
-                {
-                    "image": "blender-gpu",
-                    "description": "Blender with an attached GPU for Cycles CUDA rendering",
-                },
+                {"image": "blender-gpu", "description": "Blender with an attached supported GPU"},
             ],
             "custom_images_allowed": False,
             "selection": "Pass an image alias to create_sandbox or create_gpu_sandbox.",
@@ -3844,7 +3587,7 @@ explicitly included in your subscription.
         sandbox: str,
         image: str = "python",
         security_profile: Literal["restricted", "developer"] = "restricted",
-        storage_size_gib: int = 8,
+        ebs_size_gib: int = 8,
         memory_gib: Literal[2, 4, 8, 16] = 2,
         storage: str = "default",
         startup_class: Literal["durable", "instant"] = "durable",
@@ -3856,26 +3599,23 @@ explicitly included in your subscription.
         Call list_sandbox_environments, then set image to an advertised CPU alias. Use restricted by default, or developer to permit apt-get
         with a limited capability set. Runtime system-package installs are ephemeral. Set memory_gib to reserve more
         memory; it is a fixed reservation, not a burst ceiling. startup_class=durable keeps the current encrypted
-        persistent workspace. startup_class=instant uses a disposable workspace on platform-selected capacity,
-        with no persistent attachment, checkpoint, automatic object save, or automatic restart after infrastructure
-        loss. Scheduled jobs can recreate it and retry infrastructure failures. Use the provided tenant-scoped
-        object storage gateway explicitly for any files that must survive.
+        EBS workspace. startup_class=instant uses a disposable emptyDir workspace on operator-selected
+        Spot-preferred or On-Demand capacity, with no EBS attachment, checkpoint, automatic S3 save, or
+        automatic restart after node loss. Scheduled jobs can recreate it and retry infrastructure failures. Use the
+        provided tenant-scoped S3 gateway explicitly for any files that must survive.
         Creation returns promptly; poll get_sandbox until ready is true.
         """
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
-        existing = _existing_sandbox_payload(alias)
-        if existing is not None:
-            return existing
         instant = startup_class == "instant"
         record = _tenant_record()
         selected = _authorize_sandbox_creation(record, alias, instant=instant, gpu=False)
         rate = hourly_rate_microusd(memory_gib=memory_gib)
         if instant and _storage_alias(storage) != "default":
-            raise ValueError("named persistent storage cannot be attached to an instant sandbox")
+            raise ValueError("named EBS storage cannot be attached to an instant sandbox")
         if not instant and selected.ebs_gib == 0 and _storage_alias(storage) != "default":
-            raise PermissionError("the Free plan does not include named persistent storage")
-        if not instant and selected.ebs_gib > 0 and storage_size_gib > selected.ebs_gib:
+            raise PermissionError("the Free plan does not include named EBS storage")
+        if not instant and selected.ebs_gib > 0 and ebs_size_gib > selected.ebs_gib:
             raise PermissionError(f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace")
         internal_name = _sandbox_name(alias)
         neutral_eligible = instant and _neutral_pool_eligible(
@@ -3952,11 +3692,7 @@ explicitly included in your subscription.
             spec = SandboxSpec(
                 image=_allowed_image(image),
                 security_profile=security_profile,
-                resources=ComputeResources(
-                    cpu=_cpu_request_for_image(image),
-                    memory=f"{memory_gib}Gi",
-                    ephemeral_storage="4Gi",
-                ),
+                resources=ComputeResources(memory=f"{memory_gib}Gi", ephemeral_storage="4Gi"),
                 env={**_sandbox_s3_env(alias), **_database_environment(record)},
                 database_proxy=_database_proxy(record),
                 ephemeral_workspace=_instant_workspace(workspace_size_gib),
@@ -3971,7 +3707,7 @@ explicitly included in your subscription.
         else:
             environment = {**_sandbox_s3_env(alias), **_database_environment(record)}
             volume = (
-                _ensure_user_storage("default", storage_size_gib)
+                _ensure_user_storage("default", ebs_size_gib)
                 if _storage_alias(storage) == "default"
                 else _existing_user_storage(storage)
             )
@@ -3980,11 +3716,7 @@ explicitly included in your subscription.
             spec = SandboxSpec(
                 image=_allowed_image(image),
                 security_profile=security_profile,
-                resources=ComputeResources(
-                    cpu=_cpu_request_for_image(image),
-                    memory=f"{memory_gib}Gi",
-                    ephemeral_storage="4Gi",
-                ),
+                resources=ComputeResources(memory=f"{memory_gib}Gi", ephemeral_storage="4Gi"),
                 env=environment,
                 database_proxy=_database_proxy(record),
                 ebs=volume,
@@ -4014,12 +3746,12 @@ explicitly included in your subscription.
     def create_codex_sandbox(
         sandbox: str,
         security_profile: Literal["restricted", "developer"] = "restricted",
-        storage_size_gib: int = 20,
+        ebs_size_gib: int = 20,
         memory_gib: Literal[2, 4, 8, 16] = 4,
         storage: str = "default",
         start: bool = True,
     ) -> dict[str, Any]:
-        """Create a Codex CLI and tmux-ready ATL sandbox with encrypted persistent workspace storage.
+        """Create a Codex CLI and tmux-ready gVisor sandbox with encrypted persistent workspace storage.
 
         The restricted profile is safest. Select developer only when Codex must install Debian system packages.
         CODEX_HOME is stored under /workspace so device-login credentials survive a pod restart.
@@ -4027,20 +3759,17 @@ explicitly included in your subscription.
         """
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
-        existing = _existing_sandbox_payload(alias)
-        if existing is not None:
-            return existing
         internal_name = _sandbox_name(alias)
         image = _allowed_codex_image(os.getenv("GVISOR_APP_CODEX_IMAGE", DEFAULT_CODEX_IMAGE))
         initial = _tenant_record()
         selected = _authorize_sandbox_creation(initial, alias, instant=False, gpu=False)
         if selected.ebs_gib == 0:
             raise PermissionError("Codex sandboxes require Personal or higher persistent storage")
-        if storage_size_gib > selected.ebs_gib:
+        if ebs_size_gib > selected.ebs_gib:
             raise PermissionError(f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace")
         record = _ensure_tenant_resources()
         volume = (
-            _ensure_user_storage("default", storage_size_gib)
+            _ensure_user_storage("default", ebs_size_gib)
             if _storage_alias(storage) == "default"
             else _existing_user_storage(storage)
         )
@@ -4076,23 +3805,23 @@ explicitly included in your subscription.
     def create_gpu_sandbox(
         sandbox: str,
         gpu_type: GPUType = "t4-16gb",
-        image: str = "cuda",
+        image: str = DEFAULT_GPU_IMAGE,
         security_profile: Literal["restricted", "developer"] = "restricted",
-        storage_size_gib: int = 20,
+        ebs_size_gib: int = 20,
         storage: str = "default",
         startup_class: Literal["durable", "instant"] = "durable",
         workspace_size_gib: int = 4,
         start: bool = True,
     ) -> dict[str, Any]:
-        """Create an isolated one-GPU ATL sandbox.
+        """Create a one-GPU sandbox isolated by gVisor nvproxy.
 
         Call list_gpu_types and list_sandbox_environments first, then select gpu_type and a GPU image alias. This returns promptly
-        because GPU capacity can take several minutes to schedule when autoscaling starts from
+        because GPU capacity can take several minutes to schedule when the autoscaling GPU node group starts from
         zero. Poll get_sandbox until ready is true, then use run_python to verify torch.cuda or run_command with
         nvidia-smi. Use security_profile=developer when apt-get must install system packages; it adds only the
-        package-manager capability set. l4-3gb requires startup_class=instant and uses disposable storage with no
-        checkpoint, automatic save, or restart after capacity loss. Lower-cost interruptible capacity is preferred
-        with standard-capacity fallback.
+        package-manager capability set inside gVisor. l4-3gb requires startup_class=instant and uses a disposable
+        warm G6f pool with no EBS, checkpoint, automatic save, or restart after node loss. Spot is preferred with
+        On-Demand fallback.
         """
         _require_scope(_write_scope())
         if os.getenv("GVISOR_APP_GPU_ENABLED", "false").lower() not in {"1", "true", "yes"}:
@@ -4108,12 +3837,9 @@ explicitly included in your subscription.
         if instant and profile.type != "l4-3gb":
             raise ValueError("instant GPU sandboxes currently support only l4-3gb")
         if instant and _storage_alias(storage) != "default":
-            raise ValueError("named persistent storage cannot be attached to an instant GPU sandbox")
-        if not instant and storage_size_gib > selected.ebs_gib:
+            raise ValueError("named EBS storage cannot be attached to an instant GPU sandbox")
+        if not instant and ebs_size_gib > selected.ebs_gib:
             raise PermissionError(f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace")
-        existing = _existing_sandbox_payload(alias)
-        if existing is not None:
-            return existing
 
         instant_pool = (
             instant
@@ -4179,7 +3905,7 @@ explicitly included in your subscription.
             return _status_payload(handle.status(), alias)
 
         volume = (
-            _ensure_user_storage("default", storage_size_gib)
+            _ensure_user_storage("default", ebs_size_gib)
             if _storage_alias(storage) == "default"
             else _existing_user_storage(storage)
         )
@@ -4242,7 +3968,7 @@ explicitly included in your subscription.
             gpu=spec.gpu is not None,
         )
         if spec.ebs is not None and selected.ebs_gib == 0:
-            raise PermissionError("the current plan does not include persistent sandboxes")
+            raise PermissionError("the current plan does not include persistent EBS sandboxes")
         if (
             platform.namespace == os.getenv("GVISOR_APP_NEUTRAL_POOL_NAMESPACE", NEUTRAL_POOL_NAMESPACE_DEFAULT)
             and spec.ephemeral_workspace is not None
@@ -4294,11 +4020,7 @@ explicitly included in your subscription.
         record = _ensure_tenant_resources(provision_default_storage=spec.ephemeral_workspace is None)
         if spec.ebs is not None:
             _assert_storage_available(spec.ebs, exclude=internal_name)
-        platform.update_env(
-            internal_name,
-            _sandbox_s3_env(alias),
-            remove=LEGACY_PROVIDER_ENVIRONMENT,
-        )
+        platform.update_env(internal_name, _sandbox_s3_env(alias))
         if database_enabled():
             access = _database_access(record)
             if access is None:
@@ -4326,13 +4048,13 @@ explicitly included in your subscription.
         status = platform.start(internal_name, wait=False)
         return _status_payload(status, alias)
 
-    @app.tool(title="Attach sandbox object storage", annotations=WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Attach sandbox S3 storage", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
-    def attach_sandbox_object_storage(sandbox: str) -> dict[str, Any]:
-        """Attach tenant-scoped object-storage gateway variables to an existing sandbox.
+    def attach_sandbox_s3_storage(sandbox: str) -> dict[str, Any]:
+        """Attach tenant-scoped S3 gateway variables to an existing sandbox.
 
-        Running sandboxes restart once so the environment becomes available. Infrastructure credentials are never
-        placed in the sandbox; use SANDBOX_STORAGE_ENDPOINT and SANDBOX_STORAGE_TOKEN for bounded operations.
+        Running sandboxes restart once so the environment becomes available. AWS credentials are never placed in
+        the sandbox; use SANDBOX_STORAGE_ENDPOINT and SANDBOX_STORAGE_TOKEN for bounded GET, HEAD, PUT, and list.
         """
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
@@ -4347,16 +4069,16 @@ explicitly included in your subscription.
             return {
                 "sandbox": alias,
                 "attached": True,
-                "storage": "object",
+                "s3_uri": env["SANDBOX_S3_URI"],
                 "endpoint_variable": "SANDBOX_STORAGE_ENDPOINT",
                 "token_variable": "SANDBOX_STORAGE_TOKEN",
                 "running_sandbox_restarts": False,
             }
-        platform.update_env(internal_name, env, remove=LEGACY_PROVIDER_ENVIRONMENT)
+        platform.update_env(internal_name, env)
         return {
             "sandbox": alias,
             "attached": True,
-            "storage": "object",
+            "s3_uri": env["SANDBOX_S3_URI"],
             "endpoint_variable": "SANDBOX_STORAGE_ENDPOINT",
             "token_variable": "SANDBOX_STORAGE_TOKEN",
             "running_sandbox_restarts": True,
@@ -4390,26 +4112,12 @@ explicitly included in your subscription.
         _require_scope(_read_scope())
         operation = _platform().checkpoint_status(request)
         status = dict(operation.get("status", {"phase": "Pending"}))
-        # The controller result contains trusted placement, artifact, runtime,
-        # and driver fingerprints. Publish only stable, provider-neutral fields.
+        # GPU restore placement contains trusted infrastructure details such as
+        # the private EC2 family and exact driver build. The controller needs
+        # that fingerprint, but it is not part of the user-facing GPU contract.
         result = status.get("result")
         if isinstance(result, dict):
-            public_result: dict[str, Any] = {}
-            if "size" in result:
-                public_result["size"] = result["size"]
-            if "sha256" in result:
-                public_result["sha256"] = result["sha256"]
-            if "recoveryMode" in result:
-                public_result["recovery_mode"] = result["recoveryMode"]
-            if "workspaceRecovery" in result:
-                public_result["workspace_restored"] = True
-            if "runtimeMigration" in result:
-                public_result["runtime_migrated"] = True
-            status["result"] = public_result
-        if status.get("phase") == "Failed":
-            status["message"] = "Checkpoint operation failed; contact support with the request ID"
-        elif status.get("phase") == "Completed":
-            status["message"] = "Checkpoint operation completed"
+            status["result"] = {key: value for key, value in result.items() if key != "gpuCompatibility"}
         return {
             "request": operation["metadata"]["name"],
             "sandbox": operation["spec"]["sandbox"].removeprefix(f"u-{_tenant_id()}-"),
@@ -4417,73 +4125,32 @@ explicitly included in your subscription.
             **status,
         }
 
-    @app.tool(title="Run Python code", annotations=OPEN_WORLD_DESTRUCTIVE, meta=write_auth, structured_output=True)
+    @app.tool(title="Run Python code", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
     @_offload
     def run_python(sandbox: str, code: str, timeout_seconds: int = 300) -> dict[str, Any]:
-        """Run Python. Long commands return a request_id that can be polled with get_command_result."""
+        """Run AI-generated Python inside the user's gVisor sandbox and return bounded stdout, stderr, and exit status."""
         _require_scope(_write_scope())
         if len(code.encode()) > MAX_CODE_BYTES:
             raise ValueError("code exceeds 256 KB")
         if not 1 <= timeout_seconds <= int(os.getenv("GVISOR_APP_MAX_RUN_SECONDS", "900")):
             raise ValueError("timeout_seconds is outside the configured limit")
-        try:
-            result = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run_python(
-                code, timeout_seconds=timeout_seconds
-            )
-        except CommandStillRunning as exc:
-            return {
-                "status": "running",
-                "request_id": exc.request_id,
-                "output": "",
-                "truncated": False,
-            }
+        result = (
+            _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run_python(code, timeout_seconds=timeout_seconds)
+        )
         output = result.output
         truncated = len(output) > MAX_OUTPUT_CHARS
-        return {
-            "status": "completed",
-            "exit_code": result.exit_code,
-            "output": output[:MAX_OUTPUT_CHARS],
-            "truncated": truncated,
-        }
+        return {"exit_code": result.exit_code, "output": output[:MAX_OUTPUT_CHARS], "truncated": truncated}
 
-    @app.tool(title="Run command", annotations=OPEN_WORLD_DESTRUCTIVE, meta=write_auth, structured_output=True)
+    @app.tool(title="Run command", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
     @_offload
     def run_command(sandbox: str, argv: list[str], timeout_seconds: int = 300) -> dict[str, Any]:
-        """Run a command. Long commands return a request_id that can be polled with get_command_result."""
+        """Run an argument-vector command without a shell inside the user's gVisor sandbox."""
         _require_scope(_write_scope())
         if not argv or len(argv) > 128 or any(len(item) > 8192 for item in argv):
             raise ValueError("argv must contain 1-128 bounded arguments")
-        try:
-            result = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run(
-                argv, timeout_seconds=timeout_seconds
-            )
-        except CommandStillRunning as exc:
-            return {
-                "status": "running",
-                "request_id": exc.request_id,
-                "output": "",
-                "truncated": False,
-            }
+        result = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run(argv, timeout_seconds=timeout_seconds)
         output = result.output
         return {
-            "status": "completed",
-            "exit_code": result.exit_code,
-            "output": output[:MAX_OUTPUT_CHARS],
-            "truncated": len(output) > MAX_OUTPUT_CHARS,
-        }
-
-    @app.tool(title="Get command result", annotations=READ_ONLY, meta=read_auth, structured_output=True)
-    @_offload
-    def get_command_result(sandbox: str, request_id: str) -> dict[str, Any]:
-        """Poll a long-running run_command or run_python request without replaying it."""
-        _require_scope(_read_scope())
-        result = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).command_result(request_id)
-        if result is None:
-            return {"status": "running", "request_id": request_id}
-        output = result.output
-        return {
-            "status": "completed",
-            "request_id": request_id,
             "exit_code": result.exit_code,
             "output": output[:MAX_OUTPUT_CHARS],
             "truncated": len(output) > MAX_OUTPUT_CHARS,
@@ -4497,7 +4164,7 @@ explicitly included in your subscription.
         handle = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox))
         return {"terminals": [asdict(item) for item in handle.list_terminals()]}
 
-    @app.tool(title="Start terminal session", annotations=OPEN_WORLD_DESTRUCTIVE, meta=write_auth, structured_output=True)
+    @app.tool(title="Start terminal session", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
     @_offload
     def start_terminal_session(
         sandbox: str,
@@ -4506,7 +4173,7 @@ explicitly included in your subscription.
         columns: int = 120,
         rows: int = 30,
     ) -> dict[str, Any]:
-        """Start a durable tmux-backed PTY command. Never enter passwords, API keys, tokens, or other credentials."""
+        """Start a durable tmux-backed PTY command. Use read/write terminal tools for subsequent interaction."""
         _require_scope(_write_scope())
         if not argv or len(argv) > 128 or any(len(item) > 8192 for item in argv):
             raise ValueError("argv must contain 1-128 bounded arguments")
@@ -4529,7 +4196,7 @@ explicitly included in your subscription.
         handle = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox))
         return _terminal_payload(handle.terminal_status(terminal), handle.read_terminal(terminal, lines=lines))
 
-    @app.tool(title="Write terminal session", annotations=OPEN_WORLD_DESTRUCTIVE, meta=write_auth, structured_output=True)
+    @app.tool(title="Write terminal session", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
     @_offload
     def write_terminal_session(
         sandbox: str,
@@ -4551,7 +4218,7 @@ explicitly included in your subscription.
         ]
         | None = None,
     ) -> dict[str, Any]:
-        """Send text or one control key to a PTY. Never send passwords, API keys, tokens, or other credentials."""
+        """Send literal text and/or one allowlisted control key to a running terminal PTY."""
         _require_scope(_write_scope())
         if key == "enter" and press_enter:
             raise ValueError("choose key=enter or press_enter, not both")
@@ -4611,7 +4278,7 @@ explicitly included in your subscription.
         return {
             **_terminal_payload(status, output),
             "codex_version": version,
-            "credential_storage": "/workspace/.codex/auth.json (persistent storage; blocked from MCP file tools)",
+            "credential_storage": "/workspace/.codex/auth.json (EBS; blocked from MCP file tools)",
         }
 
     @app.tool(title="Get Codex login status", annotations=READ_ONLY, meta=read_auth, structured_output=True)
@@ -4630,7 +4297,7 @@ explicitly included in your subscription.
             "truncated": len(result.output) > MAX_OUTPUT_CHARS,
         }
 
-    @app.tool(title="Start interactive Codex", annotations=OPEN_WORLD_DESTRUCTIVE, meta=write_auth, structured_output=True)
+    @app.tool(title="Start interactive Codex", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
     @_offload
     def start_codex_session(sandbox: str, terminal: str = "codex") -> dict[str, Any]:
         """Start Codex in a durable PTY after device login; use terminal read/write tools to interact with it."""
@@ -4648,10 +4315,10 @@ explicitly included in your subscription.
         time.sleep(0.5)
         return {**_terminal_payload(status, handle.read_terminal(terminal, lines=500)), "codex_version": version}
 
-    @app.tool(title="Write workspace file", annotations=OVERWRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Write workspace file", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
     def write_workspace_file(sandbox: str, path: str, content: str) -> dict[str, Any]:
-        """Create or overwrite a UTF-8 artifact in the user's workspace. Never include credentials."""
+        """Write a UTF-8 artifact into the user's persistent EBS workspace."""
         _require_scope(_write_scope())
         if len(content.encode()) > MAX_TEXT_BYTES:
             raise ValueError("content exceeds 1 MB")
@@ -4662,14 +4329,14 @@ explicitly included in your subscription.
     @app.tool(title="Read workspace file", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
     def read_workspace_file(sandbox: str, path: str) -> dict[str, Any]:
-        """Read a UTF-8 artifact from the user's persistent workspace."""
+        """Read a UTF-8 artifact from the user's persistent EBS workspace."""
         _require_scope(_read_scope())
         return dashboard_workspace_text(sandbox, path)
 
-    @app.tool(title="List object artifacts", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @app.tool(title="List S3 artifacts", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
-    def list_object_artifacts(sandbox: str, prefix: str = "") -> dict[str, Any]:
-        """List this sandbox's artifacts in tenant-scoped object storage."""
+    def list_s3_artifacts(sandbox: str, prefix: str = "") -> dict[str, Any]:
+        """List this sandbox's artifacts in the tenant-scoped S3 prefix."""
         _require_scope(_read_scope())
         bucket = os.environ["GVISOR_APP_S3_BUCKET"]
         base = _s3_prefix(sandbox)
@@ -4679,18 +4346,17 @@ explicitly included in your subscription.
             {"key": item["Key"].removeprefix(f"{base}/"), "bytes": item["Size"], "modified": item["LastModified"]}
             for item in response.get("Contents", [])
         ]
-        return {"artifacts": artifacts, "truncated": response.get("IsTruncated", False)}
+        return {
+            "bucket": bucket,
+            "prefix": base,
+            "artifacts": artifacts,
+            "truncated": response.get("IsTruncated", False),
+        }
 
-    @app.tool(title="Save workspace file to object storage", annotations=OVERWRITE, meta=write_auth, structured_output=False)
+    @app.tool(title="Save workspace file to S3", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
-    def save_workspace_file_to_object_storage(
-        sandbox: str, workspace_path: str, artifact_key: str
-    ) -> CallToolResult:
-        """Copy a bounded non-secret file to object storage and return it to ChatGPT.
-
-        workspace_path may be relative to /workspace or an absolute /workspace path. The returned temporary,
-        read-only file reference avoids requiring a second download tool call. Never copy credentials or tokens.
-        """
+    def save_workspace_file_to_s3(sandbox: str, workspace_path: str, artifact_key: str) -> dict[str, Any]:
+        """Copy a bounded workspace file to this user's server-enforced S3 artifact prefix."""
         _require_scope(_write_scope())
         remote_path = _workspace_path(workspace_path)
         content = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).get_bytes(remote_path)
@@ -4703,82 +4369,24 @@ explicitly included in your subscription.
         bucket = os.environ["GVISOR_APP_S3_BUCKET"]
         key = f"{_s3_prefix(sandbox)}/{relative_key}"
         content_type = _content_type(relative_key)
-        client = _s3_client()
-        client.put_object(
+        _s3_client().put_object(
             Bucket=bucket,
             Key=key,
             Body=content,
             ContentType=content_type,
             **_put_encryption(),
         )
-        expires_seconds = 900
-        return _artifact_tool_result(
-            sandbox=sandbox,
-            artifact_key=relative_key,
-            size=len(content),
-            content_type=content_type,
-            expires_seconds=expires_seconds,
-        )
+        return {"artifact_key": relative_key, "bytes": len(content), "bucket": bucket, "content_type": content_type}
 
-    @app.tool(
-        title="Download workspace artifact",
-        annotations=OVERWRITE,
-        meta=write_auth,
-        structured_output=False,
-    )
+    @app.tool(title="Write S3 text artifact", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
-    def download_workspace_artifact(
-        sandbox: str,
-        workspace_path: str,
-        artifact_key: str = "",
-        expires_seconds: int = 900,
-    ) -> CallToolResult:
-        """Return a workspace file as a downloadable ChatGPT artifact in one operation.
-
-        Use this when the user asks to receive a generated file. workspace_path may be relative to /workspace or an
-        absolute /workspace path. The file is copied to tenant-isolated object storage and exposed through a temporary,
-        read-only reference; sandbox credentials and raw base64 are never returned.
-        """
-        _require_scope(_write_scope())
-        if not 60 <= expires_seconds <= 3600:
-            raise ValueError("expires_seconds must be between 60 and 3600")
-        remote_path = _workspace_path(workspace_path)
-        content = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).get_bytes(remote_path)
-        max_bytes = int(os.getenv("GVISOR_APP_MAX_S3_ARTIFACT_BYTES", "10000000"))
-        if len(content) > max_bytes:
-            raise ValueError(f"artifact exceeds configured {max_bytes}-byte limit")
-        requested_key = artifact_key.strip() or PurePosixPath(remote_path).name
-        relative_key = _artifact_prefix(requested_key)
-        if not relative_key:
-            raise ValueError("artifact_key must name an object")
-        bucket = os.environ["GVISOR_APP_S3_BUCKET"]
-        key = f"{_s3_prefix(sandbox)}/{relative_key}"
-        content_type = _content_type(relative_key)
-        client = _s3_client()
-        client.put_object(
-            Bucket=bucket,
-            Key=key,
-            Body=content,
-            ContentType=content_type,
-            **_put_encryption(),
-        )
-        return _artifact_tool_result(
-            sandbox=sandbox,
-            artifact_key=relative_key,
-            size=len(content),
-            content_type=content_type,
-            expires_seconds=expires_seconds,
-        )
-
-    @app.tool(title="Write object text artifact", annotations=OVERWRITE, meta=write_auth, structured_output=True)
-    @_offload
-    def write_object_text_artifact(
+    def write_s3_text_artifact(
         sandbox: str,
         artifact_key: str,
         content: str,
         content_type: str | None = None,
-    ) -> CallToolResult:
-        """Write non-secret UTF-8 text to tenant-scoped storage. Never include credentials or tokens."""
+    ) -> dict[str, Any]:
+        """Write UTF-8 text directly from ChatGPT to tenant-scoped S3 without starting sandbox compute."""
         _require_scope(_write_scope())
         encoded = content.encode("utf-8")
         if len(encoded) > MAX_TEXT_BYTES:
@@ -4795,12 +4403,12 @@ explicitly included in your subscription.
             ContentType=media_type,
             **_put_encryption(),
         )
-        return {"artifact_key": relative_key, "bytes": len(encoded), "content_type": media_type}
+        return {"artifact_key": relative_key, "bytes": len(encoded), "bucket": bucket, "content_type": media_type}
 
-    @app.tool(title="Read object text artifact", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @app.tool(title="Read S3 text artifact", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
-    def read_object_text_artifact(sandbox: str, artifact_key: str) -> dict[str, Any]:
-        """Read a UTF-8 artifact from this user's server-enforced object directory."""
+    def read_s3_text_artifact(sandbox: str, artifact_key: str) -> dict[str, Any]:
+        """Read a UTF-8 S3 artifact from this user's server-enforced prefix."""
         _require_scope(_read_scope())
         relative_key = _artifact_prefix(artifact_key)
         if not relative_key:
@@ -4818,13 +4426,13 @@ explicitly included in your subscription.
             "content_type": response.get("ContentType"),
         }
 
-    @app.tool(title="Create private object URL", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @app.tool(title="Create private S3 URL", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
-    def create_private_object_url(sandbox: str, artifact_key: str, expires_seconds: int = 900) -> dict[str, Any]:
-        """Create an expiring private HTTPS URL for one tenant-scoped object.
+    def create_private_s3_url(sandbox: str, artifact_key: str, expires_seconds: int = 900) -> dict[str, Any]:
+        """Create an expiring private HTTPS URL for one tenant-scoped S3 object.
 
         Use a self-contained HTML file for a private website preview; unsigned relative assets cannot be loaded by
-        a single signed URL. Publish a static website when a site contains multiple files.
+        a single S3 presigned URL. Publish through CloudFront when a site contains multiple files.
         """
         _require_scope(_read_scope())
         if not 60 <= expires_seconds <= 3600:
@@ -4843,45 +4451,14 @@ explicitly included in your subscription.
         )
         return {"artifact_key": relative_key, "url": url, "expires_seconds": expires_seconds, "private": True}
 
-    @app.tool(title="Download object artifact", annotations=READ_ONLY, meta=read_auth, structured_output=False)
-    @_offload
-    def download_object_artifact(
-        sandbox: str,
-        artifact_key: str,
-        expires_seconds: int = 900,
-    ) -> dict[str, Any]:
-        """Return one tenant-scoped object as an MCP file reference that ChatGPT can download.
-
-        Use this after list_object_artifacts or save_workspace_file_to_object_storage when the user asks to receive
-        a generated file in the conversation. The reference grants temporary read-only access to exactly one object.
-        """
-        _require_scope(_read_scope())
-        if not 60 <= expires_seconds <= 3600:
-            raise ValueError("expires_seconds must be between 60 and 3600")
-        relative_key = _artifact_prefix(artifact_key)
-        if not relative_key:
-            raise ValueError("artifact_key must name an object")
-        bucket = os.environ["GVISOR_APP_S3_BUCKET"]
-        key = f"{_s3_prefix(sandbox)}/{relative_key}"
-        client = _s3_client()
-        metadata = client.head_object(Bucket=bucket, Key=key)
-        content_type = metadata.get("ContentType") or _content_type(relative_key)
-        size = int(metadata.get("ContentLength", 0))
-        return _artifact_tool_result(
-            sandbox=sandbox,
-            artifact_key=relative_key,
-            size=size,
-            content_type=content_type,
-            expires_seconds=expires_seconds,
-        )
-
     @app.tool(title="Publish static website", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
     @_offload
     def publish_static_website(sandbox: str, source_prefix: str, site: str) -> dict[str, Any]:
-        """Publish an object directory as an immutable public static website release.
+        """Publish an S3 artifact directory as an immutable public CloudFront static website release.
 
         The source must contain index.html. Publishing copies only this tenant's bounded source directory to a
-        separate private origin. Returned URLs always include index.html.
+        separate private S3 origin read through CloudFront OAC. Returned URLs always include index.html because
+        CloudFront does not apply its default root object to arbitrary subdirectories.
         """
         _require_scope(_write_scope())
         clean_prefix = _artifact_prefix(source_prefix).rstrip("/")
@@ -5326,11 +4903,7 @@ explicitly included in your subscription.
                     raise ValueError("temporary previews must be removed with disable_sandbox_app")
                 remove_app_resources(item)
                 platform = _platform()
-                try:
-                    platform.delete(item.internal_sandbox, delete_storage=False)
-                except Exception as exc:
-                    if getattr(exc, "status", None) != 404:
-                        raise
+                platform.delete(item.internal_sandbox, delete_storage=False)
                 persistent_volume_deleted = False
                 if item.storage:
                     try:
@@ -5366,13 +4939,13 @@ explicitly included in your subscription.
             _release_neutral_quota(alias, spec.labels.get("gvisor-sandbox/quota-slot"))
         return {"sandbox": alias, "compute_deleted": True, "storage_deleted": False}
 
-    @app.tool(title="Delete sandbox and retain storage", annotations=DELETE, meta=write_auth, structured_output=True)
+    @app.tool(title="Delete sandbox and retain shared EBS", annotations=DELETE, meta=write_auth, structured_output=True)
     @_offload
     def delete_sandbox_storage(sandbox: str, confirm_sandbox: str) -> dict[str, Any]:
-        """Delete sandbox compute after confirmation while retaining independently managed persistent and object storage.
+        """Delete sandbox compute after confirmation while retaining independently managed EBS and S3 storage.
 
         Sandboxes can share named tenant storage, including the default workspace. Delete non-default storage only
-        with delete_persistent_storage after all sandbox references have been removed. Default storage is never deleted.
+        with delete_ebs_storage after all sandbox references have been removed. Default storage is never deleted.
         """
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
@@ -5388,14 +4961,10 @@ explicitly included in your subscription.
         return {
             "sandbox": alias,
             "compute_deleted": True,
-            "persistent_storage_deleted": False,
+            "ebs_deleted": False,
             "storage_retained": True,
-            "object_storage_deleted": False,
+            "s3_deleted": False,
         }
-
-    if os.getenv("GVISOR_APP_MCP_PUBLICATION_MODE", "true").lower() in {"1", "true", "yes"}:
-        for tool_name in PUBLIC_PLUGIN_EXCLUDED_TOOLS:
-            app.remove_tool(tool_name)
 
     _bootstrap_neutral_pool()
     _start_neutral_pool_reconciler()

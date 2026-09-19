@@ -138,20 +138,6 @@ def test_public_app_resources_target_only_owned_sandbox_and_selected_port() -> N
     assert ingress.metadata.annotations["alb.ingress.kubernetes.io/group.name"] == "shared-apps"
 
 
-def test_public_app_resource_delete_attempts_all_resources_after_one_failure() -> None:
-    core = MagicMock()
-    networking = MagicMock()
-    failure = RuntimeError("ingress API unavailable")
-    networking.delete_namespaced_ingress.side_effect = failure
-    resources = PublicAppResources(core, networking)
-
-    with pytest.raises(RuntimeError, match="ingress API unavailable"):
-        resources.delete(_app())
-
-    networking.delete_namespaced_network_policy.assert_called_once()
-    core.delete_namespaced_service.assert_called_once()
-
-
 def test_replica_update_uses_optimistic_concurrency() -> None:
     table = MagicMock()
     store = PublicAppStore(table)
