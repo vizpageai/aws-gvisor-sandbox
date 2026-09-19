@@ -32,6 +32,15 @@ def database_enabled() -> bool:
     return os.getenv("GVISOR_APP_DATABASE_ENABLED", "false").lower() in {"1", "true", "yes"}
 
 
+def database_connect_timeout() -> int:
+    """Return a timeout long enough for an auto-paused Aurora cell to resume."""
+
+    timeout = int(os.getenv("GVISOR_APP_DATABASE_CONNECT_TIMEOUT", "150"))
+    if not 30 <= timeout <= 600:
+        raise ValueError("database connect timeout must be between 30 and 600 seconds")
+    return timeout
+
+
 def database_identifiers(tenant_id: str) -> tuple[str, str]:
     if not tenant_id or any(character not in "0123456789abcdef" for character in tenant_id):
         raise ValueError("tenant_id must be lowercase hexadecimal")
@@ -176,7 +185,7 @@ def ensure_database_gateway_auth(
         "user": admin_secret["username"],
         "password": admin_secret["password"],
         "sslmode": os.getenv("GVISOR_APP_DATABASE_SSLMODE", "require"),
-        "connect_timeout": int(os.getenv("GVISOR_APP_DATABASE_CONNECT_TIMEOUT", "10")),
+        "connect_timeout": database_connect_timeout(),
         "autocommit": True,
     }
 
@@ -310,7 +319,7 @@ def _connection_url(host: str, port: int, database_name: str, username: str, pas
     database = quote(database_name, safe="")
     return (
         f"postgresql://{user}:{credential}@{host}:{port}/{database}"
-        "?sslmode=require&connect_timeout=10&application_name=gvisor_sandbox"
+        f"?sslmode=require&connect_timeout={database_connect_timeout()}&application_name=gvisor_sandbox"
     )
 
 
@@ -337,7 +346,7 @@ def provision_tenant_database(tenant_id: str, *, secrets_client: Any | None = No
         "user": admin_secret["username"],
         "password": admin_secret["password"],
         "sslmode": os.getenv("GVISOR_APP_DATABASE_SSLMODE", "require"),
-        "connect_timeout": int(os.getenv("GVISOR_APP_DATABASE_CONNECT_TIMEOUT", "10")),
+        "connect_timeout": database_connect_timeout(),
         "autocommit": True,
     }
     connection_limit = int(os.getenv("GVISOR_APP_DATABASE_ROLE_CONNECTION_LIMIT", "25"))

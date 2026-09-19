@@ -357,39 +357,6 @@ data:
         add_header Referrer-Policy no-referrer always;
         add_header X-Frame-Options DENY always;
         location = /health { proxy_pass http://trusted_controller/ready; }
-        # Keep the pre-ATL MCP binary unchanged while publishing the PKCE
-        # discovery fields now required by ChatGPT. Cognito performs the
-        # authorization and token exchange; this edge only supplies standards-
-        # compliant metadata and a fixed-origin authorization redirect.
-        location = /.well-known/oauth-protected-resource/mcp {
-          default_type application/json;
-          add_header Cache-Control "public, max-age=300" always;
-          return 200 '{"resource":"https://sandbox.vizpageai.com/mcp","authorization_servers":["https://sandbox.vizpageai.com/"],"scopes_supported":["openid","email","https://sandbox.vizpageai.com/mcp/read","https://sandbox.vizpageai.com/mcp/write"],"bearer_methods_supported":["header"]}';
-        }
-        location = /.well-known/oauth-protected-resource {
-          default_type application/json;
-          add_header Cache-Control "public, max-age=300" always;
-          return 200 '{"resource":"https://sandbox.vizpageai.com/mcp","authorization_servers":["https://sandbox.vizpageai.com/"],"scopes_supported":["openid","email","https://sandbox.vizpageai.com/mcp/read","https://sandbox.vizpageai.com/mcp/write"],"bearer_methods_supported":["header"]}';
-        }
-        location = /.well-known/oauth-authorization-server {
-          default_type application/json;
-          add_header Cache-Control "public, max-age=300" always;
-          return 200 '{"issuer":"https://sandbox.vizpageai.com/","authorization_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/authorize","token_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/token","userinfo_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/userInfo","revocation_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/revoke","jwks_uri":"https://cognito-idp.us-east-1.amazonaws.com/us-east-1_hT4ArhIzL/.well-known/jwks.json","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"scopes_supported":["openid","email","profile","https://sandbox.vizpageai.com/mcp/read","https://sandbox.vizpageai.com/mcp/write"],"token_endpoint_auth_methods_supported":["none"],"token_endpoint_auth_method":"none","code_challenge_methods_supported":["S256"]}';
-        }
-        location = /.well-known/oauth-authorization-server/ {
-          default_type application/json;
-          add_header Cache-Control "public, max-age=300" always;
-          return 200 '{"issuer":"https://sandbox.vizpageai.com/","authorization_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/authorize","token_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/token","userinfo_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/userInfo","revocation_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/revoke","jwks_uri":"https://cognito-idp.us-east-1.amazonaws.com/us-east-1_hT4ArhIzL/.well-known/jwks.json","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"scopes_supported":["openid","email","profile","https://sandbox.vizpageai.com/mcp/read","https://sandbox.vizpageai.com/mcp/write"],"token_endpoint_auth_methods_supported":["none"],"token_endpoint_auth_method":"none","code_challenge_methods_supported":["S256"]}';
-        }
-        location = /.well-known/openid-configuration {
-          default_type application/json;
-          add_header Cache-Control "public, max-age=300" always;
-          return 200 '{"issuer":"https://sandbox.vizpageai.com/","authorization_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/authorize","token_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/token","userinfo_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/userInfo","revocation_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/revoke","jwks_uri":"https://cognito-idp.us-east-1.amazonaws.com/us-east-1_hT4ArhIzL/.well-known/jwks.json","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"scopes_supported":["openid","email","profile","https://sandbox.vizpageai.com/mcp/read","https://sandbox.vizpageai.com/mcp/write"],"token_endpoint_auth_methods_supported":["none"],"token_endpoint_auth_method":"none","code_challenge_methods_supported":["S256"]}';
-        }
-        location = /login {
-          add_header Cache-Control "no-store" always;
-          return 302 https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/authorize$is_args$args;
-        }
         location / {
           limit_req zone=per_ip burst=200 nodelay;
           limit_except GET POST PUT PATCH DELETE HEAD OPTIONS { deny all; }
@@ -480,6 +447,37 @@ spec:
   - {name: http, port: 8080, targetPort: http}
 ---
 apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gvisor-public-alb-anchor
+  namespace: default
+  annotations:
+    # Keep the shared public-app ALB allocated when the last tenant app is
+    # deleted. Without this anchor, the controller deletes and later recreates
+    # the ALB with a new DNS hostname, making the wildcard CNAME stale.
+    alb.ingress.kubernetes.io/group.name: gvisor-public
+    alb.ingress.kubernetes.io/group.order: "-1000"
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
+    alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:us-east-1:045064753427:certificate/cef67a05-5901-4aba-b91c-e0ff3c3a93cf
+    alb.ingress.kubernetes.io/healthcheck-path: /health
+    alb.ingress.kubernetes.io/success-codes: 200-399
+spec:
+  ingressClassName: alb
+  rules:
+  - host: anchor.apps.vizpageai.com
+    http:
+      paths:
+      - path: /health
+        pathType: Exact
+        backend:
+          service:
+            name: gvisor-chatgpt-edge
+            port:
+              number: 8080
+---
+apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: gvisor-chatgpt-edge
@@ -541,26 +539,39 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:7dc404f673f252fb6fcc11dc6c67dda12c633ce8519d69b05d744545d038c483
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:085c53b93d41138c72b0a8c370de6396e3652f7cf02d83004e6b91db63463594
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
           containerPort: 8000
         env:
         - name: GVISOR_APP_RESOURCE_URL
-          value: https://sandbox.vizpageai.com/mcp
+          value: https://atl.vizpageai.com/mcp
         - name: GVISOR_APP_OAUTH_ISSUER
           value: https://cognito-idp.us-east-1.amazonaws.com/us-east-1_hT4ArhIzL
+        # OpenAI requires RFC 8414 metadata to advertise PKCE S256. Cognito
+        # supports PKCE but omits that discovery field, so ATL publishes the
+        # standards-compliant metadata facade while retaining Cognito tokens.
+        - name: GVISOR_APP_OAUTH_METADATA_ISSUER
+          value: https://atl.vizpageai.com
         - name: GVISOR_APP_OAUTH_AUDIENCE
-          value: https://sandbox.vizpageai.com/mcp
+          value: https://atl.vizpageai.com/mcp
         - name: GVISOR_APP_COGNITO_DOMAIN
           value: https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com
         - name: GVISOR_APP_COGNITO_CLIENT_ID
           value: 61nhpole2i44khde5l7m6sslug
+        # ATL is the public OIDC issuer. The private P-256 key re-signs only
+        # Cognito ID tokens; Cognito access tokens remain unchanged and are
+        # validated against the user-pool issuer by the MCP resource server.
+        - name: GVISOR_APP_OIDC_SIGNING_PRIVATE_KEY
+          valueFrom:
+            secretKeyRef:
+              name: atl-oidc-signing-key
+              key: private-key.pem
         - name: GVISOR_APP_DASHBOARD_CALLBACK_URL
-          value: https://sandbox.vizpageai.com/dashboard/callback
+          value: https://atl.vizpageai.com/dashboard/callback
         - name: GVISOR_APP_DASHBOARD_LOGOUT_URL
-          value: https://sandbox.vizpageai.com/
+          value: https://atl.vizpageai.com/
         - name: GVISOR_APP_DASHBOARD_SESSION_SECRET
           valueFrom:
             secretKeyRef:
@@ -604,11 +615,11 @@ spec:
         - name: GVISOR_APP_STRIPE_PORTAL_CONFIGURATION_ID
           value: bpc_1UF1q7KB9B2zNTSNFHv1gVgA
         - name: GVISOR_APP_BILLING_SUCCESS_URL
-          value: https://sandbox.vizpageai.com/billing/success
+          value: https://atl.vizpageai.com/billing/success
         - name: GVISOR_APP_BILLING_CANCEL_URL
-          value: https://sandbox.vizpageai.com/billing/cancel
+          value: https://atl.vizpageai.com/billing/cancel
         - name: GVISOR_APP_BILLING_PORTAL_RETURN_URL
-          value: https://sandbox.vizpageai.com/billing/success
+          value: https://atl.vizpageai.com/billing/success
         - name: STRIPE_SECRET_KEY
           valueFrom:
             secretKeyRef:
@@ -680,10 +691,20 @@ spec:
           value: "1000"
         - name: GVISOR_APP_DATABASE_GATEWAY_POOL_SIZE
           value: "10"
+        # Aurora Serverless v2 can take tens of seconds to resume from zero
+        # ACUs. Keep the client queued through that resume and retry promptly.
+        - name: GVISOR_APP_DATABASE_GATEWAY_SERVER_CONNECT_TIMEOUT
+          value: "90"
+        - name: GVISOR_APP_DATABASE_GATEWAY_SERVER_LOGIN_RETRY
+          value: "1"
+        - name: GVISOR_APP_DATABASE_GATEWAY_QUERY_WAIT_TIMEOUT
+          value: "120"
         - name: GVISOR_APP_DATABASE_GATEWAY_AUTH_CONNECTION_LIMIT
           value: "100"
         - name: GVISOR_APP_DATABASE_ROLE_CONNECTION_LIMIT
           value: "25"
+        - name: GVISOR_APP_DATABASE_CONNECT_TIMEOUT
+          value: "150"
         - name: GVISOR_APP_DEFAULT_EBS_GIB
           value: "8"
         - name: GVISOR_APP_TENANT_MAX_VOLUMES
@@ -692,22 +713,38 @@ spec:
           value: 100Gi
         - name: GVISOR_APP_TENANT_MAX_PODS
           value: "5"
+        # Advanced permits 20 concurrent workloads. Keep admission headroom
+        # for rollouts while retaining explicit per-tenant safety ceilings.
+        - name: GVISOR_APP_ADVANCED_TENANT_MAX_PODS
+          value: "25"
+        - name: GVISOR_APP_ADVANCED_TENANT_MAX_VOLUMES
+          value: "20"
+        - name: GVISOR_APP_ADVANCED_TENANT_MAX_STORAGE
+          value: 500Gi
+        - name: GVISOR_APP_ADVANCED_TENANT_CPU_REQUEST_QUOTA
+          value: "40"
+        - name: GVISOR_APP_ADVANCED_TENANT_CPU_LIMIT_QUOTA
+          value: "80"
+        - name: GVISOR_APP_ADVANCED_TENANT_MEMORY_REQUEST_QUOTA
+          value: 160Gi
+        - name: GVISOR_APP_ADVANCED_TENANT_MEMORY_LIMIT_QUOTA
+          value: 320Gi
         - name: GVISOR_APP_DNS_SERVICE_CIDR
           value: 172.20.0.10/32
         - name: GVISOR_APP_PUBLIC_SITE_BUCKET
           value: gvisor-chatgpt-sites-045064753427-us-east-1
         - name: GVISOR_APP_CLOUDFRONT_DOMAIN
           value: dqr8e5esvkyjm.cloudfront.net
-        # Optional public-app module. All switches default off so sandbox
-        # behavior is unchanged until an operator enables the feature.
+        # Public preview/deployment module. Keep these explicit so a manifest
+        # rollout cannot silently remove the corresponding MCP tools.
         - name: GVISOR_APP_PUBLIC_APPS_ENABLED
-          value: "false"
+          value: "true"
         - name: GVISOR_APP_PUBLIC_APP_PREVIEWS_ENABLED
-          value: "false"
+          value: "true"
         - name: GVISOR_APP_PUBLIC_APP_DEPLOYMENTS_ENABLED
-          value: "false"
+          value: "true"
         - name: GVISOR_APP_PUBLIC_APP_SCALING_ENABLED
-          value: "false"
+          value: "true"
         - name: GVISOR_APP_PUBLIC_APP_DOMAIN
           value: apps.vizpageai.com
         - name: GVISOR_APP_PUBLIC_APP_ALB_GROUP
@@ -738,15 +775,15 @@ spec:
         - name: GVISOR_APP_STORAGE_TOKEN_TTL_SECONDS
           value: "86400"
         - name: GVISOR_APP_SANDBOX_STORAGE_ENDPOINT
-          value: http://gvisor-chatgpt-storage.default.svc.cluster.local:8000/storage/v1
+          value: http://atl-sandbox-storage.default.svc.cluster.local:8000/storage/v1
         - name: GVISOR_APP_SANDBOX_EGRESS_PROXY
-          value: http://gvisor-egress-proxy.default.svc.cluster.local:3128
+          value: http://atl-sandbox-egress.default.svc.cluster.local:3128
         - name: GVISOR_APP_STORAGE_CLASS
           value: gvisor-gp3-encrypted
         - name: GVISOR_APP_STORAGE_RECONCILE_TIMEOUT_SECONDS
           value: "20"
         - name: GVISOR_APP_ALLOWED_IMAGES
-          value: docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65,docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03,docker.io/library/gcc@sha256:3ae15afe768b06d0c0fe088d822ba5f8045c26630bdacc8d8e7713cf5d8e7289,docker.io/library/rust@sha256:f75071363e7f4771769d4cf81b1b7b290e607f4d4459e8731f6abdcee9982dc8,045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:018a6758e3a03ab83d34046c336c1c07c9f524b7009f8f2c4879c83ba6d56ef1
+          value: docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65,docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03,docker.io/library/gcc@sha256:3ae15afe768b06d0c0fe088d822ba5f8045c26630bdacc8d8e7713cf5d8e7289,docker.io/library/rust@sha256:f75071363e7f4771769d4cf81b1b7b290e607f4d4459e8731f6abdcee9982dc8,045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:3f659f1ad356397ad92e23ad9adeca913dc4899d618163f39b05f00b831163cc
         - name: GVISOR_APP_CODEX_IMAGE
           value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:ca7ee2bcd059fbeac67d706502611a1a1754f5668973b2b2e0f6e3a04bb1350f
         - name: GVISOR_APP_ALLOWED_CODEX_IMAGES
@@ -760,16 +797,16 @@ spec:
         - name: GVISOR_APP_DEFAULT_GPU_TYPE
           value: t4-16gb
         - name: GVISOR_APP_ALLOWED_GPU_IMAGES
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:c0002fce939def52def3d00a8bf9c3e9cd0d26f1ae89b215db64c50123b5dd2c,045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:018a6758e3a03ab83d34046c336c1c07c9f524b7009f8f2c4879c83ba6d56ef1
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:c0002fce939def52def3d00a8bf9c3e9cd0d26f1ae89b215db64c50123b5dd2c,045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:3f659f1ad356397ad92e23ad9adeca913dc4899d618163f39b05f00b831163cc
         - name: GVISOR_APP_GPU_SANDBOX_TTL
           value: "7200"
-        # Maintain one fully initialized, tenant-neutral G6f Pod. The backing
-        # node uses a pre-baked GRID/gVisor AMI, so replacement does no package
-        # installation or reboot during the user request path.
+        # Maintain one fully initialized, tenant-neutral restricted G6f Pod.
+        # The backing node uses a pre-baked GRID/gVisor AMI, so replacement
+        # does no package installation or reboot during the user request path.
         - name: GVISOR_APP_INSTANT_GPU_POOL_ENABLED
           value: "true"
         - name: GVISOR_APP_INSTANT_GPU_POOL_SIZE
-          value: "0"
+          value: "1"
         # Developer slots remain separate because Linux capabilities are part
         # of the immutable Pod security context and cannot change at claim.
         - name: GVISOR_APP_INSTANT_GPU_DEVELOPER_POOL_SIZE
@@ -783,19 +820,23 @@ spec:
         - name: GVISOR_APP_CHECKPOINT_RESTORE
           value: "true"
         - name: GVISOR_APP_CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:7dc404f673f252fb6fcc11dc6c67dda12c633ce8519d69b05d744545d038c483
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:6373658519ef91913c69c367047ddb3c50163c2050ccd3cb75dbd01ce5b16af3
         - name: GVISOR_APP_MAX_INSTANT_WORKSPACE_GIB
           value: "20"
         # Common disposable CPU profiles claim one-time-use, tenant-neutral
-        # gVisor Pods. Slots contain no tenant identity until an atomic claim.
+        # gVisor Pods. Keep exactly one ready slot per approved image for fast
+        # startup. Durable/EBS, developer-profile, and GPU sandboxes never use
+        # this pool. Slots contain no tenant identity until an atomic claim.
         - name: GVISOR_APP_NEUTRAL_POOL_ENABLED
           value: "true"
         - name: GVISOR_APP_NEUTRAL_POOL_NAMESPACE
           value: gvisor-instant-pool
         - name: GVISOR_APP_NEUTRAL_POOL_IMAGES
-          value: python,node
+          # One exact restricted/2-GiB/4-GiB-workspace slot is maintained for
+          # each alias, including Blender with its image already unpacked.
+          value: python,node,blender
         - name: GVISOR_APP_NEUTRAL_POOL_SIZE
-          value: "0"
+          value: "1"
         - name: GVISOR_APP_NEUTRAL_POOL_IDLE_SECONDS
           value: "900"
         - name: GVISOR_APP_NEUTRAL_POOL_RECONCILE_SECONDS
@@ -806,9 +847,20 @@ spec:
         - name: GVISOR_APP_INSTANT_WARM_POOL_IDLE_SECONDS
           value: "900"
         - name: GVISOR_APP_READ_SCOPE
-          value: https://sandbox.vizpageai.com/mcp/read
+          value: https://atl.vizpageai.com/mcp/read
         - name: GVISOR_APP_WRITE_SCOPE
-          value: https://sandbox.vizpageai.com/mcp/write
+          value: https://atl.vizpageai.com/mcp/write
+        - name: GVISOR_APP_MCP_PUBLICATION_MODE
+          # Expose the complete authenticated ATL toolset in ChatGPT. OAuth
+          # scopes, tenant ownership checks, and per-tool approval annotations
+          # remain enforced for sensitive billing, login, and capability calls.
+          value: "false"
+        - name: GVISOR_APP_OPENAI_DOMAIN_VERIFICATION_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: gvisor-chatgpt-app-secrets
+              key: openai-domain-verification-token
+              optional: true
         startupProbe:
           httpGet: {path: /health, port: 8000}
           periodSeconds: 2
@@ -892,6 +944,34 @@ spec:
   - name: storage-http
     port: 8000
     targetPort: 8000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: atl-sandbox-storage
+  namespace: default
+spec:
+  type: ClusterIP
+  selector:
+    app: gvisor-chatgpt-app
+  ports:
+  - name: storage-http
+    port: 8000
+    targetPort: 8000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: atl-sandbox-egress
+  namespace: default
+spec:
+  type: ClusterIP
+  selector:
+    app: gvisor-egress-proxy
+  ports:
+  - name: proxy
+    port: 3128
+    targetPort: proxy
 ---
 apiVersion: v1
 kind: Service

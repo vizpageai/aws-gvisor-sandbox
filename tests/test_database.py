@@ -39,6 +39,20 @@ class TenantDatabaseTests(unittest.TestCase):
         self.assertEqual(result.secret_arn, "secret-arn")
         self.assertIn("unsafe%3A%2F%3F%23%20password", result.url)
         self.assertNotIn("unsafe:/?# password", result.url)
+        self.assertIn("connect_timeout=150", result.url)
+
+    def test_database_connect_timeout_is_resume_safe_and_bounded(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(database.database_connect_timeout(), 150)
+        with patch.dict(os.environ, {"GVISOR_APP_DATABASE_CONNECT_TIMEOUT": "180"}, clear=True):
+            self.assertEqual(database.database_connect_timeout(), 180)
+        for invalid in ("10", "601"):
+            with (
+                self.subTest(invalid=invalid),
+                patch.dict(os.environ, {"GVISOR_APP_DATABASE_CONNECT_TIMEOUT": invalid}, clear=True),
+                self.assertRaisesRegex(ValueError, "connect timeout"),
+            ):
+                database.database_connect_timeout()
 
     def test_load_database_rejects_cross_tenant_secret(self) -> None:
         client = MagicMock()

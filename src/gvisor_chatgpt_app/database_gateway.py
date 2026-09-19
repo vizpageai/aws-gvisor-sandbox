@@ -12,7 +12,13 @@ from urllib.parse import urlsplit
 
 from gvisor_sandbox import DatabaseProxy
 
-from .database import DatabaseGatewayAuth, TenantDatabase, database_identifiers, ensure_database_gateway_auth
+from .database import (
+    DatabaseGatewayAuth,
+    TenantDatabase,
+    database_connect_timeout,
+    database_identifiers,
+    ensure_database_gateway_auth,
+)
 
 GATEWAY_LABEL = "sandbox.gvisor.dev/database-gateway"
 GATEWAY_SCOPE_LABEL = "sandbox.gvisor.dev/gateway-scope"
@@ -36,7 +42,7 @@ class GatewayAccess:
     def database_url(self) -> str:
         return (
             f"postgresql://{self.username}@127.0.0.1:5432/{self.database}"
-            "?sslmode=disable&connect_timeout=10&application_name=gvisor_sandbox"
+            f"?sslmode=disable&connect_timeout={database_connect_timeout()}&application_name=gvisor_sandbox"
         )
 
     def environment(self) -> dict[str, str]:
@@ -46,6 +52,7 @@ class GatewayAccess:
             "PGPORT": "5432",
             "PGDATABASE": self.database,
             "PGUSER": self.username,
+            "PGCONNECT_TIMEOUT": str(database_connect_timeout()),
             # The sidecar encrypts and mutually authenticates the network hop.
             # Only its private in-pod loopback hop is intentionally plaintext.
             "PGSSLMODE": "disable",
@@ -311,8 +318,19 @@ def _pgbouncer_config(database: TenantDatabase, auth: DatabaseGatewayAuth) -> st
         raise ValueError("tenant database URL has no backend hostname")
     max_clients = int(os.getenv("GVISOR_APP_DATABASE_GATEWAY_MAX_CLIENTS", "1000"))
     pool_size = int(os.getenv("GVISOR_APP_DATABASE_GATEWAY_POOL_SIZE", "10"))
+    server_connect_timeout = int(
+        os.getenv("GVISOR_APP_DATABASE_GATEWAY_SERVER_CONNECT_TIMEOUT", "90")
+    )
+    server_login_retry = int(os.getenv("GVISOR_APP_DATABASE_GATEWAY_SERVER_LOGIN_RETRY", "1"))
+    query_wait_timeout = int(os.getenv("GVISOR_APP_DATABASE_GATEWAY_QUERY_WAIT_TIMEOUT", "120"))
     if not 1 <= pool_size <= max_clients <= 10000:
         raise ValueError("database gateway pool/client limits are invalid")
+    if not (
+        10 <= server_connect_timeout <= 300
+        and 1 <= server_login_retry <= 60
+        and server_connect_timeout <= query_wait_timeout <= 600
+    ):
+        raise ValueError("database gateway resume timeouts are invalid")
     if auth.username != "gvisor_gateway_auth":
         raise ValueError("database gateway auth role is not the fixed least-privilege role")
     return f"""[databases]
@@ -348,10 +366,11 @@ server_reset_query = DISCARD ALL
 server_reset_query_always = 1
 server_check_query = select 1
 server_check_delay = 30
-server_connect_timeout = 10
+server_connect_timeout = {server_connect_timeout}
+server_login_retry = {server_login_retry}
 server_idle_timeout = 60
 query_timeout = 65
-query_wait_timeout = 30
+query_wait_timeout = {query_wait_timeout}
 client_idle_timeout = 900
 idle_transaction_timeout = 70
 log_connections = 1

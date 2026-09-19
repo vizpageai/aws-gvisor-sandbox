@@ -23,13 +23,16 @@ credit and stops the sandbox when its balance reaches zero.
 
 ## Customer operations
 
-The MCP exposes these tools:
+The public MCP exposes this account-status tool:
 
-- `list_subscription_plans`
-- `get_billing_account`
-- `create_subscription_checkout`
-- `purchase_compute_credits`
-- `create_billing_portal`
+- `get_billing_account` exposes the authenticated user's current entitlement
+  and remaining usage credit.
+
+Subscription plans, checkout, credit purchases, and billing-portal actions are
+available on the ATL website dashboard. They are deliberately excluded from
+the public MCP profile because public plugins may not initiate or promote sales
+of digital services. A private developer deployment can restore the legacy MCP
+billing tools by setting `GVISOR_APP_MCP_PUBLICATION_MODE=false`.
 
 Credits are sold in $5, $10, and $25 packs. Purchased credit does not expire.
 Monthly included credit is replaced, rather than accumulated, after each

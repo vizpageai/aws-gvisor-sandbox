@@ -3,9 +3,12 @@ from __future__ import annotations
 import io
 import os
 import tarfile
+import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 
 from gvisor_chatgpt_app import server
 from gvisor_chatgpt_app.app_exposure import (
@@ -31,6 +34,24 @@ def _archive(name: str, content: bytes = b"hello") -> bytes:
         info.size = len(content)
         archive.addfile(info, io.BytesIO(content))
     return output.getvalue()
+
+
+def test_public_app_alb_has_a_permanent_zero_compute_anchor() -> None:
+    manifest = Path(__file__).parents[1] / "examples" / "chatgpt_app_k8s.yaml"
+    documents = [item for item in yaml.safe_load_all(manifest.read_text(encoding="utf-8")) if item]
+    anchor = next(
+        item
+        for item in documents
+        if item.get("kind") == "Ingress" and item.get("metadata", {}).get("name") == "gvisor-public-alb-anchor"
+    )
+
+    annotations = anchor["metadata"]["annotations"]
+    assert annotations["alb.ingress.kubernetes.io/group.name"] == "gvisor-public"
+    assert annotations["alb.ingress.kubernetes.io/scheme"] == "internet-facing"
+    backend = anchor["spec"]["rules"][0]["http"]["paths"][0]
+    assert anchor["spec"]["rules"][0]["host"] == "anchor.apps.vizpageai.com"
+    assert backend["path"] == "/health"
+    assert backend["backend"]["service"] == {"name": "gvisor-chatgpt-edge", "port": {"number": 8080}}
 
 
 def _app() -> PublicApp:
@@ -138,6 +159,20 @@ def test_public_app_resources_target_only_owned_sandbox_and_selected_port() -> N
     assert ingress.metadata.annotations["alb.ingress.kubernetes.io/group.name"] == "shared-apps"
 
 
+def test_public_app_resource_delete_attempts_all_resources_after_one_failure() -> None:
+    core = MagicMock()
+    networking = MagicMock()
+    failure = RuntimeError("ingress API unavailable")
+    networking.delete_namespaced_ingress.side_effect = failure
+    resources = PublicAppResources(core, networking)
+
+    with pytest.raises(RuntimeError, match="ingress API unavailable"):
+        resources.delete(_app())
+
+    networking.delete_namespaced_network_policy.assert_called_once()
+    core.delete_namespaced_service.assert_called_once()
+
+
 def test_replica_update_uses_optimistic_concurrency() -> None:
     table = MagicMock()
     store = PublicAppStore(table)
@@ -147,6 +182,60 @@ def test_replica_update_uses_optimistic_concurrency() -> None:
     assert "#replicas=:expected" in request["ConditionExpression"]
     assert request["ExpressionAttributeValues"][":expected"] == 1
     assert request["ExpressionAttributeValues"][":replicas"] == 3
+
+
+def test_deployment_reservation_is_tenant_scoped_and_expirable() -> None:
+    table = MagicMock()
+    store = PublicAppStore(table)
+
+    assert store.reserve_deployment("a" * 24, "demo", "owner-1", lease_seconds=900)
+
+    request = table.put_item.call_args.kwargs
+    assert request["Item"]["tenant_id"] == "a" * 24
+    assert request["Item"]["resource_key"] == "APP_DEPLOYMENT#demo"
+    assert request["Item"]["owner_token"] == "owner-1"
+    assert request["Item"]["lease_expires"] == request["Item"]["expires_at"]
+    assert "lease_expires < :now" in request["ConditionExpression"]
+
+
+def test_deployment_reservation_release_is_owner_conditional() -> None:
+    table = MagicMock()
+    store = PublicAppStore(table)
+
+    store.release_deployment("a" * 24, "demo", "owner-1")
+
+    request = table.delete_item.call_args.kwargs
+    assert request["Key"]["resource_key"] == "APP_DEPLOYMENT#demo"
+    assert request["ConditionExpression"] == "owner_token = :owner"
+    assert request["ExpressionAttributeValues"] == {":owner": "owner-1"}
+
+
+def test_concurrent_deployment_reservation_does_not_launch_a_second_owner() -> None:
+    from botocore.exceptions import ClientError
+
+    table = MagicMock()
+    table.put_item.side_effect = ClientError(
+        {"Error": {"Code": "ConditionalCheckFailedException", "Message": "reserved"}},
+        "PutItem",
+    )
+    store = PublicAppStore(table)
+
+    assert not store.reserve_deployment("a" * 24, "demo", "owner-2")
+
+
+def test_concurrent_deployment_wait_returns_the_winning_app() -> None:
+    table = MagicMock()
+    table.get_item.return_value = {"Item": {"lease_expires": int(time.time()) + 60}}
+    store = PublicAppStore(table)
+    expected = _app()
+
+    with (
+        patch.object(store, "get", side_effect=[KeyError("pending"), expected]),
+        patch("gvisor_chatgpt_app.app_exposure.time.sleep"),
+    ):
+        actual = store.wait_for_deployment("a" * 24, "demo", timeout_seconds=5)
+
+    assert actual is expected
 
 
 def test_public_app_tools_are_absent_when_master_feature_is_disabled() -> None:
@@ -210,3 +299,6 @@ def test_process_supervisor_restarts_a_marked_application_release() -> None:
     assert "SANDBOX_STORAGE_ENDPOINT" in PROCESS_SUPERVISOR_SCRIPT
     assert ".vizpage-release-${VIZPAGE_APP_RELEASE:-missing}.ready" in PROCESS_SUPERVISOR_SCRIPT
     assert ".vizpage-app.pid" in PROCESS_SUPERVISOR_SCRIPT
+    assert "requirements.txt" in PROCESS_SUPERVISOR_SCRIPT
+    assert ".vizpage-deps" in PROCESS_SUPERVISOR_SCRIPT
+    assert "PYTHONPATH" in PROCESS_SUPERVISOR_SCRIPT

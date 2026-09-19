@@ -40,6 +40,8 @@ class DatabaseGatewayTests(unittest.TestCase):
         self.assertEqual(environment["PGDATABASE"], f"tenant_{tenant}")
         self.assertEqual(environment["PGUSER"], f"tenant_{tenant}")
         self.assertEqual(environment["PGSSLMODE"], "disable")
+        self.assertEqual(environment["PGCONNECT_TIMEOUT"], "150")
+        self.assertIn("connect_timeout=150", environment["DATABASE_URL"])
         self.assertNotIn("PGPASSWORD", environment)
         self.assertNotIn("password", environment["DATABASE_URL"].lower())
         self.assertEqual(access.proxy().tls_secret_name, "database-gateway-client-tls")
@@ -81,8 +83,42 @@ class DatabaseGatewayTests(unittest.TestCase):
         self.assertIn("server_tls_sslmode = verify-full", config)
         self.assertIn("pool_mode = transaction", config)
         self.assertIn("max_db_connections = 10", config)
+        self.assertIn("server_connect_timeout = 90", config)
+        self.assertIn("server_login_retry = 1", config)
+        self.assertIn("query_wait_timeout = 120", config)
         self.assertNotIn("secret-value", config)
         self.assertNotIn(f"tenant_{tenant}", config)
+
+    def test_gateway_resume_timeouts_are_bounded(self) -> None:
+        auth = DatabaseGatewayAuth("gvisor_gateway_auth", "gateway-secret", "arn:gateway")
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_DATABASE_GATEWAY_SERVER_CONNECT_TIMEOUT": "90",
+                    "GVISOR_APP_DATABASE_GATEWAY_SERVER_LOGIN_RETRY": "2",
+                    "GVISOR_APP_DATABASE_GATEWAY_QUERY_WAIT_TIMEOUT": "150",
+                },
+                clear=True,
+            ),
+        ):
+            config = database_gateway._pgbouncer_config(self._database(), auth)
+        self.assertIn("server_connect_timeout = 90", config)
+        self.assertIn("server_login_retry = 2", config)
+        self.assertIn("query_wait_timeout = 150", config)
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_DATABASE_GATEWAY_SERVER_CONNECT_TIMEOUT": "90",
+                    "GVISOR_APP_DATABASE_GATEWAY_QUERY_WAIT_TIMEOUT": "30",
+                },
+                clear=True,
+            ),
+            self.assertRaisesRegex(ValueError, "resume timeouts"),
+        ):
+            database_gateway._pgbouncer_config(self._database(), auth)
 
     def test_reconcile_creates_one_shared_deployment_and_tenant_client_secret(self) -> None:
         core = MagicMock()

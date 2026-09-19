@@ -16,6 +16,7 @@ from gvisor_sandbox.platform import KIND_LABEL, NAME_LABEL
 
 AppKind = Literal["preview", "deployment"]
 APP_RESOURCE_PREFIX = "APP#"
+APP_DEPLOYMENT_RESERVATION_PREFIX = "APP_DEPLOYMENT#"
 SAFE_APP_RE = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,22}[a-z0-9])?")
 PUBLIC_ID_RE = re.compile(r"[a-f0-9]{16}")
 RESERVED_PORTS = {2375, 2376, 5432}
@@ -233,6 +234,89 @@ class PublicAppStore:
             item["next_run"] = app.expires_at
         self.table.put_item(Item=item, ConditionExpression="attribute_not_exists(resource_key)")
         return self.get(app.tenant_id, app.name)
+
+    def reserve_deployment(
+        self,
+        tenant_id: str,
+        name: str,
+        owner_token: str,
+        *,
+        lease_seconds: int = 900,
+    ) -> bool:
+        """Acquire a short-lived, tenant-scoped app deployment reservation.
+
+        The separate key keeps incomplete deployments out of the public app
+        listing.  An expired reservation can be replaced immediately; DynamoDB
+        TTL deletion is intentionally not required for crash recovery.
+        """
+
+        from botocore.exceptions import ClientError
+
+        if not owner_token or len(owner_token) > 128:
+            raise ValueError("deployment reservation owner token is invalid")
+        if not 60 <= lease_seconds <= 3600:
+            raise ValueError("deployment reservation lease must be between 60 and 3600 seconds")
+        normalized = safe_app_name(name)
+        now = int(time.time())
+        try:
+            self.table.put_item(
+                Item={
+                    "tenant_id": tenant_id,
+                    "resource_key": f"{APP_DEPLOYMENT_RESERVATION_PREFIX}{normalized}",
+                    "resource_type": "public_app_deployment_reservation",
+                    "name": normalized,
+                    "owner_token": owner_token,
+                    "lease_expires": now + lease_seconds,
+                    "expires_at": now + lease_seconds,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                },
+                ConditionExpression="attribute_not_exists(resource_key) OR lease_expires < :now",
+                ExpressionAttributeValues={":now": now},
+            )
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    def wait_for_deployment(self, tenant_id: str, name: str, *, timeout_seconds: int = 660) -> PublicApp:
+        """Wait for the owner of an active reservation to publish the app record."""
+
+        if not 1 <= timeout_seconds <= 3600:
+            raise ValueError("deployment wait timeout must be between 1 and 3600 seconds")
+        normalized = safe_app_name(name)
+        reservation_key = f"{APP_DEPLOYMENT_RESERVATION_PREFIX}{normalized}"
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            try:
+                return self.get(tenant_id, normalized)
+            except KeyError:
+                reservation = self.table.get_item(
+                    Key={"tenant_id": tenant_id, "resource_key": reservation_key},
+                    ConsistentRead=True,
+                ).get("Item")
+                if not reservation or int(reservation.get("lease_expires") or 0) < int(time.time()):
+                    raise RuntimeError("the concurrent application deployment failed; retry the deployment") from None
+                time.sleep(0.5)
+        raise TimeoutError("the concurrent application deployment is still in progress")
+
+    def release_deployment(self, tenant_id: str, name: str, owner_token: str) -> None:
+        """Release a reservation without deleting a newer owner's replacement lease."""
+
+        from botocore.exceptions import ClientError
+
+        try:
+            self.table.delete_item(
+                Key={
+                    "tenant_id": tenant_id,
+                    "resource_key": f"{APP_DEPLOYMENT_RESERVATION_PREFIX}{safe_app_name(name)}",
+                },
+                ConditionExpression="owner_token = :owner",
+                ExpressionAttributeValues={":owner": owner_token},
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
 
     def get(self, tenant_id: str, name: str) -> PublicApp:
         item = self.table.get_item(
@@ -469,12 +553,15 @@ class PublicAppResources:
             lambda: self.networking.delete_namespaced_network_policy(app.resource_name, app.namespace),
             lambda: self.core.delete_namespaced_service(app.resource_name, app.namespace),
         )
+        failures: list[Exception] = []
         for operation in operations:
             try:
                 operation()
             except Exception as exc:
                 if getattr(exc, "status", None) != 404:
-                    raise
+                    failures.append(exc)
+        if failures:
+            raise failures[0]
 
 
 def preview_expiration(seconds: int) -> int:
