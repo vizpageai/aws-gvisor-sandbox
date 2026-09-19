@@ -357,6 +357,34 @@ data:
         add_header Referrer-Policy no-referrer always;
         add_header X-Frame-Options DENY always;
         location = /health { proxy_pass http://trusted_controller/ready; }
+        # Keep the pre-ATL MCP binary unchanged while publishing the PKCE
+        # discovery fields now required by ChatGPT. Cognito performs the
+        # authorization and token exchange; this edge only supplies standards-
+        # compliant metadata and a fixed-origin authorization redirect.
+        location = /.well-known/oauth-protected-resource/mcp {
+          default_type application/json;
+          add_header Cache-Control "public, max-age=300" always;
+          return 200 '{"resource":"https://sandbox.vizpageai.com/mcp","authorization_servers":["https://sandbox.vizpageai.com/"],"scopes_supported":["openid","email","https://sandbox.vizpageai.com/mcp/read","https://sandbox.vizpageai.com/mcp/write"],"bearer_methods_supported":["header"]}';
+        }
+        location = /.well-known/oauth-protected-resource {
+          default_type application/json;
+          add_header Cache-Control "public, max-age=300" always;
+          return 200 '{"resource":"https://sandbox.vizpageai.com/mcp","authorization_servers":["https://sandbox.vizpageai.com/"],"scopes_supported":["openid","email","https://sandbox.vizpageai.com/mcp/read","https://sandbox.vizpageai.com/mcp/write"],"bearer_methods_supported":["header"]}';
+        }
+        location = /.well-known/oauth-authorization-server {
+          default_type application/json;
+          add_header Cache-Control "public, max-age=300" always;
+          return 200 '{"issuer":"https://sandbox.vizpageai.com/","authorization_endpoint":"https://sandbox.vizpageai.com/login","token_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/token","userinfo_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/userInfo","revocation_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/revoke","jwks_uri":"https://cognito-idp.us-east-1.amazonaws.com/us-east-1_hT4ArhIzL/.well-known/jwks.json","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"scopes_supported":["openid","email","profile","https://sandbox.vizpageai.com/mcp/read","https://sandbox.vizpageai.com/mcp/write"],"token_endpoint_auth_methods_supported":["none"],"token_endpoint_auth_method":"none","code_challenge_methods_supported":["S256"]}';
+        }
+        location = /.well-known/oauth-authorization-server/ {
+          default_type application/json;
+          add_header Cache-Control "public, max-age=300" always;
+          return 200 '{"issuer":"https://sandbox.vizpageai.com/","authorization_endpoint":"https://sandbox.vizpageai.com/login","token_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/token","userinfo_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/userInfo","revocation_endpoint":"https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/revoke","jwks_uri":"https://cognito-idp.us-east-1.amazonaws.com/us-east-1_hT4ArhIzL/.well-known/jwks.json","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"scopes_supported":["openid","email","profile","https://sandbox.vizpageai.com/mcp/read","https://sandbox.vizpageai.com/mcp/write"],"token_endpoint_auth_methods_supported":["none"],"token_endpoint_auth_method":"none","code_challenge_methods_supported":["S256"]}';
+        }
+        location = /login {
+          add_header Cache-Control "no-store" always;
+          return 302 https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/authorize$is_args$args;
+        }
         location / {
           limit_req zone=per_ip burst=200 nodelay;
           limit_except GET POST PUT PATCH DELETE HEAD OPTIONS { deny all; }
