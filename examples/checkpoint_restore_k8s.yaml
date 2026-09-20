@@ -146,9 +146,9 @@ spec:
         - name: CHECKPOINT_INTERRUPTION_QUEUE_URL
           value: https://sqs.us-east-1.amazonaws.com/045064753427/gvisor-eks-checkpoint-interruptions
         - name: CHECKPOINT_PERIODIC_CPU_SECONDS
-          value: "600"
+          value: "0"
         - name: CHECKPOINT_PERIODIC_GPU_SECONDS
-          value: "900"
+          value: "0"
         # GPU state may include tens of GiB of VRAM. Keep user/periodic saves
         # alive long enough to finish, while bounding a final Spot attempt so
         # there is time to fall back to the latest periodic recovery point.

@@ -121,6 +121,22 @@ newly minted value, so comparing it only made an ordinary re-render between
 checkpoint and restore look like tampering. Checkpoints recorded before this
 exclusion are still accepted whenever their token has not been re-minted.
 
+runsc and `cuda-checkpoint` pause the sandbox while saving it. A request that
+is cancelled part-way never resumes it, and Kubernetes cannot express a paused
+container, so the Pod keeps reporting Ready while every command hangs. A failed
+checkpoint therefore always returns the sandbox to the state its request asked
+for: a stop request completes the stop, which removes the paused container, and
+a leave-running request recreates the Pod. The workspace volume is untouched
+either way. Recovery failures are reported alongside the original error rather
+than replacing it.
+
+A full-GPU sandbox must run on a shape with enough host RAM to hold its dumped
+GPU state. The `gpu_node_instance_types` and `gpu_spot_node_instance_types`
+defaults therefore start at `2xlarge` and exclude every single-GPU `xlarge`
+shape: on `g4dn.xlarge` a 16 GB T4 has only 16 GiB of host RAM to spill into,
+and the checkpoint stalls long enough for the kubelet to cancel it. Keep
+environment overrides in `terraform.tfvars` aligned with those defaults.
+
 Stopping a sandbox before its upload waits for the kubelet to release the
 pod's capacity, not merely for the deletion timestamp: a terminating pod keeps
 its requests charged to the node, and the upload helper is pinned with

@@ -1802,6 +1802,91 @@ class CheckpointControllerTests(unittest.TestCase):
             restored, "v3", supervisor_digest, expected
         ))
 
+    @staticmethod
+    def _failing_controller(spec: dict) -> CheckpointController:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.custom = MagicMock()
+        controller.apps = MagicMock()
+        controller.core = MagicMock()
+        controller.settings = SimpleNamespace(poll_seconds=1)
+        controller._cleanup_restore_reservations = MagicMock()
+        controller._drain_interruption_events = MagicMock()
+        controller._drain_karpenter_disruptions = MagicMock()
+        controller._schedule_periodic_checkpoints = MagicMock()
+        controller._recover_missing_nodes = MagicMock()
+        controller._track_active_nodes = MagicMock()
+        controller._retire_interrupted_nodes = MagicMock()
+        controller._gc_checkpoint_requests = MagicMock()
+        controller._set_status = MagicMock()
+        controller._checkpoint_metadata_for_request = MagicMock(return_value=None)
+        controller._checkpoint = MagicMock(side_effect=RuntimeError("DeadlineExceeded"))
+        controller._stop_sandbox = MagicMock()
+        controller._cold_restart = MagicMock(return_value={})
+        controller.custom.list_cluster_custom_object.return_value = {"items": [{
+            "apiVersion": "sandbox.gvisor.dev/v1alpha1",
+            "kind": "SandboxCheckpoint",
+            "metadata": {"name": "req", "namespace": "tenant-a"},
+            "spec": spec,
+            "status": {"phase": "Pending"},
+        }]}
+        return controller
+
+    def test_failed_user_stop_checkpoint_leaves_the_sandbox_stopped(self) -> None:
+        # A cancelled checkpoint pauses the container; stopping removes it.
+        controller = self._failing_controller(
+            {"sandbox": "demo", "operation": "checkpoint", "stopAfterCheckpoint": True}
+        )
+        controller.reconcile_once()
+
+        controller._stop_sandbox.assert_called_once_with("tenant-a", "demo")
+        controller._cold_restart.assert_not_called()
+        phase, message = controller._set_status.call_args.args[1:3]
+        self.assertEqual(phase, "Failed")
+        self.assertIn("sandbox stopped", message)
+
+    def test_failed_leave_running_checkpoint_unfreezes_the_sandbox(self) -> None:
+        controller = self._failing_controller(
+            {"sandbox": "demo", "operation": "checkpoint", "stopAfterCheckpoint": False}
+        )
+        controller.reconcile_once()
+
+        controller._cold_restart.assert_called_once()
+        phase, message = controller._set_status.call_args.args[1:3]
+        self.assertEqual(phase, "Failed")
+        self.assertIn("sandbox restarted", message)
+
+    def test_recovery_failure_is_reported_and_never_hidden(self) -> None:
+        controller = self._failing_controller(
+            {"sandbox": "demo", "operation": "checkpoint", "stopAfterCheckpoint": False}
+        )
+        controller._cold_restart.side_effect = RuntimeError("no capacity")
+        controller.reconcile_once()
+
+        phase, message = controller._set_status.call_args.args[1:3]
+        self.assertEqual(phase, "Failed")
+        self.assertIn("sandbox recovery failed", message)
+
+    def test_spot_checkpoint_failure_still_cold_restarts(self) -> None:
+        controller = self._failing_controller({
+            "sandbox": "demo", "operation": "checkpoint",
+            "stopAfterCheckpoint": True, "reason": "spot-EC2 Spot Instance Interruption Warning",
+        })
+        controller.reconcile_once()
+
+        controller._cold_restart.assert_called_once()
+        phase, message = controller._set_status.call_args.args[1:3]
+        self.assertEqual(phase, "Completed")
+        self.assertIn("restarted safely", message)
+
+    def test_failed_restore_is_not_treated_as_a_frozen_checkpoint(self) -> None:
+        controller = self._failing_controller({"sandbox": "demo", "operation": "restore"})
+        controller._restore = MagicMock(side_effect=RuntimeError("incompatible"))
+        controller.reconcile_once()
+
+        controller._stop_sandbox.assert_not_called()
+        controller._cold_restart.assert_not_called()
+        self.assertEqual(controller._set_status.call_args.args[1], "Failed")
+
     def test_restore_node_reservation_prevents_karpenter_disruption(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
         controller.settings = SimpleNamespace(

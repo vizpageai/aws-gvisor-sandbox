@@ -395,6 +395,22 @@ class CheckpointController:
                         continue
                     except Exception as restart_exc:
                         exc = RuntimeError(f"checkpoint failed: {exc}; cold restart failed: {restart_exc}")
+                elif request.get("spec", {}).get("operation") == "checkpoint":
+                    # An interrupted checkpoint can leave the sandbox's
+                    # container paused, and nothing resumes it: the Pod still
+                    # reports Ready while every command hangs forever. Put the
+                    # sandbox back into the state the request asked for rather
+                    # than leaving a frozen workload behind.
+                    try:
+                        recovery = self._recover_interrupted_checkpoint(request)
+                    except Exception as recovery_exc:
+                        exc = RuntimeError(f"checkpoint failed: {exc}; sandbox recovery failed: {recovery_exc}")
+                    else:
+                        self._set_status(
+                            request, "Failed", f"{str(exc)[:1900]} (sandbox {recovery})"
+                        )
+                        LOGGER.exception("checkpoint request failed; sandbox %s", recovery)
+                        continue
                 self._set_status(request, "Failed", str(exc)[:2048])
                 LOGGER.exception("checkpoint request failed")
         self._schedule_periodic_checkpoints()
@@ -2165,6 +2181,25 @@ class CheckpointController:
                         raise RuntimeError(f"recovered sandbox pod {pod.metadata.name} cannot start: {detail}")
             time.sleep(2)
         raise TimeoutError(f"sandbox {namespace}/{sandbox} did not become ready after recovery")
+
+    def _recover_interrupted_checkpoint(self, request: dict[str, Any]) -> str:
+        """Return a sandbox whose checkpoint failed to a usable state.
+
+        runsc and cuda-checkpoint pause the sandbox while saving it. A
+        cancelled request never resumes it, and Kubernetes cannot express a
+        paused container, so the Pod keeps reporting Ready. Recreating the Pod
+        is the only unfreeze available; the workspace volume is untouched.
+        """
+
+        namespace = request["metadata"]["namespace"]
+        sandbox = request["spec"]["sandbox"]
+        if request["spec"].get("stopAfterCheckpoint", True):
+            # The caller asked for a stopped sandbox, and stopping removes the
+            # paused container on its own.
+            self._stop_sandbox(namespace, sandbox)
+            return "stopped"
+        self._cold_restart(request, "checkpoint interrupted")
+        return "restarted"
 
     def _cold_restart(self, request: dict[str, Any], checkpoint_error: str) -> dict[str, Any]:
         namespace = request["metadata"]["namespace"]
