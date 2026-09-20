@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import unittest
 from copy import deepcopy
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ from gvisor_sandbox.platform import (
     PROCESS_SUPERVISOR_ANNOTATION,
     PROCESS_SUPERVISOR_DIGEST_ANNOTATION,
     PROCESS_SUPERVISOR_ROOT,
+    PROCESS_SUPERVISOR_SCRIPTS,
     PROCESS_SUPERVISOR_SHA256,
     PROCESS_SUPERVISOR_VERSION,
     PUBLIC_APP_REPLICAS_LABEL,
@@ -40,6 +42,21 @@ from gvisor_sandbox.platform import (
 class PlatformResourceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.platform = SandboxPlatform(namespace="sandboxes")
+
+    def test_published_process_supervisor_versions_are_immutable(self) -> None:
+        self.assertEqual(PROCESS_SUPERVISOR_VERSION, "v3")
+        self.assertEqual(
+            hashlib.sha256(PROCESS_SUPERVISOR_SCRIPTS["v1"].encode()).hexdigest(),
+            "d5dbe31caf7bb703210edacb805276d39b2b8b9bcacdfd329fe24e004ab7bb02",
+        )
+        self.assertEqual(
+            hashlib.sha256(PROCESS_SUPERVISOR_SCRIPTS["v2"].encode()).hexdigest(),
+            "fc118e3400c059539ba73f3409475822ea4ae2023782b836489746bef3476dfa",
+        )
+        self.assertEqual(
+            hashlib.sha256(PROCESS_SUPERVISOR_SCRIPTS["v3"].encode()).hexdigest(),
+            "34def95c204810404ca02f40ed3211a5fa11b3bdd168c28a1df1f72d6492c263",
+        )
 
     def test_every_container_is_guaranteed_qos(self) -> None:
         # Burstable containers get an oom_score_adj derived from the node's
@@ -785,6 +802,37 @@ class PlatformResourceTests(unittest.TestCase):
         )
         sleep.assert_called_once_with(0.02)
 
+    def test_database_proxy_replacement_keeps_rendered_supervisor_identity(self) -> None:
+        deployment = self.platform._deployment("database-agent", SandboxSpec(), replicas=1)
+        deployment.metadata.resource_version = "42"
+        deployment.metadata.annotations[PROCESS_SUPERVISOR_ANNOTATION] = "v2"
+        deployment.metadata.annotations[PROCESS_SUPERVISOR_DIGEST_ANNOTATION] = "f" * 64
+        deployment.spec.template.metadata.annotations[PROCESS_SUPERVISOR_ANNOTATION] = "v2"
+        deployment.spec.template.metadata.annotations[PROCESS_SUPERVISOR_DIGEST_ANNOTATION] = "f" * 64
+        apps = MagicMock()
+        apps.read_namespaced_deployment.return_value = deployment
+        proxy = DatabaseProxy(
+            image="gateway@sha256:test",
+            upstream_host="tenant.gateway.svc.cluster.local",
+            tls_secret_name="gateway-client-tls",
+        )
+
+        with patch.object(self.platform, "_apps_api", return_value=apps):
+            self.platform.configure_database_proxy(
+                "database-agent", proxy, {"PGHOST": "127.0.0.1"}
+            )
+
+        rendered = apps.replace_namespaced_deployment.call_args.args[2]
+        for supervisor_annotations in (
+            rendered.metadata.annotations,
+            rendered.spec.template.metadata.annotations,
+        ):
+            self.assertEqual(supervisor_annotations[PROCESS_SUPERVISOR_ANNOTATION], "v3")
+            self.assertEqual(
+                supervisor_annotations[PROCESS_SUPERVISOR_DIGEST_ANNOTATION],
+                PROCESS_SUPERVISOR_SHA256,
+            )
+
     def test_database_proxy_replacement_restores_public_application_replica_intent(self) -> None:
         deployment = self.platform._deployment(
             "web-app",
@@ -1040,9 +1088,9 @@ class AgentHandleTests(unittest.TestCase):
             patch("gvisor_sandbox.platform.uuid.uuid4", side_effect=ids),
             patch.object(handle, "_exec_in_pod", return_value="partial output"),
             patch.object(handle, "command_result", return_value=None) as result_mock,
+            self.assertRaises(CommandStillRunning) as raised,
         ):
-            with self.assertRaises(CommandStillRunning) as raised:
-                handle.run(["blender", "-b", "scene.blend"], timeout_seconds=300)
+            handle.run(["blender", "-b", "scene.blend"], timeout_seconds=300)
 
         self.assertEqual(raised.exception.request_id, "a" * 32)
         result_mock.assert_called_once_with("a" * 32, timeout_seconds=30)

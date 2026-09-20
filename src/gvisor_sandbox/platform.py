@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import base64
 import builtins
+import contextlib
 import hashlib
 import json
 import logging
@@ -61,7 +62,7 @@ PROCESS_SUPERVISOR_ANNOTATION = "sandbox.platform/process-supervisor"
 PROCESS_SUPERVISOR_DIGEST_ANNOTATION = "sandbox.platform/process-supervisor-sha256"
 # Published supervisor versions are immutable because runsc validates the
 # container command byte-for-byte during checkpoint restore.
-PROCESS_SUPERVISOR_VERSION = "v2"
+PROCESS_SUPERVISOR_VERSION = "v3"
 PROCESS_SUPERVISOR_ROOT = "/tmp/.gvisor-process-supervisor"
 PUBLIC_APP_REPLICAS_LABEL = "gvisor-sandbox/public-app-replicas"
 WARM_POOL_LABEL = "sandbox.platform/warm-pool"
@@ -111,7 +112,7 @@ while :; do
   ) &
 done
 """.strip()
-PROCESS_SUPERVISOR_V2_SCRIPT = f"""
+PROCESS_SUPERVISOR_V3_SCRIPT = f"""
 set -eu
 root={PROCESS_SUPERVISOR_ROOT}
 requests="$root/requests"
@@ -209,9 +210,32 @@ while :; do
   ) &
 done
 """.strip()
+# v2 is immutable checkpoint ABI. v3 adds production-application dependency
+# activation without changing the durable command protocol. Keep these exact
+# removals covered by digest tests so an ordinary application change can never
+# silently rewrite a published checkpoint supervisor again.
+PROCESS_SUPERVISOR_V2_SCRIPT = PROCESS_SUPERVISOR_V3_SCRIPT.replace(
+    """        if [ -f "$workspace/requirements.txt" ] && command -v python >/dev/null 2>&1; then
+          deps="$workspace/.vizpage-deps"
+          rm -rf "$deps"
+          mkdir -p "$deps"
+          python -m pip install --disable-pip-version-check --no-input --no-cache-dir             --target "$deps" -r "$workspace/requirements.txt"
+        fi
+""",
+    "",
+).replace(
+    """          workspace="${SANDBOX_WORKSPACE:-/workspace}"
+          if [ -f "$workspace/.venv/bin/activate" ]; then
+            . "$workspace/.venv/bin/activate"
+          fi
+          export PYTHONPATH="$workspace/.vizpage-deps:$workspace/.venv${PYTHONPATH:+:$PYTHONPATH}"
+""",
+    "",
+)
 PROCESS_SUPERVISOR_SCRIPTS = {
     "v1": PROCESS_SUPERVISOR_V1_SCRIPT,
     "v2": PROCESS_SUPERVISOR_V2_SCRIPT,
+    "v3": PROCESS_SUPERVISOR_V3_SCRIPT,
 }
 PROCESS_SUPERVISOR_SCRIPT = PROCESS_SUPERVISOR_SCRIPTS[PROCESS_SUPERVISOR_VERSION]
 PROCESS_SUPERVISOR_SHA256 = hashlib.sha256(PROCESS_SUPERVISOR_SCRIPT.encode()).hexdigest()
@@ -912,6 +936,11 @@ class SandboxPlatform:
             spec_annotation = rendered_annotations[SPEC_ANNOTATION]
             rendered_annotations.update(deployment.metadata.annotations or {})
             rendered_annotations[SPEC_ANNOTATION] = spec_annotation
+            # The rendered command and its immutable identity are one unit.
+            # Preserve checkpoint-controller metadata, but never overlay an old
+            # supervisor identity onto a newly rendered command.
+            for key in (PROCESS_SUPERVISOR_ANNOTATION, PROCESS_SUPERVISOR_DIGEST_ANNOTATION):
+                rendered_annotations[key] = (rendered.metadata.annotations or {})[key]
             rendered.metadata.annotations = rendered_annotations
 
             # A restore in progress pins the replacement pod to the node where the
@@ -919,7 +948,12 @@ class SandboxPlatform:
             # pod annotation. Database credential reconciliation must preserve both
             # fields or it can roll the sandbox into an ordinary cold pod.
             rendered_template_annotations = dict(rendered.spec.template.metadata.annotations or {})
+            rendered_supervisor_annotations = {
+                key: rendered_template_annotations[key]
+                for key in (PROCESS_SUPERVISOR_ANNOTATION, PROCESS_SUPERVISOR_DIGEST_ANNOTATION)
+            }
             rendered_template_annotations.update(deployment.spec.template.metadata.annotations or {})
+            rendered_template_annotations.update(rendered_supervisor_annotations)
             rendered.spec.template.metadata.annotations = rendered_template_annotations
             rendered.spec.template.spec.node_name = deployment.spec.template.spec.node_name
 
@@ -2075,7 +2109,7 @@ class SandboxHandle:
                 try:
                     result = self.command_result(request_id, timeout_seconds=min(timeout_seconds, 30))
                 except Exception:
-                    raise exec_error
+                    raise exec_error from None
                 if result is None:
                     raise CommandStillRunning(request_id) from exec_error
                 return result
@@ -2096,16 +2130,14 @@ class SandboxHandle:
             return result
         result = CommandResult(output=before.rstrip("\r\n"), exit_code=int(after.strip()))
         if annotations.get(PROCESS_SUPERVISOR_ANNOTATION) in PROCESS_SUPERVISOR_SCRIPTS:
-            try:
+            # Result delivery must not fail merely because best-effort cleanup
+            # lost its short Kubernetes exec connection.
+            with contextlib.suppress(Exception):
                 self._exec_in_pod(
                     pod,
                     ["sh", "-c", f"rm -rf -- {shlex.quote(request)}"],
                     timeout_seconds=min(timeout_seconds, 30),
                 )
-            except Exception:
-                # Result delivery must not fail merely because best-effort
-                # cleanup lost its short Kubernetes exec connection.
-                pass
         return result
 
     def command_result(self, request_id: str, *, timeout_seconds: int = 30) -> CommandResult | None:

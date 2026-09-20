@@ -18,6 +18,7 @@ from typing import Any
 import boto3
 from kubernetes import client, config
 from kubernetes.config.config_exception import ConfigException
+from kubernetes.utils.quantity import parse_quantity
 
 from gvisor_sandbox.platform import PROCESS_SUPERVISOR_SCRIPTS
 
@@ -37,6 +38,9 @@ MIGRATED_WORKSPACE_PV_ANNOTATION = "sandbox.gvisor.dev/migrated-workspace-pv"
 SPOT_TAINT_KEY = "sandbox.gvisor.dev/spot-interruption"
 SPOT_EVENT_TYPE_ANNOTATION = f"{SPOT_TAINT_KEY}-type"
 KARPENTER_DISRUPTION_TAINT_KEY = "karpenter.sh/disrupted"
+CHECKPOINT_RESERVATION_TAINT = "sandbox.gvisor.dev/checkpoint-reservation"
+HELPER_ADMISSION_ATTEMPTS = 3
+HELPER_ADMISSION_RETRY_SECONDS = 5
 TERMINAL_PHASES = {"Completed", "Failed"}
 SPOT_REASONS = {"EC2 Spot Instance Interruption Warning", "EC2 Instance Rebalance Recommendation"}
 LOGGER = logging.getLogger("gvisor-checkpoint-controller")
@@ -309,6 +313,9 @@ class CheckpointController:
                     pass
 
     def run(self) -> None:
+        # This controller is a singleton (Recreate deployment). Recover node
+        # reservations left behind if the previous process died mid-operation.
+        self._cleanup_restore_reservations(all_reservations=True)
         backoff = self.settings.poll_seconds
         while True:
             try:
@@ -322,6 +329,7 @@ class CheckpointController:
             time.sleep(backoff)
 
     def reconcile_once(self) -> None:
+        self._cleanup_restore_reservations()
         self._drain_interruption_events()
         self._drain_karpenter_disruptions()
         requests = self.custom.list_cluster_custom_object(GROUP, VERSION, PLURAL).get("items", [])
@@ -559,7 +567,7 @@ class CheckpointController:
         replacing (consolidation, drift, expiration).
 
         A restored sandbox's Deployment is pinned to its node via a
-        ``spec.nodeName`` patch (see ``_restore``). Karpenter evicts pods on
+        required node affinity (see ``_restore``). Karpenter evicts pods on
         such a node on its own schedule, bypassing PodDisruptionBudgets, but
         never deletes the Node object until it is fully drained. Without this
         step, a pinned Deployment simply recreates its pod on the very same
@@ -1192,11 +1200,28 @@ class CheckpointController:
                     request["metadata"]["uid"],
                 )
                 deployment = self._managed_deployment(namespace, sandbox)
-            patch = {
+            patch: dict[str, Any] = {
                 "spec": {
                     "template": {
                         "metadata": {"annotations": {RESTORE_ANNOTATION: staged["hostPath"]}},
-                        "spec": {"nodeName": staged["nodeName"]},
+                        "spec": {
+                            # A direct nodeName bypasses scheduler admission:
+                            # another pod can consume the staged node and cause
+                            # an unbounded ReplicaSet/OutOfcpu recreation loop.
+                            "nodeName": None,
+                            "affinity": self._restore_node_affinity(
+                                deployment.spec.template.spec, staged["nodeName"]
+                            ),
+                            "tolerations": [
+                                client.ApiClient().sanitize_for_serialization(item)
+                                for item in (getattr(deployment.spec.template.spec, "tolerations", None) or [])
+                                if item.key != CHECKPOINT_RESERVATION_TAINT
+                            ] + [{
+                                "key": CHECKPOINT_RESERVATION_TAINT,
+                                "operator": "Equal", "value": reservation,
+                                "effect": "NoSchedule",
+                            }],
+                        },
                     }
                 }
             }
@@ -1223,6 +1248,12 @@ class CheckpointController:
                     self._managed_deployment(namespace, sandbox)
                 )
             self._set_active_node(namespace, sandbox, staged["nodeName"])
+        except Exception:
+            # A failed runtime restore must not leave a ReplicaSet retrying
+            # the same broken recovery forever. Keep the verified checkpoint
+            # available for an explicit retry with the sandbox stopped.
+            self.apps.patch_namespaced_deployment_scale(sandbox, namespace, {"spec": {"replicas": 0}})
+            raise
         finally:
             if reservation:
                 self._release_restore_node(reservation)
@@ -1250,6 +1281,62 @@ class CheckpointController:
                 "existing-volume-same-az" if workspace else "process-state-only"
             )
         return result
+
+    @staticmethod
+    def _restore_node_affinity(pod_spec: Any, node_name: str) -> dict[str, Any]:
+        """Pin staging to an exact node while retaining scheduler admission."""
+
+        affinity = client.ApiClient().sanitize_for_serialization(
+            getattr(pod_spec, "affinity", None)
+        ) or {}
+        node_affinity = affinity.setdefault("nodeAffinity", {})
+        required = node_affinity.setdefault("requiredDuringSchedulingIgnoredDuringExecution", {})
+        terms = required.setdefault("nodeSelectorTerms", [{}])
+        for term in terms:
+            # Replace the previous restore pin when moving to another node.
+            fields = [
+                item for item in term.get("matchFields", [])
+                if item.get("key") != "metadata.name"
+            ]
+            fields.append({"key": "metadata.name", "operator": "In", "values": [node_name]})
+            term["matchFields"] = fields
+        return affinity
+
+    @staticmethod
+    def _pod_resource_requests(pod_spec: Any) -> dict[str, str]:
+        """Calculate the scheduling footprint, including init sidecars."""
+
+        def requests(container: Any) -> dict[str, Any]:
+            resources = getattr(container, "resources", None)
+            values = dict(getattr(resources, "limits", None) or {})
+            values.update(getattr(resources, "requests", None) or {})
+            return {str(key): parse_quantity(str(value)) for key, value in values.items()}
+
+        def add(target: dict[str, Any], values: dict[str, Any]) -> None:
+            for key, value in values.items():
+                target[key] = target.get(key, 0) + value
+
+        totals: dict[str, Any] = {}
+        for container in getattr(pod_spec, "containers", None) or []:
+            add(totals, requests(container))
+        sidecars: dict[str, Any] = {}
+        init_peak: dict[str, Any] = {}
+        for container in getattr(pod_spec, "init_containers", None) or []:
+            values = requests(container)
+            if getattr(container, "restart_policy", None) == "Always":
+                add(sidecars, values)
+                peak = dict(sidecars)
+            else:
+                peak = dict(sidecars)
+                add(peak, values)
+            for key, value in peak.items():
+                init_peak[key] = max(init_peak.get(key, 0), value)
+        add(totals, sidecars)
+        for key, value in init_peak.items():
+            totals[key] = max(totals.get(key, 0), value)
+        for key, value in (getattr(pod_spec, "overhead", None) or {}).items():
+            totals[key] = totals.get(key, 0) + parse_quantity(str(value))
+        return {key: format(value, "f") for key, value in totals.items()}
 
     def _reserve_restore_node(self, node_name: str) -> str:
         """Keep a staged checkpoint's node alive while its EBS volume is materialized."""
@@ -1286,10 +1373,60 @@ class CheckpointController:
             ),
         )
         self.core.create_namespaced_pod(self.settings.helper_namespace, pod)
+        try:
+            # Keep newly scheduled warm/user pods from taking the capacity
+            # between stopping the source and uploading, or staging and
+            # starting the restored pod. Existing workloads keep running.
+            self._update_reservation_taint(node_name, name, add=True)
+        except Exception:
+            self.core.delete_namespaced_pod(name, self.settings.helper_namespace, grace_period_seconds=0)
+            raise
         return name
+
+    def _update_reservation_taint(self, node_name: str, reservation: str, *, add: bool) -> None:
+        for attempt in range(5):
+            try:
+                node = self.core.read_node(node_name)
+                taints = [
+                    client.ApiClient().sanitize_for_serialization(taint)
+                    for taint in node.spec.taints or []
+                    if not (taint.key == CHECKPOINT_RESERVATION_TAINT and taint.value == reservation)
+                ]
+                if add:
+                    taints.append({"key": CHECKPOINT_RESERVATION_TAINT, "value": reservation, "effect": "NoSchedule"})
+                self.core.patch_node(node_name, {
+                    "metadata": {"resourceVersion": node.metadata.resource_version},
+                    "spec": {"taints": taints},
+                })
+                return
+            except Exception as exc:
+                if getattr(exc, "status", None) == 404 and not add:
+                    return
+                if getattr(exc, "status", None) != 409 or attempt == 4:
+                    raise
+
+    def _cleanup_restore_reservations(self, *, all_reservations: bool = False) -> None:
+        pods = self.core.list_namespaced_pod(
+            self.settings.helper_namespace, label_selector="app=gvisor-checkpoint-reservation"
+        ).items
+        live = {
+            pod.metadata.name for pod in pods
+            if not all_reservations and pod.metadata.deletion_timestamp is None
+            and pod.status.phase not in {"Succeeded", "Failed"}
+        }
+        for node in self.core.list_node().items:
+            for taint in node.spec.taints or []:
+                if taint.key == CHECKPOINT_RESERVATION_TAINT and taint.value not in live:
+                    self._update_reservation_taint(node.metadata.name, taint.value, add=False)
+        for pod in pods:
+            if pod.metadata.name not in live:
+                self._release_restore_node(pod.metadata.name)
 
     def _release_restore_node(self, reservation: str) -> None:
         try:
+            pod = self.core.read_namespaced_pod(reservation, self.settings.helper_namespace)
+            if pod.spec.node_name:
+                self._update_reservation_taint(pod.spec.node_name, reservation, add=False)
             self.core.delete_namespaced_pod(
                 reservation,
                 self.settings.helper_namespace,
@@ -1472,6 +1609,24 @@ class CheckpointController:
         # burst while hashing/compressing the archive.
         helper_requests: dict[str, str] = {"cpu": "10m", "memory": "256Mi"}
         helper_limits: dict[str, str] = {"cpu": "1", "memory": "2Gi"}
+        if operation == "download" and deployment is not None:
+            # Select a node able to host the whole restored pod, not merely
+            # the downloader. Include the small node-liveness reservation
+            # that remains present until the restored pod is Ready.
+            footprint = self._pod_resource_requests(deployment.spec.template.spec)
+            for resource in footprint.keys() | helper_requests.keys():
+                quantity = max(
+                    parse_quantity(footprint.get(resource, "0")),
+                    parse_quantity(helper_requests.get(resource, "0")),
+                )
+                if resource == "cpu":
+                    quantity += parse_quantity("10m")
+                elif resource == "memory":
+                    quantity += parse_quantity("32Mi")
+                helper_requests[resource] = format(quantity, "f")
+                helper_limits[resource] = format(max(
+                    quantity, parse_quantity(helper_limits.get(resource, "0"))
+                ), "f")
         if gpu and operation == "download":
             # Requiring the device resource gates staging on a fully initialized
             # GPU Operator/device-plugin stack and avoids selecting a GPU node
@@ -1522,33 +1677,51 @@ class CheckpointController:
                 volumes=volumes,
             ),
         )
-        self.core.create_namespaced_pod(self.settings.helper_namespace, pod)
-        try:
-            completed = self._wait_helper(helper_name, timeout or 900)
+        # A node-pinned helper bypasses the scheduler, so a node that is briefly
+        # full rejects it at kubelet admission (``OutOfmemory``/``OutOfcpu``)
+        # with no retry of its own. The reservation taint blocks new placements;
+        # a short retry covers capacity a terminating pod has yet to return.
+        attempts = HELPER_ADMISSION_ATTEMPTS if node_name else 1
+        for attempt in range(attempts):
+            attempt_name = helper_name if attempt == 0 else f"{helper_name}-r{attempt}"
+            pod.metadata.name = attempt_name
+            self.core.create_namespaced_pod(self.settings.helper_namespace, pod)
             try:
-                logs = self.core.read_namespaced_pod_log(
-                    helper_name,
-                    self.settings.helper_namespace,
-                    container="helper",
-                )
-            except Exception:
-                if completed.status.phase == "Succeeded":
-                    raise
-                # A pod can fail admission or scheduling before Kubernetes
-                # creates its container, in which case the log endpoint
-                # returns 400 and would otherwise hide the useful pod reason.
-                reason = getattr(completed.status, "reason", None) or "Unknown"
-                message = getattr(completed.status, "message", None) or "no container logs available"
-                logs = f"{reason}: {message}"
-            if completed.status.phase != "Succeeded":
-                raise RuntimeError(f"checkpoint helper failed: {logs[-1500:]}")
-            result = _parse_helper_result(logs)
-            result["nodeName"] = completed.spec.node_name
-            if operation == "download" and runtime_release:
-                self._verify_runtime_release(result, runtime_release, completed.spec.node_name)
-            return result
-        finally:
-            self.core.delete_namespaced_pod(helper_name, self.settings.helper_namespace, grace_period_seconds=0)
+                completed = self._wait_helper(attempt_name, timeout or 900)
+                try:
+                    logs = self.core.read_namespaced_pod_log(
+                        attempt_name,
+                        self.settings.helper_namespace,
+                        container="helper",
+                    )
+                except Exception:
+                    if completed.status.phase == "Succeeded":
+                        raise
+                    # A pod can fail admission or scheduling before Kubernetes
+                    # creates its container, in which case the log endpoint
+                    # returns 400 and would otherwise hide the useful pod reason.
+                    reason = getattr(completed.status, "reason", None) or "Unknown"
+                    message = getattr(completed.status, "message", None) or "no container logs available"
+                    logs = f"{reason}: {message}"
+                if completed.status.phase != "Succeeded":
+                    rejected = str(getattr(completed.status, "reason", "") or "").startswith("OutOf")
+                    if rejected and attempt + 1 < attempts:
+                        LOGGER.warning(
+                            "checkpoint helper %s rejected at admission: %s",
+                            attempt_name,
+                            logs[-200:],
+                        )
+                        time.sleep(HELPER_ADMISSION_RETRY_SECONDS)
+                        continue
+                    raise RuntimeError(f"checkpoint helper failed: {logs[-1500:]}")
+                result = _parse_helper_result(logs)
+                result["nodeName"] = completed.spec.node_name
+                if operation == "download" and runtime_release:
+                    self._verify_runtime_release(result, runtime_release, completed.spec.node_name)
+                return result
+            finally:
+                self.core.delete_namespaced_pod(attempt_name, self.settings.helper_namespace, grace_period_seconds=0)
+        raise RuntimeError("checkpoint helper failed: node admission rejected every attempt")
 
     def _workspace_zone(self, deployment, namespace: str) -> str | None:
         for volume in deployment.spec.template.spec.volumes or []:
@@ -1942,7 +2115,11 @@ class CheckpointController:
                         return pod
                     continue
                 if pod.status.phase == "Failed":
-                    raise RuntimeError(f"restored sandbox pod {pod.metadata.name} failed")
+                    reason = getattr(pod.status, "reason", None) or "Unknown"
+                    message = getattr(pod.status, "message", None) or ""
+                    raise RuntimeError(
+                        f"restored sandbox pod {pod.metadata.name} failed: {reason}: {message[:2048]}"
+                    )
                 for container_status in pod.status.container_statuses or []:
                     waiting = container_status.state.waiting if container_status.state else None
                     if waiting and waiting.reason in {
@@ -1971,7 +2148,7 @@ class CheckpointController:
                 "spec": {
                     "template": {
                         "metadata": {"annotations": {RESTORE_ANNOTATION: None}},
-                        "spec": {"nodeName": None},
+                        "spec": {"nodeName": None, "affinity": None},
                     }
                 }
             },
@@ -2021,12 +2198,38 @@ class CheckpointController:
                 result[key] = value
         return result
 
-    def _wait_pod_gone(self, namespace: str, sandbox: str, timeout: int = 120) -> None:
+    @staticmethod
+    def _pod_capacity_released(pod: Any) -> bool:
+        """True once the kubelet stops charging a pod's requests to its node."""
+
+        status = getattr(pod, "status", None)
+        if status is None:
+            return False
+        if status.phase in {"Succeeded", "Failed"}:
+            return True
+        if pod.metadata.deletion_timestamp is None:
+            return False
+        statuses = list(status.container_statuses or []) + list(
+            status.init_container_statuses or []
+        )
+        if not statuses:
+            return False
+        return all(
+            item.state is not None and item.state.terminated is not None
+            for item in statuses
+        )
+
+    def _wait_pod_gone(self, namespace: str, sandbox: str, timeout: int = 180) -> None:
+        # A deletion timestamp only marks the *start* of termination. The
+        # kubelet keeps reserving the pod's requests until its containers have
+        # actually stopped, and the upload helper is pinned with ``nodeName``,
+        # so returning early loses kubelet admission (``OutOfmemory``) with no
+        # scheduler retry. Wait for the capacity itself to come back.
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self._heartbeat()
             pods = self.core.list_namespaced_pod(namespace, label_selector=f"sandbox.platform/name={sandbox}").items
-            if not [pod for pod in pods if pod.metadata.deletion_timestamp is None]:
+            if not [pod for pod in pods if not self._pod_capacity_released(pod)]:
                 return
             time.sleep(1)
         raise TimeoutError("sandbox pod did not stop before checkpoint upload")
@@ -2124,7 +2327,7 @@ class CheckpointController:
         self.apps.patch_namespaced_deployment(
             deployment.metadata.name,
             deployment.metadata.namespace,
-            {"spec": {"template": {"spec": {"nodeName": None}}}},
+            {"spec": {"template": {"spec": {"nodeName": None, "affinity": None}}}},
         )
         self.apps.patch_namespaced_deployment_scale(
             deployment.metadata.name,

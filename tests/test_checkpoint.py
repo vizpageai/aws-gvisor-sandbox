@@ -10,8 +10,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from kubernetes import client
+
 from gvisor_checkpoint import helper
 from gvisor_checkpoint.controller import (
+    CHECKPOINT_RESERVATION_TAINT,
     LATEST_PREFIX,
     RECOVERY_REQUEST_ANNOTATION,
     CheckpointController,
@@ -985,7 +988,7 @@ class CheckpointControllerTests(unittest.TestCase):
         # Guard still holds: no second recovery request is created.
         controller.custom.create_namespaced_custom_object.assert_not_called()
         controller.apps.patch_namespaced_deployment.assert_called_once_with(
-            "demo", "tenant-a", {"spec": {"template": {"spec": {"nodeName": None}}}}
+            "demo", "tenant-a", {"spec": {"template": {"spec": {"nodeName": None, "affinity": None}}}}
         )
         controller.apps.patch_namespaced_deployment_scale.assert_called_once_with(
             "demo", "tenant-a", {"spec": {"replicas": 0}}
@@ -1063,7 +1066,7 @@ class CheckpointControllerTests(unittest.TestCase):
             deployment.spec.template.spec, annotations
         )
 
-        self.assertEqual(version, "v2")
+        self.assertEqual(version, "v3")
 
     def test_restore_rejects_legacy_checkpoint_before_s3_or_helper(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
@@ -1274,7 +1277,14 @@ class CheckpointControllerTests(unittest.TestCase):
                 template=SimpleNamespace(
                     spec=SimpleNamespace(
                         node_selector={"sandbox.gvisor.dev/profile": "cpu"},
-                        containers=[SimpleNamespace(resources=None)],
+                        containers=[
+                            SimpleNamespace(resources=client.V1ResourceRequirements(
+                                requests={"cpu": "500m", "memory": "512Mi", "ephemeral-storage": "2Gi"},
+                            )),
+                            SimpleNamespace(resources=client.V1ResourceRequirements(
+                                requests={"cpu": "250m", "memory": "128Mi"},
+                            )),
+                        ],
                     )
                 )
             )
@@ -1295,7 +1305,9 @@ class CheckpointControllerTests(unittest.TestCase):
         )
 
         helper = controller.core.create_namespaced_pod.call_args.args[1]
-        self.assertEqual(helper.spec.containers[0].resources.requests["cpu"], "10m")
+        self.assertEqual(helper.spec.containers[0].resources.requests["cpu"], "0.760")
+        self.assertEqual(helper.spec.containers[0].resources.requests["memory"], str(672 * 1024**2))
+        self.assertEqual(helper.spec.containers[0].resources.requests["ephemeral-storage"], str(2 * 1024**3))
         self.assertEqual(helper.spec.containers[0].resources.limits["cpu"], "1")
         requirement = (
             helper.spec.affinity.node_affinity.required_during_scheduling_ignored_during_execution
@@ -1384,7 +1396,7 @@ class CheckpointControllerTests(unittest.TestCase):
             "container is not available"
         )
 
-        with self.assertRaisesRegex(
+        with patch("gvisor_checkpoint.controller.time.sleep"), self.assertRaisesRegex(
             RuntimeError,
             "checkpoint helper failed: OutOfcpu: node did not have enough CPU",
         ):
@@ -1397,7 +1409,9 @@ class CheckpointControllerTests(unittest.TestCase):
                 key="checkpoints/demo.tar",
             )
 
-        controller.core.delete_namespaced_pod.assert_called_once()
+        # A node-pinned helper retries kubelet admission rejection; every
+        # attempt still removes its own pod.
+        self.assertEqual(controller.core.delete_namespaced_pod.call_count, 3)
 
     def test_restore_allows_karpenter_spot_with_on_demand_fallback(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
@@ -1576,6 +1590,140 @@ class CheckpointControllerTests(unittest.TestCase):
 
         controller._reserve_restore_node.assert_called_once_with("node-a")
         controller._release_restore_node.assert_called_once_with("reservation-1")
+        restore_spec = controller.apps.patch_namespaced_deployment.call_args.args[2]["spec"]["template"]["spec"]
+        self.assertIsNone(restore_spec["nodeName"])
+        terms = restore_spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+        self.assertEqual(terms[0]["matchFields"][0]["values"], ["node-a"])
+        controller.apps.patch_namespaced_deployment_scale.assert_called_once_with(
+            "demo", "tenant-a", {"spec": {"replicas": 0}}
+        )
+
+    def test_wait_pod_gone_waits_for_kubelet_to_release_the_capacity(self) -> None:
+        # A deletionTimestamp alone does not free the node: the upload helper is
+        # pinned with nodeName and loses kubelet admission if we return early.
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.core = MagicMock()
+        controller._heartbeat = MagicMock()
+        terminating = client.V1Pod(
+            metadata=client.V1ObjectMeta(name="demo-1", deletion_timestamp="2026-09-20T14:00:00Z"),
+            status=client.V1PodStatus(
+                phase="Running",
+                container_statuses=[client.V1ContainerStatus(
+                    name="sandbox", image="x", image_id="", ready=False, restart_count=0,
+                    state=client.V1ContainerState(running=client.V1ContainerStateRunning()),
+                )],
+            ),
+        )
+        released = client.V1Pod(
+            metadata=client.V1ObjectMeta(name="demo-1", deletion_timestamp="2026-09-20T14:00:00Z"),
+            status=client.V1PodStatus(
+                phase="Running",
+                container_statuses=[client.V1ContainerStatus(
+                    name="sandbox", image="x", image_id="", ready=False, restart_count=0,
+                    state=client.V1ContainerState(terminated=client.V1ContainerStateTerminated(exit_code=0)),
+                )],
+            ),
+        )
+        controller.core.list_namespaced_pod.side_effect = [
+            SimpleNamespace(items=[terminating]),
+            SimpleNamespace(items=[released]),
+        ]
+        with patch("gvisor_checkpoint.controller.time.sleep"):
+            controller._wait_pod_gone("tenant-a", "demo", timeout=30)
+
+        self.assertEqual(controller.core.list_namespaced_pod.call_count, 2)
+
+    def test_wait_pod_gone_times_out_while_containers_still_run(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.core = MagicMock()
+        controller._heartbeat = MagicMock()
+        controller.core.list_namespaced_pod.return_value = SimpleNamespace(items=[client.V1Pod(
+            metadata=client.V1ObjectMeta(name="demo-1", deletion_timestamp="2026-09-20T14:00:00Z"),
+            status=client.V1PodStatus(
+                phase="Running",
+                container_statuses=[client.V1ContainerStatus(
+                    name="sandbox", image="x", image_id="", ready=True, restart_count=0,
+                    state=client.V1ContainerState(running=client.V1ContainerStateRunning()),
+                )],
+            ),
+        )])
+        with patch("gvisor_checkpoint.controller.time.sleep"), self.assertRaises(TimeoutError):
+            controller._wait_pod_gone("tenant-a", "demo", timeout=0)
+
+    def test_pinned_helper_retries_kubelet_admission_rejection(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.core = MagicMock()
+        controller.settings = SimpleNamespace(
+            helper_namespace="helpers",
+            service_account="sa",
+            image="helper:latest",
+            bucket="bucket",
+            max_bytes=1,
+            helper_progress_grace_seconds=1,
+        )
+        controller._heartbeat = MagicMock()
+        rejected = SimpleNamespace(
+            status=SimpleNamespace(phase="Failed", reason="OutOfmemory", message="not enough memory"),
+            spec=SimpleNamespace(node_name="node-a"),
+        )
+        succeeded = SimpleNamespace(
+            status=SimpleNamespace(phase="Succeeded", reason=None, message=None),
+            spec=SimpleNamespace(node_name="node-a"),
+        )
+        controller._wait_helper = MagicMock(side_effect=[rejected, succeeded])
+        controller.core.read_namespaced_pod_log.side_effect = [
+            Exception("no container logs"),
+            json.dumps({"sha256": "a" * 64, "sizeBytes": 1}),
+        ]
+        with patch("gvisor_checkpoint.controller.time.sleep"):
+            result = controller._run_helper("upload", "node-a", "tenant-a", "demo", pod_name="demo-1", key="k")
+
+        self.assertEqual(result["nodeName"], "node-a")
+        self.assertEqual(controller.core.create_namespaced_pod.call_count, 2)
+        # Each attempt uses its own pod name and every one of them is removed,
+        # including the pod the kubelet rejected.
+        deleted = [call.args[0] for call in controller.core.delete_namespaced_pod.call_args_list]
+        self.assertEqual(len(deleted), 2)
+        self.assertEqual(len(set(deleted)), 2)
+        self.assertTrue(deleted[1].startswith(deleted[0]))
+
+    def test_unpinned_helper_does_not_retry_scheduler_failures(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.core = MagicMock()
+        controller.settings = SimpleNamespace(
+            helper_namespace="helpers",
+            service_account="sa",
+            image="helper:latest",
+            bucket="bucket",
+            max_bytes=1,
+            helper_progress_grace_seconds=1,
+        )
+        controller._heartbeat = MagicMock()
+        controller._wait_helper = MagicMock(return_value=SimpleNamespace(
+            status=SimpleNamespace(phase="Failed", reason="OutOfcpu", message="nope"),
+            spec=SimpleNamespace(node_name="node-a"),
+        ))
+        controller.core.read_namespaced_pod_log.side_effect = Exception("no container logs")
+        with patch("gvisor_checkpoint.controller.time.sleep"), self.assertRaises(RuntimeError):
+            controller._run_helper(
+                "download",
+                None,
+                "tenant-a",
+                "demo",
+                key="k",
+                sha256="b" * 64,
+                runtime_release="20260817.0-restore-f2af95e72fd2",
+                deployment=client.V1Deployment(spec=client.V1DeploymentSpec(
+                    selector=client.V1LabelSelector(),
+                    template=client.V1PodTemplateSpec(spec=client.V1PodSpec(containers=[
+                        client.V1Container(name="sandbox", resources=client.V1ResourceRequirements(
+                            requests={"cpu": "500m", "memory": "512Mi"},
+                        )),
+                    ])),
+                )),
+            )
+
+        self.assertEqual(controller.core.create_namespaced_pod.call_count, 1)
 
     def test_restore_node_reservation_prevents_karpenter_disruption(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
@@ -1594,6 +1742,86 @@ class CheckpointControllerTests(unittest.TestCase):
             reservation.metadata.annotations["karpenter.sh/do-not-disrupt"], "true"
         )
         self.assertFalse(reservation.spec.automount_service_account_token)
+        taints = controller.core.patch_node.call_args.args[1]["spec"]["taints"]
+        self.assertEqual(taints[-1], {"key": CHECKPOINT_RESERVATION_TAINT, "value": name, "effect": "NoSchedule"})
+
+    def test_reservation_taint_preserves_other_taints_and_retries_conflicts(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.core = MagicMock()
+        node = client.V1Node(
+            metadata=client.V1ObjectMeta(name="node-a", resource_version="123"),
+            spec=client.V1NodeSpec(taints=[
+                client.V1Taint(key="nvidia.com/gpu", effect="NoSchedule", value="true"),
+                client.V1Taint(key=CHECKPOINT_RESERVATION_TAINT, effect="NoSchedule", value="reservation-a"),
+            ]),
+        )
+        controller.core.read_node.return_value = node
+        controller.core.patch_node.side_effect = [client.ApiException(status=409), None]
+        controller._update_reservation_taint("node-a", "reservation-a", add=False)
+        self.assertEqual(controller.core.patch_node.call_count, 2)
+        body = controller.core.patch_node.call_args.args[1]
+        self.assertEqual(body["metadata"]["resourceVersion"], "123")
+        self.assertEqual(body["spec"]["taints"], [{"key": "nvidia.com/gpu", "effect": "NoSchedule", "value": "true"}])
+
+    def test_controller_restart_cleans_abandoned_capacity_reservations(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(helper_namespace="helpers")
+        controller.core = MagicMock()
+        controller.core.list_namespaced_pod.return_value.items = [client.V1Pod(
+            metadata=client.V1ObjectMeta(name="reservation-a"),
+            spec=client.V1PodSpec(containers=[], node_name="node-a"),
+            status=client.V1PodStatus(phase="Running"),
+        )]
+        controller.core.list_node.return_value.items = [client.V1Node(
+            metadata=client.V1ObjectMeta(name="node-a"),
+            spec=client.V1NodeSpec(taints=[client.V1Taint(key=CHECKPOINT_RESERVATION_TAINT, value="reservation-a", effect="NoSchedule")]),
+        )]
+        controller._update_reservation_taint = MagicMock()
+        controller._release_restore_node = MagicMock()
+        controller._cleanup_restore_reservations(all_reservations=True)
+        controller._update_reservation_taint.assert_called_once_with("node-a", "reservation-a", add=False)
+        controller._release_restore_node.assert_called_once_with("reservation-a")
+
+    def test_restore_pin_replaces_old_node_and_preserves_scheduling_constraints(self) -> None:
+        pod_spec = client.V1PodSpec(containers=[], affinity=client.V1Affinity(
+            node_affinity=client.V1NodeAffinity(
+                required_during_scheduling_ignored_during_execution=client.V1NodeSelector(
+                    node_selector_terms=[client.V1NodeSelectorTerm(
+                        match_expressions=[client.V1NodeSelectorRequirement(
+                            key="accelerator", operator="In", values=["nvidia-l4"]
+                        )],
+                        match_fields=[client.V1NodeSelectorRequirement(
+                            key="metadata.name", operator="In", values=["old-node"]
+                        )],
+                    )],
+                ),
+            ),
+        ))
+        affinity = CheckpointController._restore_node_affinity(pod_spec, "new-node")
+        term = affinity["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]
+        self.assertEqual(term["matchFields"], [{"key": "metadata.name", "operator": "In", "values": ["new-node"]}])
+        self.assertEqual(term["matchExpressions"][0]["values"], ["nvidia-l4"])
+        self.assertEqual(pod_spec.affinity.node_affinity.required_during_scheduling_ignored_during_execution.node_selector_terms[0].match_fields[0].values, ["old-node"])
+
+    def test_restore_footprint_accounts_for_init_sidecars_overhead_and_gpus(self) -> None:
+        pod_spec = client.V1PodSpec(
+            containers=[client.V1Container(name="sandbox", resources=client.V1ResourceRequirements(
+                requests={"cpu": "2", "memory": "4Gi"}, limits={"nvidia.com/gpu": "1"},
+            ))],
+            init_containers=[
+                client.V1Container(name="proxy", restart_policy="Always", resources=client.V1ResourceRequirements(
+                    requests={"cpu": "100m", "memory": "64Mi"},
+                )),
+                client.V1Container(name="setup", resources=client.V1ResourceRequirements(
+                    requests={"cpu": "4", "memory": "1Gi"},
+                )),
+            ],
+            overhead={"cpu": "50m", "memory": "128Mi"},
+        )
+        requests = CheckpointController._pod_resource_requests(pod_spec)
+        self.assertEqual(requests["cpu"], "4.150")
+        self.assertEqual(requests["memory"], str(4 * 1024**3 + 192 * 1024**2))
+        self.assertEqual(requests["nvidia.com/gpu"], "1")
 
     def test_workspace_migration_restores_snapshot_in_destination_zone(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)

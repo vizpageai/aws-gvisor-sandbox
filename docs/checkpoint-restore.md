@@ -93,6 +93,31 @@ was introduced are rejected early. Automatic Spot recovery then uses its
 EBS-preserving cold-restart fallback instead of repeatedly staging an artifact
 that runsc cannot restore.
 
+New sandboxes use supervisor `v3`; the exact published `v1` and `v2` scripts
+remain available for compatible recovery points. Roll out the controller first,
+then the MCP app, with both helper-image settings pinned to the same image
+digest. Re-rendering a database proxy must retain the newly rendered supervisor
+version and digest, rather than overlaying annotations from the previous pod.
+
+Restore staging requests the full sandbox resource footprint, including
+sidecars, init containers, GPU resources, and runtime overhead. The restored
+pod uses required node affinity so Kubernetes still checks resources and
+taints before admitting it. A temporary, operation-specific `NoSchedule` taint
+protects the source upload and destination handoff from competing warm-pool
+placements; only the matching restored sandbox tolerates it. The singleton
+controller removes reservations after each operation and recovers abandoned
+reservations on restart. Run this controller as one replica with `Recreate`
+strategy until leader election is implemented. Failed restores scale the
+sandbox back to zero and retain its verified checkpoint for retry.
+
+Stopping a sandbox before its upload waits for the kubelet to release the
+pod's capacity, not merely for the deletion timestamp: a terminating pod keeps
+its requests charged to the node, and the upload helper is pinned with
+`nodeName`, so it is admitted by the kubelet rather than the scheduler and has
+no placement retry of its own. Pinned helpers additionally retry a small number
+of times when the kubelet answers `OutOfmemory` or `OutOfcpu`, which covers
+capacity that is still being returned.
+
 Checkpoint-enabled node bootstrap installs the complete checksum-pinned CRIU
 3.16.1 dependency bundle from private S3, without waiting for APT mirrors. It
 forwards only the portable CPU feature annotation plus
