@@ -110,6 +110,17 @@ reservations on restart. Run this controller as one replica with `Recreate`
 strategy until leader election is implemented. Failed restores scale the
 sandbox back to zero and retain its verified checkpoint for retry.
 
+A restore compares the sandbox's current pod specification against a digest
+recorded with the checkpoint, and refuses a changed specification rather than
+restoring a process into an incompatible container. Container environment
+values that the application re-mints on every render, such as the short-lived
+`SANDBOX_STORAGE_TOKEN`, are excluded from that comparison: the digest records
+whether the variable is present, not which token it carries. A restored process
+keeps the environment captured in its checkpointed memory and never observes a
+newly minted value, so comparing it only made an ordinary re-render between
+checkpoint and restore look like tampering. Checkpoints recorded before this
+exclusion are still accepted whenever their token has not been re-minted.
+
 Stopping a sandbox before its upload waits for the kubelet to release the
 pod's capacity, not merely for the deletion timestamp: a terminating pod keeps
 its requests charged to the node, and the upload helper is pinned with

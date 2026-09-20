@@ -69,6 +69,14 @@ CONTAINER_COMPATIBILITY_FIELDS = (
     "tty",
     "lifecycle",
 )
+# The application re-mints these container environment values on every render
+# (short-lived bearer tokens). A restored process never observes the new value:
+# it keeps the environment captured in its checkpointed memory. Comparing them
+# byte-for-byte fails every restore that follows an ordinary re-render, so the
+# digest covers whether the variable is present, not which token it carries.
+VOLATILE_ENV_NAMES = frozenset({"SANDBOX_STORAGE_TOKEN"})
+VOLATILE_ENV_PLACEHOLDER = "<checkpoint-volatile-value>"
+
 POD_COMPATIBILITY_FIELDS = (
     "runtime_class_name",
     "host_network",
@@ -178,13 +186,25 @@ class ControllerConfig:
 
 class CheckpointController:
     @staticmethod
-    def _checkpoint_spec_digest(pod_spec: Any) -> str:
+    def _checkpoint_spec_digest(pod_spec: Any, *, mask_volatile: bool = True) -> str:
         """Return a stable digest of restore-sensitive pod/container fields."""
 
         api = client.ApiClient()
 
         def serialized(value: Any) -> Any:
             return api.sanitize_for_serialization(value)
+
+        def masked(field: str, value: Any) -> Any:
+            if field != "env" or not mask_volatile or not isinstance(value, list):
+                return value
+            return [
+                {**entry, "value": VOLATILE_ENV_PLACEHOLDER}
+                if isinstance(entry, dict)
+                and entry.get("name") in VOLATILE_ENV_NAMES
+                and "value" in entry
+                else entry
+                for entry in value
+            ]
 
         payload = {
             field: serialized(getattr(pod_spec, field, None))
@@ -197,7 +217,7 @@ class CheckpointController:
             containers = getattr(pod_spec, field, None) or []
             payload[field] = [
                 {
-                    item: serialized(getattr(container, item, None))
+                    item: masked(item, serialized(getattr(container, item, None)))
                     for item in CONTAINER_COMPATIBILITY_FIELDS
                 }
                 for container in containers
@@ -234,6 +254,18 @@ class CheckpointController:
         raise RuntimeError("sandbox uses an unknown process-supervisor implementation")
 
     @classmethod
+    def _spec_digest_matches(cls, pod_spec: Any, expected: str) -> bool:
+        """Accept a checkpoint whose digest predates volatile-value masking."""
+
+        if not expected:
+            return False
+        if cls._checkpoint_spec_digest(pod_spec) == expected:
+            return True
+        # Checkpoints written before masking recorded the literal token. They
+        # still restore whenever that token has not been re-minted since.
+        return cls._checkpoint_spec_digest(pod_spec, mask_volatile=False) == expected
+
+    @classmethod
     def _compatible_supervisor_script(
         cls,
         pod_spec: Any,
@@ -243,7 +275,6 @@ class CheckpointController:
     ) -> str | None:
         """Return an older immutable script when it alone restores compatibility."""
 
-        current_spec_digest = cls._checkpoint_spec_digest(pod_spec)
         current_container = next(
             (container for container in (pod_spec.containers or []) if container.name == "sandbox"),
             None,
@@ -255,7 +286,7 @@ class CheckpointController:
             else ""
         )
         if (
-            current_spec_digest == expected_spec_digest
+            cls._spec_digest_matches(pod_spec, expected_spec_digest)
             and current_supervisor_digest == expected_supervisor_digest
         ):
             return None
@@ -280,7 +311,7 @@ class CheckpointController:
         if sandbox is None:
             raise RuntimeError("sandbox container is missing from restore template")
         sandbox.command = ["sh", "-c", script]
-        if cls._checkpoint_spec_digest(candidate) != expected_spec_digest:
+        if not cls._spec_digest_matches(candidate, expected_spec_digest):
             raise RuntimeError(
                 "sandbox pod specification changed after checkpoint; create a fresh checkpoint"
             )

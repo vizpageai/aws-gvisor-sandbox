@@ -1725,6 +1725,83 @@ class CheckpointControllerTests(unittest.TestCase):
 
         self.assertEqual(controller.core.create_namespaced_pod.call_count, 1)
 
+    @staticmethod
+    def _sandbox_spec_with_token(token: str) -> client.V1PodSpec:
+        return client.V1PodSpec(
+            service_account_name="sandbox",
+            containers=[client.V1Container(
+                name="sandbox",
+                image="python@sha256:" + "d" * 64,
+                command=["sh", "-c", "supervisor"],
+                env=[
+                    client.V1EnvVar(name="SANDBOX_WORKSPACE", value="/workspace"),
+                    client.V1EnvVar(name="SANDBOX_STORAGE_TOKEN", value=token),
+                ],
+            )],
+        )
+
+    def test_rotated_storage_token_does_not_invalidate_the_checkpoint_digest(self) -> None:
+        # The app re-mints SANDBOX_STORAGE_TOKEN on every render. A restored
+        # process keeps the environment in its checkpointed memory, so the new
+        # token must not make its own checkpoint unrestorable.
+        before = self._sandbox_spec_with_token("jwt-minted-at-checkpoint")
+        after = self._sandbox_spec_with_token("jwt-re-minted-before-restore")
+
+        self.assertEqual(
+            CheckpointController._checkpoint_spec_digest(before),
+            CheckpointController._checkpoint_spec_digest(after),
+        )
+        self.assertNotEqual(
+            CheckpointController._checkpoint_spec_digest(before, mask_volatile=False),
+            CheckpointController._checkpoint_spec_digest(after, mask_volatile=False),
+        )
+
+    def test_other_environment_changes_still_block_restore(self) -> None:
+        before = self._sandbox_spec_with_token("token")
+        after = self._sandbox_spec_with_token("token")
+        after.containers[0].env[0].value = "/different-workspace"
+
+        self.assertNotEqual(
+            CheckpointController._checkpoint_spec_digest(before),
+            CheckpointController._checkpoint_spec_digest(after),
+        )
+
+    def test_removing_the_volatile_variable_still_blocks_restore(self) -> None:
+        before = self._sandbox_spec_with_token("token")
+        after = self._sandbox_spec_with_token("token")
+        after.containers[0].env = [after.containers[0].env[0]]
+
+        self.assertNotEqual(
+            CheckpointController._checkpoint_spec_digest(before),
+            CheckpointController._checkpoint_spec_digest(after),
+        )
+
+    def test_legacy_checkpoint_digest_is_still_accepted(self) -> None:
+        # A checkpoint recorded before masking stores the literal token.
+        spec = self._sandbox_spec_with_token("token")
+        legacy = CheckpointController._checkpoint_spec_digest(spec, mask_volatile=False)
+
+        self.assertTrue(CheckpointController._spec_digest_matches(spec, legacy))
+        self.assertTrue(CheckpointController._spec_digest_matches(
+            spec, CheckpointController._checkpoint_spec_digest(spec)
+        ))
+        self.assertFalse(CheckpointController._spec_digest_matches(spec, ""))
+        self.assertFalse(CheckpointController._spec_digest_matches(spec, "f" * 64))
+
+    def test_restore_accepts_a_template_whose_storage_token_was_re_minted(self) -> None:
+        script = PROCESS_SUPERVISOR_SCRIPTS["v3"]
+        supervisor_digest = hashlib.sha256(script.encode()).hexdigest()
+        checkpointed = self._sandbox_spec_with_token("token-at-checkpoint")
+        checkpointed.containers[0].command = ["sh", "-c", script]
+        expected = CheckpointController._checkpoint_spec_digest(checkpointed)
+
+        restored = self._sandbox_spec_with_token("token-re-minted-at-start")
+        restored.containers[0].command = ["sh", "-c", script]
+
+        self.assertIsNone(CheckpointController._compatible_supervisor_script(
+            restored, "v3", supervisor_digest, expected
+        ))
+
     def test_restore_node_reservation_prevents_karpenter_disruption(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
         controller.settings = SimpleNamespace(
