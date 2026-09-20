@@ -1510,6 +1510,11 @@ class CheckpointController:
         path = "/api/v1/nodes/{node}/proxy/checkpoint/{namespace}/{pod}/sandbox"
         kwargs: dict[str, Any] = {
             "path_params": {"node": node, "namespace": namespace, "pod": pod},
+            # The kubelet/CRI deadline is independent of the HTTP client's
+            # read timeout. Without this query parameter large GPU/rootfs
+            # checkpoints are cancelled at the default CRI deadline (~120s),
+            # even when the controller is configured to wait 900 seconds.
+            "query_params": [("timeout", timeout_seconds)],
             "auth_settings": ["BearerToken"],
             "_return_http_data_only": True,
         }
@@ -1521,7 +1526,9 @@ class CheckpointController:
             kwargs["response_types_map"] = {"200": "str", "default": "str"}
         else:
             kwargs["response_type"] = "str"
-        kwargs["_request_timeout"] = timeout_seconds
+        # Let kubelet return its terminal result before the client cancels the
+        # connection. This margin is bounded, including the shorter Spot path.
+        kwargs["_request_timeout"] = timeout_seconds + 10
         stop_heartbeat = threading.Event()
 
         def keep_alive() -> None:

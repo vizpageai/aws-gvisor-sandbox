@@ -340,6 +340,10 @@ shapes are excluded from the internal allowlist.
 
 `CHECKPOINT_CPU_TIMEOUT_SECONDS` defaults to 180 seconds and
 `CHECKPOINT_GPU_TIMEOUT_SECONDS` defaults to 900 seconds. The controller keeps
+the kubelet's `timeout` query parameter aligned with this operation deadline;
+changing only the HTTP read timeout leaves the CRI default (normally 120
+seconds) in effect and cancels large GPU/rootfs checkpoints prematurely. The
+HTTP timeout includes a bounded 10-second response margin. The controller keeps
 its liveness heartbeat fresh while the kubelet/runsc request is blocked. A final
 Spot-warning attempt uses `CHECKPOINT_SPOT_TIMEOUT_SECONDS` (75 seconds by
 default), leaving time to fall back to the latest periodic recovery point.

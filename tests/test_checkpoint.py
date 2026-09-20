@@ -594,10 +594,26 @@ class CheckpointControllerTests(unittest.TestCase):
 
         self.assertEqual(result, "/var/lib/criu-dumps/runsc-test")
         self.assertEqual(calls[0]["response_types_map"], {"200": "str", "default": "str"})
+        self.assertEqual(calls[0]["query_params"], [("timeout", 180)])
+        self.assertEqual(calls[0]["_request_timeout"], 190)
         self.assertEqual(
             calls[0]["path_params"],
             {"node": "node-a", "namespace": "tenant-a", "pod": "pod-a"},
         )
+
+    def test_gpu_and_spot_checkpoint_deadlines_reach_kubelet_with_legacy_client(self) -> None:
+        class LegacyClient:
+            def call_api(self, path, method, *, response_type=None, **kwargs):
+                return {"response_type": response_type, **kwargs}
+
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.api_client = LegacyClient()
+        for timeout in (900, 75):
+            with self.subTest(timeout=timeout):
+                result = controller._kubelet_checkpoint("gpu-node", "tenant", "gpu-pod", timeout_seconds=timeout)
+                self.assertEqual(result["response_type"], "str")
+                self.assertEqual(result["query_params"], [("timeout", timeout)])
+                self.assertEqual(result["_request_timeout"], timeout + 10)
 
     def test_workspace_zone_is_derived_from_bound_pv(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
