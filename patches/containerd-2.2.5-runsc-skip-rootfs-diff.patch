@@ -1,0 +1,73 @@
+Skip the image and RW-snapshot checkpoint for gVisor sandboxes.
+
+Applies to containerd v2.2.5 (the release pinned by the GPU node user data).
+
+containerd pauses a container for the whole of client.(*task).Checkpoint - the
+`defer t.Resume(ctx)` only runs when the function returns - and that span covers
+checkpointTask, checkpointImage and checkpointRWSnapshot. checkpointRWSnapshot
+asks the walking differ for a diff of the container snapshot against its parent,
+which costs a full walk of the image tree rather than a walk of the changes.
+
+For a gVisor sandbox none of that work is ever read. The patched runsc shim
+writes the sandbox state straight to the CheckpointTaskRequest Path with
+LeaveRunning, and the checkpoint controller restores from that directory via the
+dev.gvisor.internal.restore.host-path annotation (restore format directory-v1).
+The image config blob and rootfs-diff.tar are uploaded to S3 and then ignored.
+
+Measured on a Tesla T4 sandbox running the 9.6 GB CUDA image: the sandbox was
+frozen 142.8s for a checkpoint whose artifact was 3.4 MB with no CUDA process,
+and the dump took 145s with a live CUDA process. A live CUDA process therefore
+accounts for about 6s and the rest is this fixed cost. Because EC2 only
+guarantees a 120s Spot interruption warning, that fixed cost is the difference
+between a GPU sandbox that can be evacuated and one that cannot.
+
+checkpointTask is kept, so the runsc blob still reaches the content store and
+the CRI layer can extract it to the checkpoint directory the controller reads.
+Only the two steps whose output nothing consumes are skipped.
+
+NOT YET DEPLOYED. This replaces the containerd binary on GPU nodes, so it needs
+a build of v2.2.5 with this patch, publication next to the runsc shim in S3, and
+a user-data change to install it. Verify first that a checkpoint still restores
+and that the freeze drops from ~143s to the runsc dump alone.
+
+diff --git a/client/task.go b/client/task.go
+index 6f60e75..c2e6e7d 100644
+--- a/client/task.go
++++ b/client/task.go
+@@ -584,13 +584,19 @@ func (t *task) Checkpoint(ctx context.Context, opts ...CheckpointTaskOpts) (Imag
+ 		return NewImage(t.client, images.Image{}), nil
+ 	}
+ 
+-	if cr.Image != "" {
++	// The runsc shim writes the sandbox state to the request Path and never
++	// populates the content store from the snapshot, so an image checkpoint and
++	// a rootfs diff produce blobs no restore path reads. Computing them here
++	// costs a full walk of the image tree while the sandbox is still paused.
++	skipRootfs := isRootfsDiffUnused(cr.Runtime.Name)
++
++	if cr.Image != "" && !skipRootfs {
+ 		if err := t.checkpointImage(ctx, &index, cr.Image); err != nil {
+ 			return nil, err
+ 		}
+ 		index.Annotations["image.name"] = cr.Image
+ 	}
+-	if cr.SnapshotKey != "" {
++	if cr.SnapshotKey != "" && !skipRootfs {
+ 		if err := t.checkpointRWSnapshot(ctx, &index, cr.Snapshotter, cr.SnapshotKey); err != nil {
+ 			return nil, err
+ 		}
+@@ -773,6 +779,14 @@ func writeContent(ctx context.Context, store content.Ingester, mediaType, ref st
+ 	}, nil
+ }
+ 
++// isRootfsDiffUnused reports whether a runtime restores from its own checkpoint
++// image rather than from a rootfs diff held in the content store. gVisor does:
++// the sandbox is recreated from the immutable container image plus the saved
++// sandbox state, and its writable layer is reconstructed by the restore itself.
++func isRootfsDiffUnused(runtime string) bool {
++	return runtime == "io.containerd.runsc.v1"
++}
++
+ // isCheckpointPathExist only suitable for runc runtime now
+ func isCheckpointPathExist(runtime string, v interface{}) bool {
+ 	if v == nil {
