@@ -166,8 +166,12 @@ spec:
         # Set to "true" once the dump fits the window.
         - name: CHECKPOINT_SPOT_GPU_LIVE_CHECKPOINT
           value: "false"
+        # A cold GPU node must pull and unpack the ~9.6 GB CUDA image before the
+        # restored sandbox can report Ready. Measured at ~6-10 minutes on a gp3
+        # root, which does not fit a 900s budget that capacity provisioning has
+        # already partly consumed.
         - name: CHECKPOINT_RESTORE_TIMEOUT_SECONDS
-          value: "900"
+          value: "1800"
         # A restored pod must remain Ready with zero container restarts before
         # the controller publishes a successful operation.
         - name: CHECKPOINT_RESTORE_STABILIZATION_SECONDS

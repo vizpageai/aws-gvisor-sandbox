@@ -185,6 +185,26 @@ cat > /etc/containerd/runsc-nvproxy.toml <<'EOF'
   nvproxy-allowed-driver-capabilities = "${nvproxy_capabilities}"
 EOF
 
+# containerd cancels a pull that reports no progress for image_pull_progress_timeout
+# (default 5m). Unpacking one multi-GB layer of the ~9.6 GB CUDA image emits no
+# progress, so a cold GPU node loses the pull at ~6m and every restore onto fresh
+# capacity fails with "context canceled". Extraction is disk-bound on the gp3 root,
+# so give it a deadline it can actually meet. The section name differs between the
+# AMI's shipped v2 config and a generated v3 one, so handle both rather than
+# silently writing a key nothing reads.
+if ! grep -q 'image_pull_progress_timeout' /etc/containerd/config.toml; then
+  if grep -q '^\[plugins\."io\.containerd\.cri\.v1\.images"\]' /etc/containerd/config.toml; then
+    sed -i '/^\[plugins\."io\.containerd\.cri\.v1\.images"\]$/a image_pull_progress_timeout = "30m"' /etc/containerd/config.toml
+  elif grep -q '^\[plugins\."io\.containerd\.grpc\.v1\.cri"\]' /etc/containerd/config.toml; then
+    sed -i '/^\[plugins\."io\.containerd\.grpc\.v1\.cri"\]$/a image_pull_progress_timeout = "30m"' /etc/containerd/config.toml
+  elif grep -q '^version *= *3' /etc/containerd/config.toml; then
+    printf '\n[plugins."io.containerd.cri.v1.images"]\nimage_pull_progress_timeout = "30m"\n' >> /etc/containerd/config.toml
+  else
+    printf '\n[plugins."io.containerd.grpc.v1.cri"]\nimage_pull_progress_timeout = "30m"\n' >> /etc/containerd/config.toml
+  fi
+fi
+grep -c 'image_pull_progress_timeout' /etc/containerd/config.toml || true
+
 if ! grep -q 'runtimes.runsc-nvproxy' /etc/containerd/config.toml; then
   cat >> /etc/containerd/config.toml <<'EOF'
 
