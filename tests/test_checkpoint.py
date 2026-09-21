@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import tarfile
 import tempfile
 import unittest
@@ -18,6 +19,7 @@ from gvisor_checkpoint.controller import (
     LATEST_PREFIX,
     RECOVERY_REQUEST_ANNOTATION,
     CheckpointController,
+    ControllerConfig,
     _parse_helper_result,
 )
 from gvisor_sandbox import GPU, SandboxPlatform, SandboxSpec
@@ -661,7 +663,8 @@ class CheckpointControllerTests(unittest.TestCase):
     def test_spot_event_creates_idempotent_resume_request(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
         controller.settings = SimpleNamespace(
-            interruption_queue_url="https://sqs.example/interruptions"
+            interruption_queue_url="https://sqs.example/interruptions",
+            interruption_poll_seconds=5,
         )
         controller.sqs = MagicMock()
         controller._heartbeat = MagicMock()
@@ -715,7 +718,8 @@ class CheckpointControllerTests(unittest.TestCase):
     def test_spot_event_discards_instant_sandbox_without_checkpoint(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
         controller.settings = SimpleNamespace(
-            interruption_queue_url="https://sqs.example/interruptions"
+            interruption_queue_url="https://sqs.example/interruptions",
+            interruption_poll_seconds=5,
         )
         controller.sqs = MagicMock()
         controller._heartbeat = MagicMock()
@@ -1893,6 +1897,36 @@ class CheckpointControllerTests(unittest.TestCase):
         phase, message = controller._set_status.call_args.args[1:3]
         self.assertEqual(phase, "Completed")
         self.assertIn("restarted safely", message)
+
+    def test_interruption_events_are_long_polled(self) -> None:
+        """Short polling samples a subset of SQS hosts and can hide a lone
+        interruption warning for minutes, against a two-minute deadline."""
+
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(
+            interruption_queue_url="https://sqs.example/q",
+            interruption_poll_seconds=5,
+        )
+        controller.sqs = MagicMock()
+        controller.sqs.receive_message.return_value = {}
+        controller._heartbeat = MagicMock()
+
+        controller._drain_interruption_events()
+
+        kwargs = controller.sqs.receive_message.call_args.kwargs
+        self.assertEqual(kwargs["WaitTimeSeconds"], 5)
+        self.assertGreater(kwargs["WaitTimeSeconds"], 0)
+
+    def test_interruption_poll_seconds_is_clamped(self) -> None:
+        required = {
+            "CHECKPOINT_S3_BUCKET": "checkpoint-bucket",
+            "CHECKPOINT_HELPER_IMAGE": "registry.example/helper@sha256:abc",
+        }
+        for raw, expected in (("0", 1), ("5", 5), ("20", 20), ("600", 20), ("-3", 1)):
+            with self.subTest(raw), patch.dict(
+                os.environ, {**required, "CHECKPOINT_INTERRUPTION_POLL_SECONDS": raw}, clear=False
+            ):
+                self.assertEqual(ControllerConfig.from_env().interruption_poll_seconds, expected)
 
     def test_spot_failure_prefers_the_newest_durable_checkpoint(self) -> None:
         """A hard interruption seldom saves the live sandbox; do not discard the

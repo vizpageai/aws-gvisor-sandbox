@@ -125,6 +125,7 @@ class ControllerConfig:
     checkpoint_cpu_timeout_seconds: int = 180
     checkpoint_gpu_timeout_seconds: int = 900
     spot_checkpoint_timeout_seconds: int = 75
+    interruption_poll_seconds: int = 5
     spot_gpu_live_checkpoint: bool = False
     restore_timeout_seconds: int = 900
     restore_stabilization_seconds: int = 10
@@ -173,6 +174,9 @@ class ControllerConfig:
             ),
             spot_checkpoint_timeout_seconds=int(
                 os.getenv("CHECKPOINT_SPOT_TIMEOUT_SECONDS", "75")
+            ),
+            interruption_poll_seconds=max(
+                1, min(20, int(os.getenv("CHECKPOINT_INTERRUPTION_POLL_SECONDS", "5")))
             ),
             spot_gpu_live_checkpoint=os.getenv(
                 "CHECKPOINT_SPOT_GPU_LIVE_CHECKPOINT", "false"
@@ -471,7 +475,11 @@ class CheckpointController:
         response = self.sqs.receive_message(
             QueueUrl=self.settings.interruption_queue_url,
             MaxNumberOfMessages=10,
-            WaitTimeSeconds=0,
+            # Long polling. Short polling samples a subset of SQS hosts, so a
+            # lone interruption warning can go unseen for minutes - measured at
+            # about three - against a deadline of two. Any value above zero
+            # queries every host and returns as soon as the event lands.
+            WaitTimeSeconds=self.settings.interruption_poll_seconds,
             VisibilityTimeout=300,
             AttributeNames=["ApproximateReceiveCount"],
         )
