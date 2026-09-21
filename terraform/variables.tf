@@ -609,17 +609,6 @@ variable "durable_ebs_backup_retention_days" {
   }
 }
 
-variable "operations_alert_email" {
-  description = "Optional email subscribed to actionable production alarms. The recipient must confirm the SNS subscription."
-  type        = string
-  default     = null
-  nullable    = true
-
-  validation {
-    condition     = var.operations_alert_email == null || can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.operations_alert_email))
-    error_message = "operations_alert_email must be null or a valid email address."
-  }
-}
 
 variable "enable_chatgpt_multi_tenancy" {
   description = "Create the durable ChatGPT user registry and least-privilege registry access for the MCP role."

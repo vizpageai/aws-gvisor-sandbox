@@ -148,7 +148,9 @@ resource "aws_cloudwatch_metric_alarm" "checkpoint_interruption_queue_age" {
   threshold           = 60
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
-  alarm_actions       = var.enable_production_operations ? [aws_sns_topic.operations[0].arn] : []
+  # No notification target: the alarms stay visible in CloudWatch and can be
+  # wired to a real channel later by setting alarm_actions here.
+  alarm_actions = []
   dimensions = {
     QueueName = aws_sqs_queue.checkpoint_interruptions[0].name
   }
@@ -168,7 +170,9 @@ resource "aws_cloudwatch_metric_alarm" "checkpoint_interruption_dlq" {
   threshold           = 0
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
-  alarm_actions       = var.enable_production_operations ? [aws_sns_topic.operations[0].arn] : []
+  # No notification target: the alarms stay visible in CloudWatch and can be
+  # wired to a real channel later by setting alarm_actions here.
+  alarm_actions = []
   dimensions = {
     QueueName = aws_sqs_queue.checkpoint_interruption_dlq[0].name
   }

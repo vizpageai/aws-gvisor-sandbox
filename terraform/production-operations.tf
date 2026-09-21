@@ -103,21 +103,6 @@ resource "aws_iam_role_policy" "karpenter_fargate_logging" {
   policy = data.aws_iam_policy_document.fargate_logging[0].json
 }
 
-resource "aws_sns_topic" "operations" {
-  count = local.production_operations_enabled ? 1 : 0
-
-  name = "${var.name}-operations"
-  tags = local.tags
-}
-
-resource "aws_sns_topic_subscription" "operations_email" {
-  count = local.production_operations_enabled && var.operations_alert_email != null ? 1 : 0
-
-  topic_arn = aws_sns_topic.operations[0].arn
-  protocol  = "email"
-  endpoint  = var.operations_alert_email
-}
-
 # One management-event trail is free of CloudTrail event-ingestion charges.
 # The only ongoing cost here is the small, lifecycle-bounded S3 footprint.
 resource "aws_s3_bucket" "audit" {
