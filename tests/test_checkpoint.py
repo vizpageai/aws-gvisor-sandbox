@@ -1894,6 +1894,80 @@ class CheckpointControllerTests(unittest.TestCase):
         self.assertEqual(phase, "Completed")
         self.assertIn("restarted safely", message)
 
+    def test_spot_failure_prefers_the_newest_durable_checkpoint(self) -> None:
+        """A hard interruption seldom saves the live sandbox; do not discard the
+        process state the last recovery point still holds."""
+
+        controller = self._failing_controller({
+            "sandbox": "demo", "operation": "checkpoint",
+            "stopAfterCheckpoint": True, "reason": "spot-EC2 Spot Instance Interruption Warning",
+        })
+        controller._durable_checkpoint_available = MagicMock(return_value=True)
+        controller._recover_to_durable_checkpoint = MagicMock(
+            return_value={"recoveryMode": "durable-restore"}
+        )
+        controller.reconcile_once()
+
+        controller._recover_to_durable_checkpoint.assert_called_once()
+        controller._cold_restart.assert_not_called()
+        phase, message = controller._set_status.call_args.args[1:3]
+        self.assertEqual(phase, "Completed")
+        self.assertIn("durable checkpoint", message)
+
+    def test_spot_failure_cold_restarts_when_nothing_durable_exists(self) -> None:
+        controller = self._failing_controller({
+            "sandbox": "demo", "operation": "checkpoint",
+            "stopAfterCheckpoint": True, "reason": "spot-EC2 Spot Instance Interruption Warning",
+        })
+        controller._durable_checkpoint_available = MagicMock(return_value=False)
+        controller._recover_to_durable_checkpoint = MagicMock()
+        controller.reconcile_once()
+
+        controller._recover_to_durable_checkpoint.assert_not_called()
+        controller._cold_restart.assert_called_once()
+        self.assertEqual(controller._set_status.call_args.args[1], "Completed")
+
+    def test_spot_failure_falls_back_to_cold_restart_when_the_restore_fails(self) -> None:
+        controller = self._failing_controller({
+            "sandbox": "demo", "operation": "checkpoint",
+            "stopAfterCheckpoint": True, "reason": "spot-EC2 Spot Instance Interruption Warning",
+        })
+        controller._durable_checkpoint_available = MagicMock(return_value=True)
+        controller._recover_to_durable_checkpoint = MagicMock(
+            side_effect=RuntimeError("no capacity in zone")
+        )
+        controller.reconcile_once()
+
+        controller._cold_restart.assert_called_once()
+        phase, message = controller._set_status.call_args.args[1:3]
+        self.assertEqual(phase, "Completed")
+        self.assertIn("restarted safely", message)
+
+    def test_durable_checkpoint_needs_a_verified_digest_for_this_bucket(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(bucket="checkpoint-bucket")
+        cases = {
+            "complete": ({"s3Bucket": "checkpoint-bucket", "s3Key": "k.tar", "sha256": "a" * 64}, True),
+            "other bucket": ({"s3Bucket": "elsewhere", "s3Key": "k.tar", "sha256": "a" * 64}, False),
+            "no key": ({"s3Bucket": "checkpoint-bucket", "sha256": "a" * 64}, False),
+            "bad digest": ({"s3Bucket": "checkpoint-bucket", "s3Key": "k.tar", "sha256": "zz"}, False),
+            "empty": ({}, False),
+        }
+        for label, (fields, expected) in cases.items():
+            with self.subTest(label):
+                annotations = {f"{LATEST_PREFIX}{k}": v for k, v in fields.items()}
+                controller._managed_deployment = MagicMock(
+                    return_value=SimpleNamespace(metadata=SimpleNamespace(annotations=annotations))
+                )
+                self.assertIs(controller._durable_checkpoint_available("tenant-a", "demo"), expected)
+
+    def test_durable_checkpoint_is_absent_when_the_deployment_cannot_be_read(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(bucket="checkpoint-bucket")
+        controller._managed_deployment = MagicMock(side_effect=PermissionError("not managed"))
+
+        self.assertFalse(controller._durable_checkpoint_available("tenant-a", "demo"))
+
     def test_failed_restore_is_not_treated_as_a_frozen_checkpoint(self) -> None:
         controller = self._failing_controller({"sandbox": "demo", "operation": "restore"})
         controller._restore = MagicMock(side_effect=RuntimeError("incompatible"))

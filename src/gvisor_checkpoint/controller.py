@@ -396,12 +396,39 @@ class CheckpointController:
             except Exception as exc:
                 reason = request.get("spec", {}).get("reason", "")
                 if reason.startswith("spot-"):
+                    namespace = request["metadata"]["namespace"]
+                    sandbox = request["spec"]["sandbox"]
+                    # A hard interruption rarely leaves time to save the live
+                    # sandbox: Karpenter consumes the same interruption event and
+                    # terminates the instance about a minute after tainting the
+                    # node. Cold restarting then discards process state that the
+                    # newest recovery point still holds, so prefer restoring it
+                    # and keep the cold restart for when nothing durable exists.
+                    if self._durable_checkpoint_available(namespace, sandbox):
+                        try:
+                            result = self._recover_to_durable_checkpoint(request, str(exc))
+                            self._set_status(
+                                request,
+                                "Completed",
+                                "Checkpoint failed; restored the newest durable checkpoint",
+                                result,
+                            )
+                            LOGGER.warning(
+                                "spot checkpoint failed; durable restore completed",
+                                extra={"namespace": namespace, "sandbox": sandbox},
+                            )
+                            continue
+                        except Exception:
+                            LOGGER.warning(
+                                "durable restore failed after a Spot checkpoint failure; cold restarting",
+                                exc_info=True,
+                            )
                     try:
                         result = self._cold_restart(request, str(exc))
                         self._set_status(request, "Completed", "Checkpoint failed; sandbox restarted safely", result)
                         LOGGER.warning(
                             "spot checkpoint failed; cold restart completed",
-                            extra={"namespace": request["metadata"]["namespace"], "sandbox": request["spec"]["sandbox"]},
+                            extra={"namespace": namespace, "sandbox": sandbox},
                         )
                         continue
                     except Exception as restart_exc:
@@ -2246,6 +2273,44 @@ class CheckpointController:
             return "stopped"
         self._cold_restart(request, "checkpoint interrupted")
         return "restarted"
+
+    def _durable_checkpoint_available(self, namespace: str, sandbox: str) -> bool:
+        """True when the sandbox still has a controller-verified checkpoint.
+
+        Only the fields ``_restore`` itself insists on are checked, so a sandbox
+        that would fail validation anyway is cold restarted rather than sent
+        down a restore that cannot succeed.
+        """
+
+        try:
+            annotations = self._managed_deployment(namespace, sandbox).metadata.annotations or {}
+        except Exception:
+            return False
+        sha256 = annotations.get(f"{LATEST_PREFIX}sha256", "")
+        return bool(
+            annotations.get(f"{LATEST_PREFIX}s3Bucket") == self.settings.bucket
+            and annotations.get(f"{LATEST_PREFIX}s3Key")
+            and re.fullmatch(r"[0-9a-f]{64}", sha256)
+        )
+
+    def _recover_to_durable_checkpoint(
+        self, request: dict[str, Any], checkpoint_error: str
+    ) -> dict[str, Any]:
+        """Restore the newest durable checkpoint after a Spot checkpoint failed.
+
+        The sandbox is stopped first because ``_restore`` refuses to run against
+        a live Deployment, and the source node is usually gone by now anyway.
+        """
+
+        namespace = request["metadata"]["namespace"]
+        sandbox = request["spec"]["sandbox"]
+        self._stop_sandbox(namespace, sandbox)
+        result = self._restore(request)
+        return {
+            **result,
+            "recoveryMode": "durable-restore",
+            "checkpointError": checkpoint_error[:1024],
+        }
 
     def _cold_restart(self, request: dict[str, Any], checkpoint_error: str) -> dict[str, Any]:
         namespace = request["metadata"]["namespace"]

@@ -290,8 +290,14 @@ Re-enable them once that freeze is small enough to absorb. The controller also
 detects a missing active node and restores the latest durable point. EBS remains
 the authoritative workspace and is reattached; S3 checkpoint objects use
 version IDs and old versions/snapshots are removed after a replacement is
-durable. If process checkpointing fails, Spot recovery performs a cold container
-restart with EBS and tenant S3 preserved rather than leaving the sandbox stopped.
+durable. If process checkpointing fails, Spot recovery restores the newest
+durable checkpoint instead, and falls back to a cold container restart with EBS
+and tenant S3 preserved only when no verified checkpoint exists or that restore
+itself fails. A hard interruption warning seldom leaves time to save the live
+sandbox - Karpenter consumes the same interruption event and terminates the
+instance about a minute after tainting the node, measured at 52 seconds - so
+without this the recovery discarded process state that the newest periodic
+recovery point still held.
 
 An EBS snapshot is regional and can create a volume in any AZ in its region;
 an EBS volume itself can attach only within its own AZ. A true cross-region
