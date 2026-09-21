@@ -91,3 +91,12 @@ aurora_serverless_auto_pause_seconds = 300
 aurora_serverless_reader_count    = 0
 aurora_backup_retention_days      = 14
 aurora_deletion_protection        = true
+
+# Optional containerd build carrying the runsc rootfs-diff skip
+# (patches/containerd-2.2.5-runsc-skip-rootfs-diff.patch). Leave empty to run the
+# stock upstream release. With it, a GPU checkpoint freezes the sandbox ~5s
+# instead of ~143s, which is what lets a live Spot checkpoint finish inside EC2's
+# 120s interruption window. Both must be set together; the node bootstrap keeps
+# the verified release build if the digest does not match.
+# patched_containerd_s3_uri = "s3://my-artifacts-bucket/platform/containerd/2.2.5/containerd-2.2.5-runsc-nodiff"
+# patched_containerd_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"

@@ -79,6 +79,21 @@ resource "aws_iam_role_policy" "checkpoint_restore_shim" {
   })
 }
 
+resource "aws_iam_role_policy" "patched_containerd" {
+  count = var.enable_karpenter && var.patched_containerd_s3_uri != "" ? 1 : 0
+
+  name = "ReadPinnedPatchedContainerd"
+  role = module.karpenter[0].node_iam_role_name
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["s3:GetObject"]
+      Resource = ["arn:aws:s3:::${replace(var.patched_containerd_s3_uri, "s3://", "")}"]
+    }]
+  })
+}
+
 resource "aws_iam_role_policy" "g6f_grid_driver" {
   count = var.enable_karpenter && var.enable_gpu_node_group && var.enable_g6f_instant_gpu ? 1 : 0
 

@@ -1,5 +1,28 @@
 # Changelog
 
+- Made GPU sandboxes survive Spot reclamation with their live CUDA state. The
+  checkpoint deadline is now sent to kubelet, so a GPU dump is no longer
+  cancelled at the CRI default of about 120 seconds, and only EC2's two-minute
+  interruption warning shortens the budget - a rebalance recommendation and a
+  Karpenter drain keep the full one, because they arrive with minutes to spare.
+- Cut the GPU checkpoint freeze from 142.8s to 5.1s (total 214s to 70s) with
+  `patches/containerd-2.2.5-runsc-skip-rootfs-diff.patch`. containerd held the
+  sandbox paused while it walked the whole container image to build a rootfs
+  diff that no gVisor restore reads; it already skips that work for runc. The
+  build is installed on GPU nodes through `patched_containerd_s3_uri`, and the
+  node bootstrap keeps the verified upstream release if the digest or version
+  does not match.
+- Fixed restore onto fresh GPU capacity, which had never succeeded: containerd
+  cancelled the sandbox image pull after five minutes without progress while it
+  unpacked a single multi-gigabyte layer, so every replacement node failed with
+  "context canceled". GPU nodes now allow thirty minutes, and restore gets 1800s
+  because provisioning had been consuming the old budget.
+- Spot recovery now restores the newest durable checkpoint when a live
+  checkpoint cannot finish, instead of cold restarting and discarding process
+  state that the recovery point still held. Periodic recovery points are on
+  again now that a GPU period costs one ~5s freeze rather than ~143s, which
+  bounds how far a hard interruption can roll a sandbox back.
+
 - Renamed the user-facing service to ATL Sandbox and replaced provider-specific
   storage/runtime terminology in the website and MCP schema. Tenant responses
   now use explicit allowlists so worker names, namespaces, runtime classes,
