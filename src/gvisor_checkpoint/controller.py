@@ -42,7 +42,13 @@ CHECKPOINT_RESERVATION_TAINT = "sandbox.gvisor.dev/checkpoint-reservation"
 HELPER_ADMISSION_ATTEMPTS = 3
 HELPER_ADMISSION_RETRY_SECONDS = 5
 TERMINAL_PHASES = {"Completed", "Failed"}
-SPOT_REASONS = {"EC2 Spot Instance Interruption Warning", "EC2 Instance Rebalance Recommendation"}
+# EC2 gives exactly one signal with a hard termination deadline: the two-minute
+# interruption warning. A rebalance recommendation is advisory and usually
+# arrives far earlier, and a Karpenter disruption never deletes the Node until
+# it has fully drained. Only the first may shorten a checkpoint's budget.
+SPOT_INTERRUPTION_REASON = "EC2 Spot Instance Interruption Warning"
+SPOT_REBALANCE_REASON = "EC2 Instance Rebalance Recommendation"
+SPOT_REASONS = {SPOT_INTERRUPTION_REASON, SPOT_REBALANCE_REASON}
 LOGGER = logging.getLogger("gvisor-checkpoint-controller")
 HEARTBEAT_PATH = "/tmp/gvisor-checkpoint-controller.heartbeat"
 PROCESS_SUPERVISOR_ANNOTATION = "sandbox.platform/process-supervisor"
@@ -119,6 +125,7 @@ class ControllerConfig:
     checkpoint_cpu_timeout_seconds: int = 180
     checkpoint_gpu_timeout_seconds: int = 900
     spot_checkpoint_timeout_seconds: int = 75
+    spot_gpu_live_checkpoint: bool = False
     restore_timeout_seconds: int = 900
     restore_stabilization_seconds: int = 10
     same_az_cpu_timeout_seconds: int = 180
@@ -167,6 +174,10 @@ class ControllerConfig:
             spot_checkpoint_timeout_seconds=int(
                 os.getenv("CHECKPOINT_SPOT_TIMEOUT_SECONDS", "75")
             ),
+            spot_gpu_live_checkpoint=os.getenv(
+                "CHECKPOINT_SPOT_GPU_LIVE_CHECKPOINT", "false"
+            ).strip().lower()
+            == "true",
             restore_timeout_seconds=int(os.getenv("CHECKPOINT_RESTORE_TIMEOUT_SECONDS", "900")),
             restore_stabilization_seconds=int(
                 os.getenv("CHECKPOINT_RESTORE_STABILIZATION_SECONDS", "10")
@@ -795,6 +806,21 @@ class CheckpointController:
     def _periodic_request(request: dict[str, Any]) -> bool:
         return request.get("spec", {}).get("reason") == "periodic-spot-recovery-point"
 
+    @staticmethod
+    def _spot_hard_deadline(reason: str) -> bool:
+        """True only for the signal that carries EC2's two-minute guillotine.
+
+        Every proactive migration reason starts with ``spot-``, but they do not
+        share a deadline. A rebalance recommendation is advisory - EC2 need not
+        terminate the instance at all - and a Karpenter disruption holds the
+        Node until it has drained. Treating those like an interruption warning
+        capped them at the emergency budget, so a GPU sandbox that had minutes
+        of warning was cut off mid-dump and cold-restarted, losing the process
+        state the early warning existed to save.
+        """
+
+        return reason == f"spot-{SPOT_INTERRUPTION_REASON}"
+
     def _unavailable_checkpoint(
         self,
         request: dict[str, Any],
@@ -937,7 +963,20 @@ class CheckpointController:
         ):
             raise RuntimeError("GPU sandbox lacks the pinned cuda-checkpoint helper")
         reason = request.get("spec", {}).get("reason", "")
-        if reason.startswith("spot-"):
+        if self._spot_hard_deadline(reason):
+            # EC2 will terminate the instance around two minutes from now, so a
+            # dump that cannot finish is worse than none: it freezes the sandbox
+            # and still loses it. A GPU dump is measured in minutes because the
+            # runtime diffs the whole container rootfs while the sandbox is
+            # paused, so refuse it up front and let the caller cold-restart with
+            # the workspace intact instead of burning the window first.
+            if gpu and not self.settings.spot_gpu_live_checkpoint:
+                raise RuntimeError(
+                    "GPU checkpoint cannot complete inside the EC2 Spot interruption window; "
+                    "recovering the workspace instead of freezing the sandbox for a dump that "
+                    "cannot finish (set CHECKPOINT_SPOT_GPU_LIVE_CHECKPOINT=true once the dump "
+                    "fits the window)"
+                )
             checkpoint_timeout = self.settings.spot_checkpoint_timeout_seconds
         elif gpu:
             checkpoint_timeout = self.settings.checkpoint_gpu_timeout_seconds

@@ -2096,5 +2096,158 @@ class CheckpointControllerTests(unittest.TestCase):
         self.assertEqual(result["newVolumeId"], "vol-0456def")
 
 
+class SpotDeadlineBudgetTests(unittest.TestCase):
+    """Only EC2's interruption warning may shorten a checkpoint's budget."""
+
+    def _controller(self, *, gpu: bool, reason: str | None, allow_gpu_live: bool = False):
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(
+            bucket="checkpoint-bucket",
+            checkpoint_cpu_timeout_seconds=180,
+            checkpoint_gpu_timeout_seconds=900,
+            spot_checkpoint_timeout_seconds=75,
+            spot_gpu_live_checkpoint=allow_gpu_live,
+        )
+        resources = (
+            client.V1ResourceRequirements(limits={"nvidia.com/gpu": "1"}) if gpu else None
+        )
+        annotations = (
+            {"dev.gvisor.internal.checkpoint.cuda-checkpoint-path": "/opt/cuda-checkpoint"}
+            if gpu
+            else {}
+        )
+        deployment = SimpleNamespace(
+            metadata=SimpleNamespace(annotations={}),
+            spec=SimpleNamespace(replicas=1),
+        )
+        pod = SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="demo-pod",
+                uid="pod-uid",
+                annotations=annotations,
+                deletion_timestamp=None,
+            ),
+            spec=SimpleNamespace(
+                node_name="node-a",
+                runtime_class_name="gvisor",
+                containers=[
+                    SimpleNamespace(
+                        name="sandbox",
+                        image="python@sha256:test",
+                        resources=resources,
+                        command=["sh", "-c", PROCESS_SUPERVISOR_SCRIPTS["v2"]],
+                    )
+                ],
+            ),
+            status=SimpleNamespace(
+                phase="Running",
+                conditions=[SimpleNamespace(type="Ready", status="True")],
+                container_statuses=[
+                    SimpleNamespace(
+                        name="sandbox",
+                        ready=True,
+                        state=SimpleNamespace(running=SimpleNamespace()),
+                    )
+                ],
+            ),
+        )
+        deployment.spec.template = SimpleNamespace(spec=pod.spec)
+        controller.core = MagicMock()
+        controller.core.list_namespaced_pod.return_value.items = [pod]
+        controller.core.read_namespaced_pod.return_value = pod
+        controller.core.read_node.return_value = SimpleNamespace(
+            metadata=SimpleNamespace(
+                labels={
+                    "sandbox.gvisor.dev/runtime-release": "20260817.0",
+                    "sandbox.gvisor.dev/restore-format": "directory-v1",
+                }
+            )
+        )
+        controller._managed_deployment = MagicMock(return_value=deployment)
+        controller._reserve_restore_node = MagicMock(return_value="reservation")
+        controller._release_restore_node = MagicMock()
+        controller._kubelet_checkpoint = MagicMock()
+        controller._stop_sandbox = MagicMock()
+        controller._run_helper = MagicMock(
+            return_value={
+                "sha256": "a" * 64,
+                "size": 123,
+                "sourceFile": "checkpoint-demo.tar",
+                "nvidiaDriverVersion": "590.48.01",
+            }
+        )
+        controller._gpu_compatibility = MagicMock(return_value="{}")
+        controller._snapshot_workspace = MagicMock(return_value={})
+        controller._patch_checkpoint_metadata = MagicMock()
+        controller._cleanup_host_checkpoint = MagicMock()
+        controller._delete_previous_checkpoint = MagicMock()
+        spec = {"sandbox": "demo", "operation": "checkpoint", "stopAfterCheckpoint": True}
+        if reason is not None:
+            spec["reason"] = reason
+        request = {"metadata": {"namespace": "tenant-a", "uid": "request-a"}, "spec": spec}
+        return controller, request
+
+    def test_rebalance_recommendation_keeps_the_full_gpu_budget(self) -> None:
+        """An advisory warning arrives early; capping it lost the state it exists to save."""
+
+        controller, request = self._controller(
+            gpu=True, reason="spot-EC2 Instance Rebalance Recommendation"
+        )
+
+        controller._checkpoint(request)
+
+        self.assertEqual(
+            controller._kubelet_checkpoint.call_args.kwargs["timeout_seconds"], 900
+        )
+
+    def test_karpenter_disruption_keeps_the_full_budget(self) -> None:
+        controller, request = self._controller(gpu=False, reason="spot-karpenter-disrupted")
+
+        controller._checkpoint(request)
+
+        self.assertEqual(
+            controller._kubelet_checkpoint.call_args.kwargs["timeout_seconds"], 180
+        )
+
+    def test_interruption_warning_keeps_the_emergency_budget_for_cpu(self) -> None:
+        controller, request = self._controller(
+            gpu=False, reason="spot-EC2 Spot Instance Interruption Warning"
+        )
+
+        controller._checkpoint(request)
+
+        self.assertEqual(
+            controller._kubelet_checkpoint.call_args.kwargs["timeout_seconds"], 75
+        )
+
+    def test_interruption_warning_never_freezes_a_gpu_sandbox_it_cannot_save(self) -> None:
+        """A dump that cannot finish in the window costs the freeze and the sandbox."""
+
+        controller, request = self._controller(
+            gpu=True, reason="spot-EC2 Spot Instance Interruption Warning"
+        )
+
+        with self.assertRaises(RuntimeError) as caught:
+            controller._checkpoint(request)
+
+        self.assertIn("interruption window", str(caught.exception))
+        controller._kubelet_checkpoint.assert_not_called()
+        controller._reserve_restore_node.assert_not_called()
+        controller._stop_sandbox.assert_not_called()
+
+    def test_gpu_dump_inside_the_window_is_opt_in(self) -> None:
+        controller, request = self._controller(
+            gpu=True,
+            reason="spot-EC2 Spot Instance Interruption Warning",
+            allow_gpu_live=True,
+        )
+
+        controller._checkpoint(request)
+
+        self.assertEqual(
+            controller._kubelet_checkpoint.call_args.kwargs["timeout_seconds"], 75
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

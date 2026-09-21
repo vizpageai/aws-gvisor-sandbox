@@ -283,7 +283,10 @@ crash-consistent EBS snapshot after the pod is gone. The restore path waits for
 that asynchronous snapshot if cross-AZ recovery is necessary.
 
 Periodic recovery points bound loss when AWS cannot deliver a final warning:
-ten minutes for CPU and fifteen minutes for GPU by default. The controller also
+ten minutes for CPU and fifteen minutes for GPU by default. The shipped manifest
+sets both to `0`, which turns them off: the sandbox is frozen for the whole dump,
+so a GPU sandbox would spend roughly 143 seconds of every interval unavailable.
+Re-enable them once that freeze is small enough to absorb. The controller also
 detects a missing active node and restores the latest durable point. EBS remains
 the authoritative workspace and is reattached; S3 checkpoint objects use
 version IDs and old versions/snapshots are removed after a replacement is
@@ -344,9 +347,26 @@ the kubelet's `timeout` query parameter aligned with this operation deadline;
 changing only the HTTP read timeout leaves the CRI default (normally 120
 seconds) in effect and cancels large GPU/rootfs checkpoints prematurely. The
 HTTP timeout includes a bounded 10-second response margin. The controller keeps
-its liveness heartbeat fresh while the kubelet/runsc request is blocked. A final
-Spot-warning attempt uses `CHECKPOINT_SPOT_TIMEOUT_SECONDS` (75 seconds by
-default), leaving time to fall back to the latest periodic recovery point.
+its liveness heartbeat fresh while the kubelet/runsc request is blocked.
+
+Not every proactive migration shares a deadline. `CHECKPOINT_SPOT_TIMEOUT_SECONDS`
+(75 seconds by default) applies only to EC2's two-minute Spot *interruption
+warning*. A *rebalance recommendation* is advisory - EC2 need not terminate the
+instance at all - and a Karpenter drain holds the Node until it is empty, so both
+use the ordinary CPU/GPU budgets above. Capping those at the emergency budget cut
+a GPU sandbox off mid-dump and cold-restarted it, discarding the very process
+state the early warning exists to preserve.
+
+A GPU sandbox stays frozen for the whole dump, and the freeze is dominated by
+fixed cost rather than GPU state: the runtime diffs the entire container rootfs
+while the sandbox is paused, so a ~9.6 GB CUDA image costs roughly 143 seconds
+of freeze even when the resulting diff is a few megabytes. That does not fit
+the 120-second interruption window, and an attempt that cannot finish freezes
+the sandbox and still loses it. The controller therefore declines a live GPU
+dump on an interruption warning and recovers the workspace with a cold restart
+instead. Set `CHECKPOINT_SPOT_GPU_LIVE_CHECKPOINT=true` to re-enable the live
+attempt once the dump fits the window.
+
 Periodic requests revalidate Deployment scale, Pod UID, node assignment,
 readiness, and the running sandbox container immediately before calling the
 kubelet; a stale request for a stopped/replaced Pod is completed as skipped

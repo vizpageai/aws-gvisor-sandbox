@@ -149,15 +149,23 @@ spec:
           value: "0"
         - name: CHECKPOINT_PERIODIC_GPU_SECONDS
           value: "0"
-        # GPU state may include tens of GiB of VRAM. Keep user/periodic saves
-        # alive long enough to finish, while bounding a final Spot attempt so
-        # there is time to fall back to the latest periodic recovery point.
+        # Keep user saves and proactive migrations alive long enough to finish.
+        # SPOT_TIMEOUT applies only to EC2's two-minute interruption warning; a
+        # rebalance recommendation and a Karpenter drain are advisory and use the
+        # budgets above, because they usually arrive with minutes to spare.
         - name: CHECKPOINT_CPU_TIMEOUT_SECONDS
           value: "180"
         - name: CHECKPOINT_GPU_TIMEOUT_SECONDS
           value: "900"
         - name: CHECKPOINT_SPOT_TIMEOUT_SECONDS
           value: "75"
+        # A T4 sandbox stays frozen ~143s per dump - the runtime diffs the whole
+        # container rootfs while it is paused - so a live GPU dump cannot finish
+        # inside the 120s interruption window. Attempting one freezes the sandbox
+        # and still loses it, so the controller recovers the workspace instead.
+        # Set to "true" once the dump fits the window.
+        - name: CHECKPOINT_SPOT_GPU_LIVE_CHECKPOINT
+          value: "false"
         - name: CHECKPOINT_RESTORE_TIMEOUT_SECONDS
           value: "900"
         # A restored pod must remain Ready with zero container restarts before
