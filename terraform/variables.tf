@@ -757,3 +757,25 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+
+variable "patched_containerd_s3_uri" {
+  description = "Optional s3:// URI of a containerd build carrying the runsc rootfs-diff skip. Empty keeps the upstream release."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.patched_containerd_s3_uri == "" || can(regex("^s3://", var.patched_containerd_s3_uri))
+    error_message = "patched_containerd_s3_uri must be empty or an s3:// URI."
+  }
+}
+
+variable "patched_containerd_sha256" {
+  description = "SHA-256 of patched_containerd_s3_uri. Required when that URI is set; a mismatch keeps the upstream release."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.patched_containerd_sha256 == "" || can(regex("^[0-9a-f]{64}$", var.patched_containerd_sha256))
+    error_message = "patched_containerd_sha256 must be empty or a 64-character hex digest."
+  }
+}

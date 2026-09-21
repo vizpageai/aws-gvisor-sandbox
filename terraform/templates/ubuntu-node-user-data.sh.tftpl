@@ -65,6 +65,28 @@ curl -fsSLo "$${CONTAINERD_ARCHIVE}" "https://github.com/containerd/containerd/r
 echo "${containerd_sha256}  $${CONTAINERD_ARCHIVE}" | sha256sum -c -
 tar -xzf "$${CONTAINERD_ARCHIVE}" -C /usr/local
 /usr/local/bin/containerd --version | grep -F -- " v${containerd_version} "
+
+# Optionally replace that release with a build carrying
+# patches/containerd-2.2.5-runsc-skip-rootfs-diff.patch, which stops containerd
+# computing an image and rootfs diff that no gVisor restore reads. Those two
+# steps run inside the checkpoint pause and cost a full walk of the image tree,
+# which is ~139s of the ~145s a T4 sandbox spends frozen.
+#
+# Every failure mode keeps the verified release build, so a bad object, a digest
+# mismatch or a binary that cannot report the pinned version leaves the node
+# bootstrapping normally instead of bricking the GPU pool. Empty by default.
+%{ if patched_containerd_s3_uri != "" ~}
+if aws s3 cp "${patched_containerd_s3_uri}" /tmp/containerd-patched \
+  && echo "${patched_containerd_sha256}  /tmp/containerd-patched" | sha256sum -c - \
+  && chmod 0755 /tmp/containerd-patched \
+  && /tmp/containerd-patched --version | grep -F -- " v${containerd_version} "; then
+  install -o root -g root -m 0755 /tmp/containerd-patched /usr/local/bin/containerd
+  echo "installed patched containerd (runsc rootfs-diff skip)"
+else
+  echo "patched containerd rejected; keeping the verified release build" >&2
+fi
+rm -f /tmp/containerd-patched
+%{ endif ~}
 mkdir -p /etc/systemd/system/containerd.service.d
 cat > /etc/systemd/system/containerd.service.d/10-upstream-containerd.conf <<'EOF'
 [Service]

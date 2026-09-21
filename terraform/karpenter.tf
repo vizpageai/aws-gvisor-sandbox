@@ -243,6 +243,8 @@ resource "helm_release" "karpenter_resources" {
         gpu_driver_version     = var.gpu_driver_version
         grid_driver_s3_uri     = ""
         grid_driver_sha256     = ""
+        patched_containerd_s3_uri = var.patched_containerd_s3_uri
+        patched_containerd_sha256 = var.patched_containerd_sha256
       })
       fractionalUserData = templatefile("${path.module}/templates/g6f-node-user-data.sh.tftpl", {
         cluster_name            = module.eks.cluster_name
