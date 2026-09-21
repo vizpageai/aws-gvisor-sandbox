@@ -132,13 +132,13 @@ spec:
       serviceAccountName: gvisor-checkpoint-controller
       containers:
       - name: controller
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:245374d72880086d6ad620ee006578ab13e9df77e5775105d4862b3f5d2bcd13
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:dbc59ee5cc4c90b839bdd11d5f4ccae591b81868f119d93d397b2c6550bb61de
         command: [gvisor-checkpoint-controller]
         env:
         - name: CHECKPOINT_S3_BUCKET
           value: gvisor-chatgpt-artifacts-045064753427-us-east-1
         - name: CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:245374d72880086d6ad620ee006578ab13e9df77e5775105d4862b3f5d2bcd13
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:dbc59ee5cc4c90b839bdd11d5f4ccae591b81868f119d93d397b2c6550bb61de
         - name: CHECKPOINT_SERVICE_ACCOUNT
           value: gvisor-checkpoint-controller
         - name: CHECKPOINT_MAX_BYTES
