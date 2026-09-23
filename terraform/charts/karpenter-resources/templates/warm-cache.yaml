@@ -68,6 +68,32 @@ spec:
 {{- end }}
 {{- end }}
       terminationGracePeriodSeconds: 5
+      volumes:
+        - name: warm-bin
+          emptyDir:
+            sizeLimit: 16Mi
+      initContainers:
+        # Cache containers only exist to keep an image resident, so they must not
+        # depend on the image shipping a shell: distroless images such as the
+        # checkpoint helper have no /bin/sh and would crash-loop. Stage a static
+        # busybox once and run every cache container's sleep from it.
+        - name: stage-sleep
+          image: {{ .Values.cpu.warmPool.sleepImage | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/cp", "/bin/busybox", "/warm-bin/busybox"]
+          resources:
+            requests: {cpu: 5m, memory: 8Mi}
+            limits: {cpu: 50m, memory: 32Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: warm-bin
+              mountPath: /warm-bin
       containers:
         # This low-priority container reserves real schedulable headroom. A
         # sandbox preempts the whole Pod immediately; the replacement Pending
@@ -75,7 +101,11 @@ spec:
         - name: capacity-reserve
           image: {{ index .Values.cpu.warmPool.images 0 | quote }}
           imagePullPolicy: IfNotPresent
-          command: ["/bin/sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600; done"]
+          command: ["/warm-bin/busybox", "sleep", "2147483647"]
+          volumeMounts:
+            - name: warm-bin
+              mountPath: /warm-bin
+              readOnly: true
           resources:
             requests:
               cpu: {{ .Values.cpu.warmPool.reserveCpu | quote }}
@@ -94,10 +124,11 @@ spec:
         - name: cache-{{ $index }}
           image: {{ $image | quote }}
           imagePullPolicy: IfNotPresent
-          command:
-            - /bin/sh
-            - -c
-            - trap 'exit 0' TERM INT; while :; do sleep 3600; done
+          command: ["/warm-bin/busybox", "sleep", "2147483647"]
+          volumeMounts:
+            - name: warm-bin
+              mountPath: /warm-bin
+              readOnly: true
           resources:
             requests:
               cpu: 5m

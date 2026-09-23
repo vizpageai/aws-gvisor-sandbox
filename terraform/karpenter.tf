@@ -180,17 +180,20 @@ resource "helm_release" "karpenter_resources" {
   timeout   = 600
 
   values = [yamlencode({
-    clusterName       = module.eks.cluster_name
-    nodeRole          = module.karpenter[0].node_iam_role_name
-    amiID             = data.aws_ami.ubuntu_eks.id
-    gpuAmiID          = data.aws_ami.ubuntu_eks_gpu.id
-    fractionalAmiID   = var.g6f_prebaked_ami_id
-    rootDeviceName    = data.aws_ami.ubuntu_eks.root_device_name
-    gpuRootDeviceName = data.aws_ami.ubuntu_eks_gpu.root_device_name
-    subnetIDs         = module.vpc.private_subnets
-    gpuSubnetIDs      = concat(module.vpc.private_subnets, aws_subnet.karpenter_gpu_overflow[*].id)
-    securityGroupID   = module.eks.node_security_group_id
-    tags              = local.tags
+    clusterName             = module.eks.cluster_name
+    nodeRole                = module.karpenter[0].node_iam_role_name
+    amiID                   = var.cpu_node_ami_id != "" ? var.cpu_node_ami_id : data.aws_ami.ubuntu_eks.id
+    gpuAmiID                = var.gpu_node_ami_id != "" ? var.gpu_node_ami_id : data.aws_ami.ubuntu_eks_gpu.id
+    gpuRootVolumeGiB        = var.gpu_root_volume_gib
+    gpuRootVolumeThroughput = var.gpu_root_volume_throughput
+    gpuRootVolumeIops       = var.gpu_root_volume_iops
+    fractionalAmiID         = var.g6f_prebaked_ami_id
+    rootDeviceName          = data.aws_ami.ubuntu_eks.root_device_name
+    gpuRootDeviceName       = data.aws_ami.ubuntu_eks_gpu.root_device_name
+    subnetIDs               = module.vpc.private_subnets
+    gpuSubnetIDs            = concat(module.vpc.private_subnets, aws_subnet.karpenter_gpu_overflow[*].id)
+    securityGroupID         = module.eks.node_security_group_id
+    tags                    = local.tags
     # Checkpoints are compatible with the exact patched runsc build, not merely
     # its upstream release. Including the reviewed binary digest in the node
     # label prevents an old checkpoint from being restored by a different local
@@ -208,26 +211,29 @@ resource "helm_release" "karpenter_resources" {
         zone          = var.gvisor_warm_pool_zone
         instanceTypes = var.gvisor_warm_pool_instance_types
         images        = var.gvisor_warm_pool_images
+        sleepImage    = var.gvisor_warm_pool_sleep_image
         reserveCpu    = var.gvisor_warm_pool_reserve_cpu
         reserveMemory = var.gvisor_warm_pool_reserve_memory
       }
       userData = templatefile("${path.module}/templates/gvisor-node-user-data.sh.tftpl", {
-        cluster_name           = module.eks.cluster_name
-        cluster_endpoint       = module.eks.cluster_endpoint
-        cluster_ca             = module.eks.cluster_certificate_authority_data
-        gvisor_release_channel = var.gvisor_release_channel
-        gvisor_release_version = var.gvisor_release_version
-        containerd_version     = var.containerd_version
-        containerd_sha256      = var.containerd_amd64_sha256
-        restore_shim_s3_uri    = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_shim_s3_key}" : ""
-        restore_shim_sha256    = var.enable_checkpoint_restore ? var.checkpoint_restore_shim_sha256 : ""
-        restore_runsc_s3_uri   = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_runsc_s3_key}" : ""
-        restore_runsc_sha256   = var.enable_checkpoint_restore ? var.checkpoint_restore_runsc_sha256 : ""
-        custom_bundle_s3_uri   = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_bundle_s3_key}" : ""
-        custom_bundle_sha256   = var.enable_checkpoint_restore ? var.checkpoint_restore_bundle_sha256 : ""
-        nvproxy_capabilities   = "utility,compute"
-        criu_bundle_s3_uri     = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_criu_bundle_s3_key}" : ""
-        criu_bundle_sha256     = var.enable_checkpoint_restore ? var.checkpoint_criu_bundle_sha256 : ""
+        cluster_name              = module.eks.cluster_name
+        cluster_endpoint          = module.eks.cluster_endpoint
+        cluster_ca                = module.eks.cluster_certificate_authority_data
+        gvisor_release_channel    = var.gvisor_release_channel
+        gvisor_release_version    = var.gvisor_release_version
+        containerd_version        = var.containerd_version
+        containerd_sha256         = var.containerd_amd64_sha256
+        restore_shim_s3_uri       = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_shim_s3_key}" : ""
+        restore_shim_sha256       = var.enable_checkpoint_restore ? var.checkpoint_restore_shim_sha256 : ""
+        restore_runsc_s3_uri      = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_runsc_s3_key}" : ""
+        restore_runsc_sha256      = var.enable_checkpoint_restore ? var.checkpoint_restore_runsc_sha256 : ""
+        custom_bundle_s3_uri      = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_bundle_s3_key}" : ""
+        custom_bundle_sha256      = var.enable_checkpoint_restore ? var.checkpoint_restore_bundle_sha256 : ""
+        nvproxy_capabilities      = "utility,compute"
+        criu_bundle_s3_uri        = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_criu_bundle_s3_key}" : ""
+        criu_bundle_sha256        = var.enable_checkpoint_restore ? var.checkpoint_criu_bundle_sha256 : ""
+        patched_containerd_s3_uri = var.patched_containerd_s3_uri
+        patched_containerd_sha256 = var.patched_containerd_sha256
       })
     }
     gpu = {
@@ -239,25 +245,25 @@ resource "helm_release" "karpenter_resources" {
       fractionalInstanceTypes = var.g6f_instant_gpu_instance_types
       fractionalMaxNodes      = var.g6f_instant_gpu_max_nodes
       userData = templatefile("${path.module}/templates/ubuntu-node-user-data.sh.tftpl", {
-        cluster_name           = module.eks.cluster_name
-        cluster_endpoint       = module.eks.cluster_endpoint
-        cluster_ca             = module.eks.cluster_certificate_authority_data
-        gvisor_release_channel = var.gvisor_release_channel
-        gvisor_release_version = var.gvisor_release_version
-        containerd_version     = var.containerd_version
-        containerd_sha256      = var.containerd_amd64_sha256
-        restore_shim_s3_uri    = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_shim_s3_key}" : ""
-        restore_shim_sha256    = var.enable_checkpoint_restore ? var.checkpoint_restore_shim_sha256 : ""
-        restore_runsc_s3_uri   = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_runsc_s3_key}" : ""
-        restore_runsc_sha256   = var.enable_checkpoint_restore ? var.checkpoint_restore_runsc_sha256 : ""
-        custom_bundle_s3_uri   = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_bundle_s3_key}" : ""
-        custom_bundle_sha256   = var.enable_checkpoint_restore ? var.checkpoint_restore_bundle_sha256 : ""
-        nvproxy_capabilities   = "utility,compute"
-        criu_bundle_s3_uri     = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_criu_bundle_s3_key}" : ""
-        criu_bundle_sha256     = var.enable_checkpoint_restore ? var.checkpoint_criu_bundle_sha256 : ""
-        gpu_driver_version     = var.gpu_driver_version
-        grid_driver_s3_uri     = ""
-        grid_driver_sha256     = ""
+        cluster_name              = module.eks.cluster_name
+        cluster_endpoint          = module.eks.cluster_endpoint
+        cluster_ca                = module.eks.cluster_certificate_authority_data
+        gvisor_release_channel    = var.gvisor_release_channel
+        gvisor_release_version    = var.gvisor_release_version
+        containerd_version        = var.containerd_version
+        containerd_sha256         = var.containerd_amd64_sha256
+        restore_shim_s3_uri       = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_shim_s3_key}" : ""
+        restore_shim_sha256       = var.enable_checkpoint_restore ? var.checkpoint_restore_shim_sha256 : ""
+        restore_runsc_s3_uri      = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_runsc_s3_key}" : ""
+        restore_runsc_sha256      = var.enable_checkpoint_restore ? var.checkpoint_restore_runsc_sha256 : ""
+        custom_bundle_s3_uri      = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_restore_bundle_s3_key}" : ""
+        custom_bundle_sha256      = var.enable_checkpoint_restore ? var.checkpoint_restore_bundle_sha256 : ""
+        nvproxy_capabilities      = "utility,compute"
+        criu_bundle_s3_uri        = var.enable_checkpoint_restore ? "s3://${var.checkpoint_restore_shim_s3_bucket}/${var.checkpoint_criu_bundle_s3_key}" : ""
+        criu_bundle_sha256        = var.enable_checkpoint_restore ? var.checkpoint_criu_bundle_sha256 : ""
+        gpu_driver_version        = var.gpu_driver_version
+        grid_driver_s3_uri        = ""
+        grid_driver_sha256        = ""
         patched_containerd_s3_uri = var.patched_containerd_s3_uri
         patched_containerd_sha256 = var.patched_containerd_sha256
       })

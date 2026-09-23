@@ -60,6 +60,22 @@ curl -fsSLo "$${CONTAINERD_ARCHIVE}" "https://github.com/containerd/containerd/r
 echo "${containerd_sha256}  $${CONTAINERD_ARCHIVE}" | sha256sum -c -
 tar -xzf "$${CONTAINERD_ARCHIVE}" -C /usr/local
 /usr/local/bin/containerd --version | grep -F -- " v${containerd_version} "
+
+# Optionally replace that release with a build carrying
+# patches/containerd-2.2.5-runsc-skip-rootfs-diff.patch. containerd otherwise
+# holds a CPU sandbox paused while it walks the whole image for a rootfs diff no
+# gVisor restore reads - measured at 8.4s of freeze for the python image. Every
+# failure mode keeps the verified release build, so the node still bootstraps.
+%{ if patched_containerd_s3_uri != "" ~}
+if aws s3 cp "${patched_containerd_s3_uri}" /tmp/containerd-patched   && echo "${patched_containerd_sha256}  /tmp/containerd-patched" | sha256sum -c -   && chmod 0755 /tmp/containerd-patched   && /tmp/containerd-patched --version | grep -F -- " v${containerd_version} "; then
+  install -o root -g root -m 0755 /tmp/containerd-patched /usr/local/bin/containerd
+  touch /etc/containerd/.runsc-nodiff-installed
+  echo "installed patched containerd (runsc rootfs-diff skip)"
+else
+  echo "patched containerd rejected; keeping the verified release build" >&2
+fi
+rm -f /tmp/containerd-patched
+%{ endif ~}
 mkdir -p /etc/systemd/system/containerd.service.d
 cat > /etc/systemd/system/containerd.service.d/10-upstream-containerd.conf <<'EOF'
 [Service]
@@ -78,6 +94,26 @@ systemctl daemon-reload
 mkdir -p /etc/containerd
 if [ ! -s /etc/containerd/config.toml ]; then
   containerd config default > /etc/containerd/config.toml
+fi
+
+# containerd cancels a pull that reports no progress for 5 minutes, which a
+# single large layer can exceed while unpacking. Handle both config layouts.
+if ! grep -q 'image_pull_progress_timeout' /etc/containerd/config.toml; then
+  if grep -q '^\[plugins\."io\.containerd\.cri\.v1\.images"\]' /etc/containerd/config.toml; then
+    sed -i '/^\[plugins\."io\.containerd\.cri\.v1\.images"\]$/a image_pull_progress_timeout = "30m"' /etc/containerd/config.toml
+  elif grep -q '^\[plugins\."io\.containerd\.grpc\.v1\.cri"\]' /etc/containerd/config.toml; then
+    sed -i '/^\[plugins\."io\.containerd\.grpc\.v1\.cri"\]$/a image_pull_progress_timeout = "30m"' /etc/containerd/config.toml
+  elif grep -q '^version *= *3' /etc/containerd/config.toml; then
+    printf '
+[plugins."io.containerd.cri.v1.images"]
+image_pull_progress_timeout = "30m"
+' >> /etc/containerd/config.toml
+  else
+    printf '
+[plugins."io.containerd.grpc.v1.cri"]
+image_pull_progress_timeout = "30m"
+' >> /etc/containerd/config.toml
+  fi
 fi
 
 if ! grep -q 'runtimes.runsc' /etc/containerd/config.toml; then

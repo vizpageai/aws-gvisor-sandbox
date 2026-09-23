@@ -768,3 +768,69 @@ variable "patched_containerd_sha256" {
     error_message = "patched_containerd_sha256 must be empty or a 64-character hex digest."
   }
 }
+
+variable "gpu_node_ami_id" {
+  description = "Optional AMI for full-GPU nodes, built by scripts/build-gpu-node-ami.ps1 with the sandbox image already resident. Empty tracks the latest Ubuntu EKS AMI."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.gpu_node_ami_id == "" || can(regex("^ami-[0-9a-f]+$", var.gpu_node_ami_id))
+    error_message = "gpu_node_ami_id must be empty or an ami-... identifier."
+  }
+}
+
+variable "gpu_root_volume_gib" {
+  description = "Root volume size for full-GPU nodes. A baked AMI needs room for the sandbox image on top of the OS."
+  type        = number
+  default     = 80
+
+  validation {
+    condition     = var.gpu_root_volume_gib >= 40 && var.gpu_root_volume_gib <= 400
+    error_message = "gpu_root_volume_gib must be between 40 and 400."
+  }
+}
+
+variable "gpu_root_volume_throughput" {
+  description = "gp3 MiB/s for full-GPU root volumes. A baked AMI faults blocks in from its snapshot, so the gp3 default of 125 would replace the pull it removes."
+  type        = number
+  default     = 125
+
+  validation {
+    condition     = var.gpu_root_volume_throughput >= 125 && var.gpu_root_volume_throughput <= 1000
+    error_message = "gp3 throughput must be between 125 and 1000 MiB/s."
+  }
+}
+
+variable "gpu_root_volume_iops" {
+  description = "gp3 IOPS for full-GPU root volumes."
+  type        = number
+  default     = 3000
+
+  validation {
+    condition     = var.gpu_root_volume_iops >= 3000 && var.gpu_root_volume_iops <= 16000
+    error_message = "gp3 IOPS must be between 3000 and 16000."
+  }
+}
+
+variable "cpu_node_ami_id" {
+  description = "Optional pinned AMI for CPU gVisor nodes. Empty tracks the latest Ubuntu EKS AMI, which moves every CPU node to a new OS image on the next apply."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.cpu_node_ami_id == "" || can(regex("^ami-[0-9a-f]+$", var.cpu_node_ami_id))
+    error_message = "cpu_node_ami_id must be empty or an ami-... identifier."
+  }
+}
+
+variable "gvisor_warm_pool_sleep_image" {
+  description = "Digest-pinned image with a statically linked /bin/busybox. Warm-cache containers run its sleep so cached images need no shell of their own."
+  type        = string
+  default     = "docker.io/library/busybox@sha256:3c6ae8008e2c2eedd141725c30b20d9c36b026eb796688f88205845ef17aa213"
+
+  validation {
+    condition     = can(regex("@sha256:[0-9a-f]{64}$", var.gvisor_warm_pool_sleep_image))
+    error_message = "gvisor_warm_pool_sleep_image must be pinned by digest."
+  }
+}

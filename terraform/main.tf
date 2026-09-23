@@ -147,16 +147,19 @@ module "eks" {
   cluster_enabled_log_types              = ["api", "audit", "authenticator", "controllerManager", "scheduler"]
   cloudwatch_log_group_retention_in_days = 30
 
+  # Pinned rather than most_recent: an unpinned addon upgrades cluster DNS and
+  # networking as a side effect of any apply that touches the cluster, including
+  # targeted applies, which pull module.eks in as a dependency. Bump deliberately.
   cluster_addons = {
     coredns = {
-      most_recent = true
+      addon_version = "v1.14.3-eksbuild.16"
     }
     kube-proxy = {
-      most_recent = true
+      addon_version = "v1.36.0-eksbuild.21"
     }
     vpc-cni = {
       before_compute = true
-      most_recent    = true
+      addon_version  = "v1.23.1-eksbuild.1"
       configuration_values = jsonencode({
         enableNetworkPolicy = "true"
       })
