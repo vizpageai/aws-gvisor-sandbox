@@ -4405,6 +4405,14 @@ explicitly included in your subscription.
                 labels={**spec.labels, **_billing_labels(selected, rate)},
                 ttl_seconds=_plan_ttl(selected, spec.ttl_seconds or 7200),
             )
+            if instant_pool and start:
+                # No ready warm Pod matched this profile. An idle one for another
+                # profile still holds the node's only GPU, so free it rather than
+                # let Karpenter launch a fresh - and on g6f often Spot - node.
+                try:
+                    _neutral_platform().reclaim_idle_warm_capacity(spec)
+                except Exception:
+                    LOGGER.warning("could not reclaim idle warm GPU capacity", exc_info=True)
             handle = _platform().create(_sandbox_name(alias), spec, start=start, wait=False)
             if instant_pool:
                 _replenish_neutral_pool(

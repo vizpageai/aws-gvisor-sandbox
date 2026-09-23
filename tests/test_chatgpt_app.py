@@ -2029,6 +2029,78 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ToolError, "Input should be.*l4-24gb"):
                 await app.call_tool("create_gpu_sandbox", {"sandbox": "gpu-test", "gpu_type": "l4-6gb"})
 
+    async def _instant_gpu_claim_miss(self, *, reclaim_error: Exception | None = None):
+        calls: list[str] = []
+        tenant_platform = MagicMock()
+        tenant_platform.create.side_effect = lambda *a, **k: calls.append("create") or MagicMock(
+            status=MagicMock(return_value=self._status())
+        )
+        neutral_platform = MagicMock()
+        neutral_platform.claim_disposable.return_value = None
+        neutral_platform.reclaim_idle_warm_capacity.side_effect = (
+            reclaim_error if reclaim_error else (lambda *a, **k: calls.append("reclaim") or "node-od")
+        )
+        token = AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+        record = {
+            "identity_hash": "1" * 64,
+            "tenant_id": "2" * 24,
+            "namespace": "tenant-" + "2" * 24,
+            "status": "active",
+            "tenant_resources_status": "active",
+            "tenant_resources_version": server.TENANT_RESOURCES_VERSION,
+            "tenant_resources_plan": "advanced",
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_GPU_ENABLED": "true",
+                    "GVISOR_APP_NEUTRAL_POOL_ENABLED": "true",
+                    "GVISOR_APP_INSTANT_GPU_POOL_ENABLED": "true",
+                },
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_tenant_record", return_value=record),
+            patch.object(server, "_platform", return_value=tenant_platform),
+            patch.object(server, "_neutral_platform", return_value=neutral_platform),
+            patch.object(server, "_ensure_tenant_resources", return_value=record),
+            patch.object(server, "_acquire_neutral_quota", return_value=None),
+            patch.object(server, "_replenish_neutral_pool"),
+        ):
+            app = server.create_app()
+            await app.call_tool(
+                "create_gpu_sandbox",
+                {"sandbox": "blender-gpu", "gpu_type": "l4-3gb", "startup_class": "instant", "workspace_size_gib": 4},
+            )
+        return calls, tenant_platform, neutral_platform
+
+    async def test_instant_gpu_claim_miss_reclaims_idle_warm_gpu_before_creating(self) -> None:
+        """A missed claim must not strand the request behind an idle warm Pod that
+        holds the only GPU on an existing g6f node."""
+
+        calls, tenant_platform, neutral_platform = await self._instant_gpu_claim_miss()
+
+        self.assertEqual(calls, ["reclaim", "create"])
+        reclaimed_spec = neutral_platform.reclaim_idle_warm_capacity.call_args.args[0]
+        created_spec = tenant_platform.create.call_args.args[1]
+        self.assertEqual(reclaimed_spec.gpu, created_spec.gpu)
+        self.assertEqual(reclaimed_spec.resources, created_spec.resources)
+
+    async def test_instant_gpu_still_starts_when_reclaim_fails(self) -> None:
+        calls, tenant_platform, _ = await self._instant_gpu_claim_miss(reclaim_error=RuntimeError("api down"))
+
+        self.assertEqual(calls, ["create"])
+        tenant_platform.create.assert_called_once()
+
     async def test_instant_g6f_gpu_is_disposable_and_skips_ebs(self) -> None:
         platform = MagicMock()
         platform.create.return_value.status.return_value = self._status()

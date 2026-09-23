@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 from kubernetes.stream import stream
+from kubernetes.utils.quantity import parse_quantity
 
 from .types import (
     GPU,
@@ -585,6 +586,94 @@ class SandboxPlatform:
             if current_active:
                 created = [pod.metadata.name for pod in current_active[:count]]
         return created
+
+    def reclaim_idle_warm_capacity(
+        self,
+        spec: SandboxSpec,
+        *,
+        timeout_seconds: int = 60,
+    ) -> str | None:
+        """Free the GPU held by one idle tenant-neutral warm Pod for ``spec``.
+
+        A fractional GPU node exposes a single device, and an idle warm Pod holds
+        it at the same priority as a tenant sandbox, so it is never preempted. A
+        request whose profile had no ready warm match therefore could not use the
+        existing node and made Karpenter launch another, usually on Spot - which,
+        for g6f, has been reclaimed within minutes and taken the non-checkpointable
+        instant sandbox with it. Deleting an idle warm Pod first lets the request
+        start on capacity that is already running; the pool refills in the
+        background.
+
+        Priority classes cannot express this: a warm Pod keeps its priority after
+        it is claimed, so a low-priority warm Pod would stay preemptible while a
+        tenant is using it.
+
+        Returns the freed node, or None when nothing compatible is idle.
+        """
+
+        if spec.gpu is None:
+            return None
+        core = self._core_api()
+        pods = core.list_namespaced_pod(
+            self.namespace,
+            label_selector=f"{WARM_POOL_LABEL}=true,{NEUTRAL_POOL_LABEL}=true",
+        ).items
+        wanted = {
+            "cpu": parse_quantity(spec.resources.cpu),
+            "memory": parse_quantity(spec.resources.memory),
+            spec.gpu.resource_name: parse_quantity(str(spec.gpu.count)),
+        }
+        placement = {**(spec.node_selector or {}), **(spec.gpu.node_selector or {})}
+        candidates: list[tuple[int, str, Any]] = []
+        for pod in pods:
+            if pod.metadata.deletion_timestamp is not None or not self._pod_ready(pod) or not pod.spec.node_name:
+                continue
+            sandbox = next((c for c in pod.spec.containers or [] if c.name == "sandbox"), None)
+            requests = (sandbox.resources.requests or {}) if sandbox and sandbox.resources else {}
+            # The freed Pod must hold at least what the request needs, or the
+            # request would still be unschedulable after it is gone.
+            if any(parse_quantity(str(requests.get(resource, "0"))) < amount for resource, amount in wanted.items()):
+                continue
+            try:
+                labels = core.read_node(pod.spec.node_name).metadata.labels or {}
+            except Exception as exc:
+                if self._status_code(exc) == 404:
+                    continue
+                raise
+            if any(labels.get(key) != value for key, value in placement.items()):
+                continue
+            # Prefer On-Demand: a Spot node is exactly what failed before.
+            spot = 1 if labels.get("karpenter.sh/capacity-type") == "spot" else 0
+            candidates.append((spot, str(pod.metadata.creation_timestamp), pod))
+        for _, _, pod in sorted(candidates, key=lambda item: (item[0], item[1])):
+            try:
+                core.delete_namespaced_pod(
+                    pod.metadata.name,
+                    self.namespace,
+                    body={
+                        "gracePeriodSeconds": 0,
+                        "preconditions": {"resourceVersion": pod.metadata.resource_version},
+                    },
+                )
+            except Exception as exc:
+                # 409: a concurrent claim changed it and now owns it. 404: gone.
+                if self._status_code(exc) in {404, 409}:
+                    continue
+                raise
+            # Wait until the device is actually released. A request created while
+            # the Pod is still terminating is briefly unschedulable, which is
+            # enough for Karpenter to launch the node this exists to avoid.
+            deadline = time.monotonic() + timeout_seconds
+            while time.monotonic() < deadline:
+                try:
+                    core.read_namespaced_pod(pod.metadata.name, self.namespace)
+                except Exception as exc:
+                    if self._status_code(exc) == 404:
+                        return pod.spec.node_name
+                    raise
+                time.sleep(1)
+            return pod.spec.node_name
+        return None
 
     def claim_disposable(
         self,
