@@ -1,0 +1,118 @@
+#!/bin/bash
+# Bakes a full-GPU gVisor node image: the pinned gVisor runtime, the patched
+# containerd, the containerd configuration, and the sandbox images themselves.
+#
+# The sandbox image is the expensive part of a cold node. Pulling the ~9.6 GB
+# CUDA image over the network and unpacking it costs about six minutes, which
+# is most of the time a Spot evacuation is unavailable. Baking it means the
+# blocks arrive with the root volume instead.
+#
+# The NVIDIA driver is deliberately NOT installed here: the GPU Operator owns it
+# and pins the ABI that nvproxy supports. Nodes built from this image keep
+# nvidia.com/gpu.deploy.driver=true.
+set -euxo pipefail
+
+exec > >(tee /var/log/gpu-node-ami-bake.log | logger -t gpu-node-ami-bake -s 2>/dev/console) 2>&1
+export DEBIAN_FRONTEND=noninteractive
+WORKDIR="$(mktemp -d)"
+trap 'rm -rf "$WORKDIR"' EXIT
+cd "$WORKDIR"
+
+apt-get update
+apt-get install -y --no-install-recommends curl ca-certificates
+
+# gVisor runtime: the same reviewed bundle the node user data installs, so a
+# baked node and a bootstrapped node run identical binaries.
+aws s3 cp "__GVISOR_BUNDLE_S3_URI__" gvisor.tar.bz2 --only-show-errors
+echo "__GVISOR_BUNDLE_SHA256__  gvisor.tar.bz2" | sha256sum -c -
+python3 -m tarfile -e gvisor.tar.bz2 .
+install -o root -g root -m 0755 runsc /usr/local/bin/runsc
+install -o root -g root -m 0755 containerd-shim-runsc-v1 /usr/local/bin/containerd-shim-runsc-v1
+if [ -d gvisor-bin ]; then
+  install -o root -g root -d /usr/local/bin/gvisor-bin
+  find gvisor-bin -maxdepth 1 -type f -exec install -o root -g root -m 0755 '{}' /usr/local/bin/gvisor-bin/ \;
+fi
+# Fail the bake rather than ship an image whose runtime cannot drive the driver
+# the GPU Operator will install.
+/usr/local/bin/runsc nvproxy list-supported-drivers | grep -Fx -- "__GPU_DRIVER_VERSION__"
+
+# containerd: the upstream release, then the patched build that skips the rootfs
+# diff for runsc. Same fail-safe as the node user data - a bad digest or a
+# binary that cannot report the pinned version leaves the release in place.
+CONTAINERD_ARCHIVE="containerd-__CONTAINERD_VERSION__-linux-amd64.tar.gz"
+curl -fsSLo "$CONTAINERD_ARCHIVE" "https://github.com/containerd/containerd/releases/download/v__CONTAINERD_VERSION__/$CONTAINERD_ARCHIVE"
+echo "__CONTAINERD_SHA256__  $CONTAINERD_ARCHIVE" | sha256sum -c -
+tar -xzf "$CONTAINERD_ARCHIVE" -C /usr/local
+/usr/local/bin/containerd --version | grep -F -- " v__CONTAINERD_VERSION__ "
+
+__PATCHED_CONTAINERD__
+
+mkdir -p /etc/systemd/system/containerd.service.d /etc/containerd
+cat > /etc/systemd/system/containerd.service.d/10-upstream-containerd.conf <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/containerd
+EOF
+
+if [ ! -s /etc/containerd/config.toml ]; then
+  containerd config default > /etc/containerd/config.toml
+fi
+
+cat > /etc/containerd/runsc-nvproxy.toml <<'EOF'
+[runsc_config]
+  nvproxy = "true"
+  nvproxy-allowed-driver-capabilities = "__NVPROXY_CAPABILITIES__"
+EOF
+
+# containerd cancels a pull that reports no progress for
+# image_pull_progress_timeout (default 5m). Unpacking one multi-GB layer emits
+# no progress, so a cold node loses the pull at about six minutes. Baked nodes
+# rarely pull, but a sandbox image that is not in this AMI still must not die.
+if ! grep -q 'image_pull_progress_timeout' /etc/containerd/config.toml; then
+  if grep -q '^\[plugins\."io\.containerd\.cri\.v1\.images"\]' /etc/containerd/config.toml; then
+    sed -i '/^\[plugins\."io\.containerd\.cri\.v1\.images"\]$/a image_pull_progress_timeout = "30m"' /etc/containerd/config.toml
+  elif grep -q '^\[plugins\."io\.containerd\.grpc\.v1\.cri"\]' /etc/containerd/config.toml; then
+    sed -i '/^\[plugins\."io\.containerd\.grpc\.v1\.cri"\]$/a image_pull_progress_timeout = "30m"' /etc/containerd/config.toml
+  elif grep -q '^version *= *3' /etc/containerd/config.toml; then
+    printf '\n[plugins."io.containerd.cri.v1.images"]\nimage_pull_progress_timeout = "30m"\n' >> /etc/containerd/config.toml
+  else
+    printf '\n[plugins."io.containerd.grpc.v1.cri"]\nimage_pull_progress_timeout = "30m"\n' >> /etc/containerd/config.toml
+  fi
+fi
+
+if ! grep -q 'runtimes.runsc-nvproxy' /etc/containerd/config.toml; then
+  cat >> /etc/containerd/config.toml <<'EOF'
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc-nvproxy]
+  runtime_type = "io.containerd.runsc.v1"
+  pod_annotations = ["dev.gvisor.internal.cpufeatures", "dev.gvisor.internal.restore.*", "dev.gvisor.internal.checkpoint.*"]
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc-nvproxy.options]
+    TypeUrl = "io.containerd.runsc.v1.options"
+    ConfigPath = "/etc/containerd/runsc-nvproxy.toml"
+EOF
+fi
+
+systemctl daemon-reload
+systemctl restart containerd
+
+# Pull the sandbox images into the k8s.io namespace kubelet reads, so a node
+# built from this AMI starts them without touching the registry.
+__PRELOAD_IMAGES__
+
+install -d -m 0755 /etc/gvisor
+cat > /etc/gvisor/gpu-node-image.env <<'EOF'
+GVISOR_BUNDLE_SHA256=__GVISOR_BUNDLE_SHA256__
+CONTAINERD_VERSION=__CONTAINERD_VERSION__
+GPU_DRIVER_VERSION=__GPU_DRIVER_VERSION__
+EOF
+
+# Leave no identity behind: the AMI is cloned onto every future node. Remove
+# only per-instance state. /var/lib/kubelet/kubeconfig is NOT per-instance - the
+# Ubuntu EKS bootstrap ships it as a template and seds the cluster in place, so
+# deleting it makes every node fail to register with "sed: can't read
+# /var/lib/kubelet/kubeconfig".
+apt-get clean
+rm -rf /var/lib/apt/lists/* /var/lib/cloud/instances/* /var/lib/kubelet/pki/*
+cloud-init clean --logs --seed || cloud-init clean --logs
+sync
+shutdown -h now

@@ -97,8 +97,13 @@ spec:
       ebs:
         encrypted: true
         deleteOnTermination: true
-        volumeSize: 80Gi
+        volumeSize: {{ .Values.gpuRootVolumeGiB | default 80 }}Gi
         volumeType: gp3
+        # A baked AMI faults its blocks in from the snapshot on first read, so
+        # gp3's 125 MiB/s default would simply replace the registry pull it
+        # removes. Provision throughput to match.
+        throughput: {{ .Values.gpuRootVolumeThroughput | default 125 }}
+        iops: {{ .Values.gpuRootVolumeIops | default 3000 }}
   userData: |
 {{ .Values.gpu.userData | indent 4 }}
   tags:
