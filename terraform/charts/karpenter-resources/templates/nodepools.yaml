@@ -119,7 +119,13 @@ spec:
         - key: nvidia.com/gpu
           value: "true"
           effect: NoSchedule
-      expireAfter: 720h
+      # The G6f vGPU never obtains a GRID license here, and nvidia-gridd moves
+      # an unlicensed vGPU to "fully restricted" 24h after boot: from then on
+      # every CUDA context fails with CUDA_ERROR_NOT_SUPPORTED while the node
+      # still looks Ready and keeps holding a warm Pod. Replace nodes first.
+      # Instant GPU sandboxes are disposable and capped at 2h, so rotation
+      # costs at most one session per node per day.
+      expireAfter: 22h
       terminationGracePeriod: 2m
       requirements:
         - key: kubernetes.io/os

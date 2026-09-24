@@ -60,7 +60,10 @@ spec:
       ebs:
         encrypted: true
         deleteOnTermination: true
-        volumeSize: 40Gi
+        # 40Gi left ~35GB for images and workspaces: holding the CUDA and
+        # blender sandbox images plus warm-Pod workspaces put g6f nodes into
+        # DiskPressure, which evicted warm and tenant GPU sandboxes.
+        volumeSize: 80Gi
         volumeType: gp3
   userData: |
 {{ .Values.gpu.fractionalUserData | indent 4 }}
