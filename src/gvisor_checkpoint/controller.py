@@ -109,6 +109,15 @@ def _parse_helper_result(logs: str) -> dict[str, Any]:
     return result
 
 
+def _spot_recovery_capacity_type(value: str) -> str | None:
+    value = value.strip().lower()
+    if value == "any":
+        return None
+    if value not in {"spot", "on-demand"}:
+        raise ValueError("CHECKPOINT_SPOT_RECOVERY_CAPACITY_TYPE must be on-demand, spot, or any")
+    return value
+
+
 @dataclass(frozen=True)
 class ControllerConfig:
     bucket: str
@@ -127,6 +136,11 @@ class ControllerConfig:
     spot_checkpoint_timeout_seconds: int = 75
     interruption_poll_seconds: int = 5
     spot_gpu_live_checkpoint: bool = False
+    # Where a Spot-triggered recovery restores to. Spot warnings cluster: a
+    # durable sandbox is pinned to its volume's AZ, and when that AZ's Spot
+    # pools are being reclaimed every Spot replacement is warned again within
+    # minutes, so the sandbox bounces from node to node. None means any.
+    spot_recovery_capacity_type: str | None = "on-demand"
     restore_timeout_seconds: int = 900
     restore_stabilization_seconds: int = 10
     same_az_cpu_timeout_seconds: int = 180
@@ -182,6 +196,9 @@ class ControllerConfig:
                 "CHECKPOINT_SPOT_GPU_LIVE_CHECKPOINT", "false"
             ).strip().lower()
             == "true",
+            spot_recovery_capacity_type=_spot_recovery_capacity_type(
+                os.getenv("CHECKPOINT_SPOT_RECOVERY_CAPACITY_TYPE", "on-demand")
+            ),
             restore_timeout_seconds=int(os.getenv("CHECKPOINT_RESTORE_TIMEOUT_SECONDS", "900")),
             restore_stabilization_seconds=int(
                 os.getenv("CHECKPOINT_RESTORE_STABILIZATION_SECONDS", "10")
@@ -1261,6 +1278,14 @@ class CheckpointController:
             if gpu
             else self.settings.same_az_cpu_timeout_seconds
         )
+        # A Spot-triggered recovery restores off Spot so the next warning does
+        # not immediately move the sandbox again. The restored pod is pinned to
+        # the staged node, so this also decides where the sandbox then runs.
+        capacity_type = (
+            self.settings.spot_recovery_capacity_type
+            if str(request.get("spec", {}).get("reason", "")).startswith("spot-")
+            else None
+        )
         try:
             staged = self._run_helper(
                 "download",
@@ -1272,6 +1297,7 @@ class CheckpointController:
                 deployment=deployment,
                 runtime_release=runtime_release,
                 target_zone=source_zone,
+                capacity_type=capacity_type,
                 timeout=same_az_timeout,
             )
         except TimeoutError:
@@ -1291,6 +1317,7 @@ class CheckpointController:
                 deployment=deployment,
                 runtime_release=runtime_release,
                 excluded_zone=source_zone,
+                capacity_type=capacity_type,
                 timeout=self.settings.restore_timeout_seconds,
             )
         destination_node = self.core.read_node(staged["nodeName"])

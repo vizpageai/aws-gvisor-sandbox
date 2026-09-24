@@ -1433,13 +1433,14 @@ class CheckpointControllerTests(unittest.TestCase):
         # attempt still removes its own pod.
         self.assertEqual(controller.core.delete_namespaced_pod.call_count, 3)
 
-    def test_restore_allows_karpenter_spot_with_on_demand_fallback(self) -> None:
+    def _restore_placement(self, reason: str | None) -> tuple[dict, dict]:
         controller = CheckpointController.__new__(CheckpointController)
         controller.settings = SimpleNamespace(
             bucket="checkpoint-bucket",
             same_az_cpu_timeout_seconds=180,
             same_az_gpu_timeout_seconds=600,
             restore_timeout_seconds=900,
+            spot_recovery_capacity_type="on-demand",
         )
         annotations = {
             f"{LATEST_PREFIX}s3Bucket": "checkpoint-bucket",
@@ -1485,16 +1486,39 @@ class CheckpointControllerTests(unittest.TestCase):
             controller._restore(
                 {
                     "metadata": {"namespace": "tenant-a", "uid": "restore-uid"},
-                    "spec": {"sandbox": "demo", "operation": "restore"},
+                    "spec": {"sandbox": "demo", "operation": "restore", **({"reason": reason} if reason else {})},
                 }
             )
 
-        same_az = controller._run_helper.call_args_list[0].kwargs
-        cross_az = controller._run_helper.call_args_list[1].kwargs
+        return (
+            controller._run_helper.call_args_list[0].kwargs,
+            controller._run_helper.call_args_list[1].kwargs,
+        )
+
+    def test_restore_allows_karpenter_spot_with_on_demand_fallback(self) -> None:
+        same_az, cross_az = self._restore_placement(None)
         self.assertEqual(same_az["target_zone"], "us-east-1a")
-        self.assertNotIn("capacity_type", same_az)
+        self.assertIsNone(same_az["capacity_type"])
         self.assertEqual(cross_az["excluded_zone"], "us-east-1a")
-        self.assertNotIn("capacity_type", cross_az)
+        self.assertIsNone(cross_az["capacity_type"])
+
+    def test_spot_recovery_restores_onto_on_demand(self) -> None:
+        """Warnings cluster in a durable sandbox's AZ: a Spot replacement was
+        warned again within minutes, moving the sandbox three times in 7 min."""
+
+        for reason in ("spot-EC2 Instance Rebalance Recommendation", "spot-EC2 Spot Instance Interruption Warning"):
+            with self.subTest(reason=reason):
+                same_az, cross_az = self._restore_placement(reason)
+                self.assertEqual(same_az["capacity_type"], "on-demand")
+                self.assertEqual(cross_az["capacity_type"], "on-demand")
+
+    def test_spot_recovery_capacity_type_is_configurable(self) -> None:
+        from gvisor_checkpoint.controller import _spot_recovery_capacity_type
+
+        self.assertEqual(_spot_recovery_capacity_type("on-demand"), "on-demand")
+        self.assertIsNone(_spot_recovery_capacity_type("any"))
+        with self.assertRaises(ValueError):
+            _spot_recovery_capacity_type("cheap")
 
     def test_restore_uses_only_explicit_allowlisted_runtime_migration(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)

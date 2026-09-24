@@ -508,6 +508,33 @@ class PlatformResourceTests(unittest.TestCase):
             self.assertEqual(stage, expected)
             self.assertGreaterEqual(age, 29)
 
+    def test_a_sandbox_being_checkpointed_or_restored_is_migrating_not_stopped(self) -> None:
+        custom = MagicMock()
+        custom.list_namespaced_custom_object.return_value = {"items": [
+            {"spec": {"sandbox": "other"}, "status": {"phase": "Running"}},
+            {"spec": {"sandbox": "sandbox-a"}, "status": {"phase": "Completed"}},
+            {"spec": {"sandbox": "sandbox-a", "reason": "spot-EC2 Instance Rebalance Recommendation"},
+             "status": {"phase": "Running"}},
+        ]}
+        with (
+            patch.object(self.platform, "_sandbox_pod", return_value=None),
+            patch.object(self.platform, "_custom_api", return_value=custom),
+        ):
+            self.assertEqual(self.platform.startup_progress("sandbox-a"), ("migrating", None))
+        custom.list_namespaced_custom_object.return_value = {"items": [
+            {"spec": {"sandbox": "sandbox-a"}, "status": {"phase": "Completed"}},
+        ]}
+        durable = SimpleNamespace(metadata=SimpleNamespace(annotations={}), spec=SimpleNamespace(replicas=0))
+        apps = MagicMock()
+        apps.read_namespaced_deployment.return_value = durable
+        with (
+            patch.object(self.platform, "_sandbox_pod", return_value=None),
+            patch.object(self.platform, "_custom_api", return_value=custom),
+            patch.object(self.platform, "_apps_api", return_value=apps),
+            patch.object(self.platform, "_stored_spec", return_value=SandboxSpec()),
+        ):
+            self.assertEqual(self.platform.startup_progress("sandbox-a"), ("stopped", None))
+
     def test_startup_progress_without_a_pod(self) -> None:
         durable = SimpleNamespace(metadata=SimpleNamespace(annotations={}), spec=SimpleNamespace(replicas=1))
         apps = MagicMock()

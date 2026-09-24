@@ -2461,6 +2461,10 @@ _STAGE_MESSAGES = {
     "waiting_for_capacity": "Waiting for compute capacity; a new machine may be starting.",
     "starting_environment": "Capacity is assigned; the environment image is loading.",
     "starting": "The environment is starting.",
+    "migrating": (
+        "The sandbox is being saved and moved to new capacity, with its running processes preserved. "
+        "This happens automatically; do not start or restart it."
+    ),
     "ready": "The sandbox is ready.",
     "stopped": "The sandbox is stopped.",
     "error": "The sandbox failed to start.",
@@ -2478,9 +2482,11 @@ def _ready_wait_seconds() -> float:
     return min(55.0, max(0.0, float(os.getenv("GVISOR_APP_READY_WAIT_SECONDS", "40"))))
 
 
-def _expected_ready_seconds(status: Any) -> int:
+def _expected_ready_seconds(status: Any, *, migrating: bool = False) -> int:
     gpu = getattr(status, "gpu", None) is not None
     persistent = getattr(status, "workspace_type", None) == "ebs"
+    if migrating:
+        return 900 if gpu else 240
     if gpu:
         return 600 if persistent else 180
     return 90 if persistent else 30
@@ -2557,11 +2563,11 @@ def _await_sandbox_ready(
         else:
             status = read_status() if read_status is not None else platform.status(internal_name)
         stage, age = ("ready", None) if status.ready else _startup_stage(platform, internal_name)
-        if status.stopped and stage != "stopped":
+        if status.stopped and stage not in {"stopped", "migrating"}:
             stage = "stopped"
         if stage in {"ready", "stopped", "error"} or time.monotonic() >= deadline:
             break
-        expected = _expected_ready_seconds(status)
+        expected = _expected_ready_seconds(status, migrating=stage == "migrating")
         _report_tool_progress(float(age or 0), float(max(expected, age or 0)), _STAGE_MESSAGES[stage])
         time.sleep(1)
     payload = _status_payload(status, alias)
@@ -2577,7 +2583,7 @@ def _await_sandbox_ready(
         )
     else:
         payload["starting_for_seconds"] = age
-        payload["expected_ready_seconds"] = _expected_ready_seconds(status)
+        payload["expected_ready_seconds"] = _expected_ready_seconds(status, migrating=stage == "migrating")
         payload["next_action"] = _KEEP_WAITING
     return payload
 

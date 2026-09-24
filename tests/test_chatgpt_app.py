@@ -2609,6 +2609,26 @@ class SandboxReadinessTests(unittest.TestCase):
         # Placement never reaches the tenant.
         self.assertNotIn("node_name", payload)
 
+    def test_migration_is_reported_as_keep_waiting_not_stopped(self) -> None:
+        """During an automatic Spot move the Deployment is scaled to zero; telling
+        the model to call start_sandbox would fight the controller."""
+
+        clock = _FakeClock()
+        stopped = SandboxStatus(name="internal", namespace="tenant", phase="Stopped", ready=False, node_name=None,
+                                runtime_class_name="gvisor", image="python@sha256:test", workspace_type="ebs",
+                                workspace_size_gib=8, stopped=True)
+        platform = self._platform(lambda _name: stopped, stage=("migrating", None))
+        with patch.object(server, "time", clock), patch.object(server, "_ready_wait_seconds", return_value=40):
+            payload = server._await_sandbox_ready(platform, "internal", "demo")
+
+        self.assertEqual(payload["stage"], "migrating")
+        self.assertEqual(clock.now, 40)
+        self.assertEqual(payload["expected_ready_seconds"], 240)
+        self.assertIn("wait_for_sandbox", payload["next_action"])
+        self.assertNotIn("start_sandbox", payload["next_action"])
+        command = server._starting_command_payload(payload, "run_command")
+        self.assertIn("Call run_command again", command["next_action"])
+
     def test_startup_failure_returns_immediately(self) -> None:
         clock = _FakeClock()
         platform = self._platform(lambda _name: _readiness_status(), stage=("error", 30))

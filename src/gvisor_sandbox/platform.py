@@ -1211,12 +1211,18 @@ class SandboxPlatform:
 
         Returns (stage, seconds since the Pod was created). Stages are coarse on
         purpose - they reach tenants and must not describe placement:
-        ready, stopped, queued, waiting_for_capacity, starting_environment,
-        starting, or error.
+        ready, migrating, stopped, queued, waiting_for_capacity,
+        starting_environment, starting, or error.
         """
 
         name = self._validate_name(name)
         pod = self._sandbox_pod(name, require=False)
+        if (pod is None or not self._pod_ready(pod)) and self._checkpoint_in_progress(name):
+            # A checkpoint or restore - including an automatic Spot migration -
+            # stops the Deployment first. That is not a stopped sandbox: the
+            # controller brings it back with its processes, so callers must wait
+            # rather than start it themselves.
+            return "migrating", None
         if pod is None:
             deployment = self._apps_api().read_namespaced_deployment(name, self.namespace)
             spec = self._stored_spec(deployment.metadata.annotations or {})
@@ -1242,6 +1248,21 @@ class SandboxPlatform:
         if any(container.state and container.state.running for container in (status.container_statuses or [])):
             return "starting", age
         return "starting_environment", age
+
+    def _checkpoint_in_progress(self, name: str) -> bool:
+        try:
+            items = self._custom_api().list_namespaced_custom_object(
+                CHECKPOINT_GROUP, CHECKPOINT_VERSION, self.namespace, CHECKPOINT_PLURAL
+            ).get("items", [])
+        except Exception:
+            # Stage reporting is best-effort; an unreadable request list must
+            # not turn a status call into an error.
+            return False
+        return any(
+            (item.get("spec") or {}).get("sandbox") == name
+            and (item.get("status") or {}).get("phase", "Pending") in {"Pending", "Running"}
+            for item in items
+        )
 
     def sandbox_spec(self, name: str) -> SandboxSpec:
         deployment = self._apps_api().read_namespaced_deployment(self._validate_name(name), self.namespace)
