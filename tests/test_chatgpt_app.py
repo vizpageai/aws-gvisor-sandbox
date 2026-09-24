@@ -2029,9 +2029,12 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ToolError, "Input should be.*l4-24gb"):
                 await app.call_tool("create_gpu_sandbox", {"sandbox": "gpu-test", "gpu_type": "l4-6gb"})
 
-    async def _instant_gpu_claim_miss(self, *, reclaim_error: Exception | None = None):
+    async def _instant_gpu_claim_miss(self, *, reclaim_error: Exception | None = None, unschedulable: bool = True):
         calls: list[str] = []
         tenant_platform = MagicMock()
+        tenant_platform.disposable_pod_unschedulable.side_effect = (
+            lambda *a, **k: calls.append("unschedulable?") or unschedulable
+        )
         tenant_platform.create.side_effect = lambda *a, **k: calls.append("create") or MagicMock(
             status=MagicMock(return_value=self._status())
         )
@@ -2083,13 +2086,15 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
             )
         return calls, tenant_platform, neutral_platform
 
-    async def test_instant_gpu_claim_miss_reclaims_idle_warm_gpu_before_creating(self) -> None:
+    async def test_instant_gpu_claim_miss_reclaims_idle_warm_gpu_after_queueing(self) -> None:
         """A missed claim must not strand the request behind an idle warm Pod that
-        holds the only GPU on an existing g6f node."""
+        holds the only GPU on an existing g6f node. The tenant Pod is created
+        first so it is already queued when the device is released; otherwise
+        the pool's own refill would take it."""
 
         calls, tenant_platform, neutral_platform = await self._instant_gpu_claim_miss()
 
-        self.assertEqual(calls, ["reclaim", "create"])
+        self.assertEqual(calls, ["create", "unschedulable?", "reclaim"])
         reclaimed_spec = neutral_platform.reclaim_idle_warm_capacity.call_args.args[0]
         created_spec = tenant_platform.create.call_args.args[1]
         self.assertEqual(reclaimed_spec.gpu, created_spec.gpu)
@@ -2098,8 +2103,14 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
     async def test_instant_gpu_still_starts_when_reclaim_fails(self) -> None:
         calls, tenant_platform, _ = await self._instant_gpu_claim_miss(reclaim_error=RuntimeError("api down"))
 
-        self.assertEqual(calls, ["create"])
+        self.assertEqual(calls, ["create", "unschedulable?"])
         tenant_platform.create.assert_called_once()
+
+    async def test_instant_gpu_that_fits_keeps_the_warm_pool(self) -> None:
+        calls, _, neutral_platform = await self._instant_gpu_claim_miss(unschedulable=False)
+
+        self.assertEqual(calls, ["create", "unschedulable?"])
+        neutral_platform.reclaim_idle_warm_capacity.assert_not_called()
 
     async def test_instant_g6f_gpu_is_disposable_and_skips_ebs(self) -> None:
         platform = MagicMock()

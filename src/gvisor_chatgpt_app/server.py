@@ -1769,6 +1769,7 @@ def _platform_for_namespace(
         checkpoint_restore_enabled=checkpoint_restore_enabled,
         checkpoint_helper_image=checkpoint_helper_image,
         checkpoint_helper_config_map=checkpoint_helper_config_map,
+        disposable_gpu_priority_class=os.getenv("GVISOR_APP_GPU_SANDBOX_PRIORITY_CLASS") or None,
     )
 
 
@@ -4405,15 +4406,19 @@ explicitly included in your subscription.
                 labels={**spec.labels, **_billing_labels(selected, rate)},
                 ttl_seconds=_plan_ttl(selected, spec.ttl_seconds or 7200),
             )
+            platform = _platform()
+            handle = platform.create(_sandbox_name(alias), spec, start=start, wait=False)
             if instant_pool and start:
                 # No ready warm Pod matched this profile. An idle one for another
-                # profile still holds the node's only GPU, so free it rather than
-                # let Karpenter launch a fresh - and on g6f often Spot - node.
+                # profile may still hold the node's only GPU; free it rather than
+                # let Karpenter launch a fresh - and on g6f often Spot - node. The
+                # tenant Pod is created first so it is already queued, ahead of
+                # the pool's refill, when the device is released.
                 try:
-                    _neutral_platform().reclaim_idle_warm_capacity(spec)
+                    if platform.disposable_pod_unschedulable(_sandbox_name(alias)):
+                        _neutral_platform().reclaim_idle_warm_capacity(spec)
                 except Exception:
                     LOGGER.warning("could not reclaim idle warm GPU capacity", exc_info=True)
-            handle = _platform().create(_sandbox_name(alias), spec, start=start, wait=False)
             if instant_pool:
                 _replenish_neutral_pool(
                     _neutral_platform(),

@@ -336,7 +336,7 @@ class PlatformResourceTests(unittest.TestCase):
         self.assertEqual(env["SANDBOX_WARM_POOL_IDLE_SECONDS"], "900")
         self.assertEqual(pod.spec.restart_policy, "Never")
 
-    def _gpu_reclaim_fixture(self, pods, node_labels):
+    def _gpu_reclaim_fixture(self, pods):
         spec = SandboxSpec(
             image="blender@sha256:test",
             gpu=GPU(type="l4-3gb", count=1, node_selector={"karpenter.k8s.aws/instance-family": "g6f"}),
@@ -345,74 +345,70 @@ class PlatformResourceTests(unittest.TestCase):
         )
         core = MagicMock()
         core.list_namespaced_pod.return_value.items = pods
-        core.read_node.side_effect = lambda name: SimpleNamespace(metadata=SimpleNamespace(labels=node_labels[name]))
-        core.read_namespaced_pod.side_effect = _ApiError(404)
+        # The app's service account cannot read Nodes; reclaim must not need to.
+        core.read_node.side_effect = _ApiError(403)
         return spec, core
 
     @staticmethod
     def _idle_warm(name, node, *, created="2026-09-23T19:00:00Z", version="1", ready=True, deleting=None,
-                   cpu="1", memory="4Gi", gpu="1"):
+                   cpu="1", memory="4Gi", gpu="1", family="g6f"):
         return SimpleNamespace(
             metadata=SimpleNamespace(name=name, deletion_timestamp=deleting, resource_version=version,
                                      creation_timestamp=created),
-            spec=SimpleNamespace(node_name=node, containers=[SimpleNamespace(
-                name="sandbox",
-                resources=SimpleNamespace(requests={"cpu": cpu, "memory": memory, "nvidia.com/gpu": gpu}),
-            )]),
+            spec=SimpleNamespace(
+                node_name=node,
+                node_selector={"karpenter.k8s.aws/instance-family": family},
+                containers=[SimpleNamespace(
+                    name="sandbox",
+                    resources=SimpleNamespace(requests={"cpu": cpu, "memory": memory, "nvidia.com/gpu": gpu}),
+                )],
+            ),
             status=SimpleNamespace(
                 phase="Running" if ready else "Pending",
                 conditions=[SimpleNamespace(type="Ready", status="True" if ready else "False")],
             ),
         )
 
-    def test_reclaim_frees_an_idle_warm_gpu_on_demand_first(self) -> None:
+    def test_reclaim_frees_the_oldest_idle_warm_gpu_without_reading_nodes(self) -> None:
         """An idle warm Pod holds a g6f node's only GPU at tenant priority, so a
         request without a warm match used to launch a fresh (Spot) node."""
 
-        spot = self._idle_warm("warm-spot", "node-spot", created="2026-09-23T18:00:00Z", version="4")
-        ondemand = self._idle_warm("warm-od", "node-od", created="2026-09-23T19:00:00Z", version="7")
-        g6f = "karpenter.k8s.aws/instance-family"
-        spec, core = self._gpu_reclaim_fixture(
-            [spot, ondemand],
-            {"node-spot": {g6f: "g6f", "karpenter.sh/capacity-type": "spot"},
-             "node-od": {g6f: "g6f", "karpenter.sh/capacity-type": "on-demand"}},
-        )
+        newer = self._idle_warm("warm-new", "node-new", created="2026-09-23T19:00:00Z", version="4")
+        older = self._idle_warm("warm-old", "node-old", created="2026-09-22T19:00:00Z", version="7")
+        spec, core = self._gpu_reclaim_fixture([newer, older])
         with patch.object(self.platform, "_core_api", return_value=core):
-            freed = self.platform.reclaim_idle_warm_capacity(spec, timeout_seconds=5)
+            freed = self.platform.reclaim_idle_warm_capacity(spec)
 
-        self.assertEqual(freed, "node-od")
+        self.assertEqual(freed, "node-old")
         core.delete_namespaced_pod.assert_called_once_with(
-            "warm-od", "sandboxes",
+            "warm-old", "sandboxes",
             body={"gracePeriodSeconds": 0, "preconditions": {"resourceVersion": "7"}},
         )
+        core.read_node.assert_not_called()
         selector = core.list_namespaced_pod.call_args.kwargs["label_selector"]
         self.assertIn("sandbox.platform/neutral-pool=true", selector)
 
     def test_reclaim_skips_warm_pods_that_cannot_host_the_request(self) -> None:
-        g6f = "karpenter.k8s.aws/instance-family"
         pods = [
             self._idle_warm("warm-starting", "n1", ready=False),
             self._idle_warm("warm-deleting", "n2", deleting="2026-09-23T20:00:00Z"),
             self._idle_warm("warm-small", "n3", memory="2Gi"),
-            self._idle_warm("warm-other-gpu", "n4"),
+            self._idle_warm("warm-other-gpu", "n4", family="g6"),
         ]
-        spec, core = self._gpu_reclaim_fixture(
-            pods, {n: {g6f: "g6f"} for n in ("n1", "n2", "n3")} | {"n4": {g6f: "g6"}},
-        )
+        spec, core = self._gpu_reclaim_fixture(pods)
         with patch.object(self.platform, "_core_api", return_value=core):
-            self.assertIsNone(self.platform.reclaim_idle_warm_capacity(spec, timeout_seconds=5))
+            self.assertIsNone(self.platform.reclaim_idle_warm_capacity(spec))
         core.delete_namespaced_pod.assert_not_called()
 
     def test_reclaim_yields_to_a_concurrent_claim(self) -> None:
         """A claim relabels the Pod, changing its resourceVersion; never delete it."""
 
-        g6f = "karpenter.k8s.aws/instance-family"
         first = self._idle_warm("warm-a", "na", created="2026-09-23T18:00:00Z", version="1")
         second = self._idle_warm("warm-b", "nb", created="2026-09-23T19:00:00Z", version="2")
-        spec, core = self._gpu_reclaim_fixture([first, second], {"na": {g6f: "g6f"}, "nb": {g6f: "g6f"}})
+        spec, core = self._gpu_reclaim_fixture([first, second])
         core.delete_namespaced_pod.side_effect = [_ApiError(409), None]
         with patch.object(self.platform, "_core_api", return_value=core):
-            self.assertEqual(self.platform.reclaim_idle_warm_capacity(spec, timeout_seconds=5), "nb")
+            self.assertEqual(self.platform.reclaim_idle_warm_capacity(spec), "nb")
         self.assertEqual(core.delete_namespaced_pod.call_count, 2)
 
     def test_reclaim_is_a_no_op_for_cpu_sandboxes(self) -> None:
@@ -421,6 +417,33 @@ class PlatformResourceTests(unittest.TestCase):
         with patch.object(self.platform, "_core_api", return_value=core):
             self.assertIsNone(self.platform.reclaim_idle_warm_capacity(spec))
         core.list_namespaced_pod.assert_not_called()
+
+    def test_unschedulable_reports_only_a_scheduler_rejection(self) -> None:
+        def pod(node=None, reason=None):
+            conditions = [SimpleNamespace(type="PodScheduled", status="False", reason=reason)] if reason else []
+            return SimpleNamespace(spec=SimpleNamespace(node_name=node), status=SimpleNamespace(conditions=conditions))
+
+        for current, expected in (
+            (pod(reason="Unschedulable"), True),
+            (pod(node="node-a"), False),
+            (pod(), False),
+            (None, False),
+        ):
+            with self.subTest(current=current), patch.object(self.platform, "_sandbox_pod", return_value=current):
+                self.assertIs(self.platform.disposable_pod_unschedulable("sandbox-a", timeout_seconds=0), expected)
+
+    def test_disposable_gpu_pods_queue_ahead_of_warm_refills(self) -> None:
+        platform = SandboxPlatform(namespace="sandboxes", disposable_gpu_priority_class="gvisor-sandbox-first")
+        gpu = SandboxSpec(
+            image="blender@sha256:test",
+            gpu=GPU(type="l4-3gb", count=1),
+            ephemeral_workspace=EphemeralWorkspace(),
+        )
+        cpu = SandboxSpec(image="python@sha256:test", ephemeral_workspace=EphemeralWorkspace())
+
+        self.assertEqual(platform._disposable_pod("tenant", gpu).spec.priority_class_name, "gvisor-sandbox-first")
+        self.assertIsNone(platform._disposable_pod("warm", gpu, warm=True).spec.priority_class_name)
+        self.assertIsNone(platform._disposable_pod("tenant-cpu", cpu).spec.priority_class_name)
 
     def test_warm_pool_prunes_surplus_with_claim_safe_precondition(self) -> None:
         spec = SandboxSpec(

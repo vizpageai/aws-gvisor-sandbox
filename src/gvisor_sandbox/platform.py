@@ -315,6 +315,7 @@ class SandboxPlatform:
         checkpoint_helper_image: str | None = None,
         checkpoint_helper_config_map: str = CUDA_CHECKPOINT_CONFIG_MAP,
         warm_cache_namespace: str | None = WARM_CACHE_NAMESPACE,
+        disposable_gpu_priority_class: str | None = None,
     ) -> None:
         self.namespace = namespace
         self.kube_context = kube_context
@@ -325,6 +326,11 @@ class SandboxPlatform:
         self.checkpoint_helper_image = checkpoint_helper_image
         self.checkpoint_helper_config_map = checkpoint_helper_config_map
         self.warm_cache_namespace = warm_cache_namespace
+        # Orders a tenant's disposable GPU Pod ahead of pending warm-pool refills
+        # for the same scarce device. It must use preemptionPolicy Never: warm
+        # Pods keep their priority once claimed, so a preempting class would
+        # evict sandboxes that tenants are using.
+        self.disposable_gpu_priority_class = disposable_gpu_priority_class
         self._core = None
         self._apps = None
         self._batch = None
@@ -556,7 +562,7 @@ class SandboxPlatform:
             # A claimed Pod retains its original Kubernetes name, so warm names
             # must remain unique. Cross-replica races are converged below.
             slot = f"warm-{key[:8]}-{uuid.uuid4().hex[:8]}"
-            pod = self._disposable_pod(slot, pool_spec)
+            pod = self._disposable_pod(slot, pool_spec, warm=True)
             pod.metadata.labels[KIND_LABEL] = "warm"
             pod.metadata.labels[WARM_POOL_LABEL] = "true"
             pod.metadata.labels[WARM_POOL_KEY_LABEL] = key
@@ -587,12 +593,32 @@ class SandboxPlatform:
                 created = [pod.metadata.name for pod in current_active[:count]]
         return created
 
-    def reclaim_idle_warm_capacity(
-        self,
-        spec: SandboxSpec,
-        *,
-        timeout_seconds: int = 60,
-    ) -> str | None:
+    def disposable_pod_unschedulable(self, name: str, *, timeout_seconds: float = 5) -> bool:
+        """Return True once the scheduler reports a disposable Pod cannot fit.
+
+        False when it was placed, or when the scheduler has not decided within
+        the timeout, so callers never free capacity a request did not need.
+        """
+
+        name = self._validate_name(name)
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            pod = self._sandbox_pod(name, require=False)
+            if pod is not None:
+                if pod.spec.node_name:
+                    return False
+                for condition in (pod.status.conditions if pod.status else None) or []:
+                    if (
+                        condition.type == "PodScheduled"
+                        and condition.status == "False"
+                        and condition.reason == "Unschedulable"
+                    ):
+                        return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.25)
+
+    def reclaim_idle_warm_capacity(self, spec: SandboxSpec) -> str | None:
         """Free the GPU held by one idle tenant-neutral warm Pod for ``spec``.
 
         A fractional GPU node exposes a single device, and an idle warm Pod holds
@@ -600,13 +626,18 @@ class SandboxPlatform:
         request whose profile had no ready warm match therefore could not use the
         existing node and made Karpenter launch another, usually on Spot - which,
         for g6f, has been reclaimed within minutes and taken the non-checkpointable
-        instant sandbox with it. Deleting an idle warm Pod first lets the request
-        start on capacity that is already running; the pool refills in the
-        background.
+        instant sandbox with it. Deleting an idle warm Pod lets the request start
+        on capacity that is already running; the pool refills in the background.
 
-        Priority classes cannot express this: a warm Pod keeps its priority after
-        it is claimed, so a low-priority warm Pod would stay preemptible while a
-        tenant is using it.
+        Call it only after the tenant Pod exists and is unschedulable. The pool
+        reconciler recreates the deleted warm Pod within seconds, so the tenant
+        Pod must already be queued - under ``disposable_gpu_priority_class`` -
+        to win the freed device over that refill and any older pending one.
+
+        Compatibility is read from the warm Pod itself, not its Node: the Pod was
+        scheduled under its nodeSelector, so a selector that includes the
+        request's placement proves the Node satisfies it. This keeps the app's
+        service account without cluster-wide Node access.
 
         Returns the freed node, or None when nothing compatible is idle.
         """
@@ -624,7 +655,7 @@ class SandboxPlatform:
             spec.gpu.resource_name: parse_quantity(str(spec.gpu.count)),
         }
         placement = {**(spec.node_selector or {}), **(spec.gpu.node_selector or {})}
-        candidates: list[tuple[int, str, Any]] = []
+        candidates: list[tuple[str, Any]] = []
         for pod in pods:
             if pod.metadata.deletion_timestamp is not None or not self._pod_ready(pod) or not pod.spec.node_name:
                 continue
@@ -634,18 +665,13 @@ class SandboxPlatform:
             # request would still be unschedulable after it is gone.
             if any(parse_quantity(str(requests.get(resource, "0"))) < amount for resource, amount in wanted.items()):
                 continue
-            try:
-                labels = core.read_node(pod.spec.node_name).metadata.labels or {}
-            except Exception as exc:
-                if self._status_code(exc) == 404:
-                    continue
-                raise
-            if any(labels.get(key) != value for key, value in placement.items()):
+            selector = pod.spec.node_selector or {}
+            if any(selector.get(key) != value for key, value in placement.items()):
                 continue
-            # Prefer On-Demand: a Spot node is exactly what failed before.
-            spot = 1 if labels.get("karpenter.sh/capacity-type") == "spot" else 0
-            candidates.append((spot, str(pod.metadata.creation_timestamp), pod))
-        for _, _, pod in sorted(candidates, key=lambda item: (item[0], item[1])):
+            candidates.append((str(pod.metadata.creation_timestamp), pod))
+        # Oldest first: a Node that has held a warm Pod longest is the least
+        # likely to be a Spot instance about to be reclaimed.
+        for _, pod in sorted(candidates, key=lambda item: item[0]):
             try:
                 core.delete_namespaced_pod(
                     pod.metadata.name,
@@ -660,18 +686,6 @@ class SandboxPlatform:
                 if self._status_code(exc) in {404, 409}:
                     continue
                 raise
-            # Wait until the device is actually released. A request created while
-            # the Pod is still terminating is briefly unschedulable, which is
-            # enough for Karpenter to launch the node this exists to avoid.
-            deadline = time.monotonic() + timeout_seconds
-            while time.monotonic() < deadline:
-                try:
-                    core.read_namespaced_pod(pod.metadata.name, self.namespace)
-                except Exception as exc:
-                    if self._status_code(exc) == 404:
-                        return pod.spec.node_name
-                    raise
-                time.sleep(1)
             return pod.spec.node_name
         return None
 
@@ -1430,13 +1444,16 @@ class SandboxPlatform:
             ),
         )
 
-    def _disposable_pod(self, name: str, spec: SandboxSpec):
+    def _disposable_pod(self, name: str, spec: SandboxSpec, *, warm: bool = False):
         """Render one ownerless Pod that Kubernetes will never recreate."""
 
         from kubernetes import client
 
         deployment = self._deployment(name, spec, replicas=0)
         template = deployment.spec.template
+        pod_spec = self._pod_spec(name, spec, restart_policy="Never")
+        if spec.gpu is not None and not warm and self.disposable_gpu_priority_class:
+            pod_spec.priority_class_name = self.disposable_gpu_priority_class
         return client.V1Pod(
             api_version="v1",
             kind="Pod",
@@ -1446,7 +1463,7 @@ class SandboxPlatform:
                 labels=template.metadata.labels,
                 annotations=template.metadata.annotations,
             ),
-            spec=self._pod_spec(name, spec, restart_policy="Never"),
+            spec=pod_spec,
         )
 
     def _create_disposable_pod(self, name: str, spec: SandboxSpec, *, timeout_seconds: int = 30) -> None:

@@ -1,3 +1,16 @@
+# Queues a tenant's disposable GPU Pod ahead of pending warm-pool refills
+# competing for the same single-device g6f node. preemptionPolicy Never is
+# required: claimed warm Pods keep their priority 0, so a preempting class
+# would evict sandboxes that tenants are using.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: gvisor-sandbox-first
+value: 1
+preemptionPolicy: Never
+globalDefault: false
+description: Tenant disposable GPU sandboxes schedule before idle warm-pool refills; never preempts.
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -811,6 +824,10 @@ spec:
         # of the immutable Pod security context and cannot change at claim.
         - name: GVISOR_APP_INSTANT_GPU_DEVELOPER_POOL_SIZE
           value: "0"
+        # Must name the non-preempting PriorityClass above; never a class that
+        # preempts, or claimed warm Pods (priority 0) become eviction victims.
+        - name: GVISOR_APP_GPU_SANDBOX_PRIORITY_CLASS
+          value: gvisor-sandbox-first
         - name: GVISOR_APP_INSTANT_GPU_POOL_IDLE_SECONDS
           value: "900"
         - name: GVISOR_APP_INSTANT_GPU_CPU_REQUEST
