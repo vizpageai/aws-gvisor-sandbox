@@ -11,7 +11,7 @@ import re
 import shlex
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, fields, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -592,6 +592,66 @@ class SandboxPlatform:
             if current_active:
                 created = [pod.metadata.name for pod in current_active[:count]]
         return created
+
+    def expire_idle_warm_pods(
+        self,
+        *,
+        keep_keys: Collection[str],
+        now: datetime | None = None,
+    ) -> builtins.list[str]:
+        """Delete tenant-neutral warm Pods of unseeded profiles once idle.
+
+        Every claim or miss refills the pool for that exact profile, so each
+        distinct request leaves a warm Pod behind - on g6f, a whole GPU node.
+        Seeded profiles (``keep_keys``) stay warm by design. The in-Pod idle
+        timer cannot enforce this: it signals a PID 1 blocked opening the
+        supervisor FIFO, and the restarted open never lets the trap run.
+
+        A Pod's idle budget is its own SANDBOX_WARM_POOL_IDLE_SECONDS, counted
+        from creation; claimed Pods have already lost the warm label. Deletion
+        is conditional on the listed resourceVersion, so a concurrent claim
+        always wins.
+        """
+
+        now = now or datetime.now(timezone.utc)
+        keep = set(keep_keys)
+        core = self._core_api()
+        pods = core.list_namespaced_pod(
+            self.namespace,
+            label_selector=f"{WARM_POOL_LABEL}=true,{NEUTRAL_POOL_LABEL}=true",
+        ).items
+        expired: builtins.list[str] = []
+        for pod in pods:
+            labels = pod.metadata.labels or {}
+            if labels.get(WARM_POOL_KEY_LABEL) in keep or pod.metadata.deletion_timestamp is not None:
+                continue
+            terminal = (pod.status.phase if pod.status else None) in {"Succeeded", "Failed"}
+            sandbox = next((c for c in pod.spec.containers or [] if c.name == "sandbox"), None)
+            env = {item.name: item.value for item in (sandbox.env or [])} if sandbox else {}
+            try:
+                idle_seconds = int(env.get("SANDBOX_WARM_POOL_IDLE_SECONDS") or 0)
+            except ValueError:
+                idle_seconds = 0
+            created = pod.metadata.creation_timestamp
+            idle = idle_seconds > 0 and created is not None and now - created >= timedelta(seconds=idle_seconds)
+            if not (terminal or idle):
+                continue
+            try:
+                core.delete_namespaced_pod(
+                    pod.metadata.name,
+                    self.namespace,
+                    body={
+                        "gracePeriodSeconds": 0,
+                        "preconditions": {"resourceVersion": pod.metadata.resource_version},
+                    },
+                )
+            except Exception as exc:
+                # 409: claimed since listing. 404: already gone.
+                if self._status_code(exc) in {404, 409}:
+                    continue
+                raise
+            expired.append(pod.metadata.name)
+        return expired
 
     def disposable_pod_unschedulable(self, name: str, *, timeout_seconds: float = 5) -> bool:
         """Return True once the scheduler reports a disposable Pod cannot fit.

@@ -418,6 +418,60 @@ class PlatformResourceTests(unittest.TestCase):
             self.assertIsNone(self.platform.reclaim_idle_warm_capacity(spec))
         core.list_namespaced_pod.assert_not_called()
 
+    def test_expire_idle_warm_pods_keeps_seeded_and_young_profiles(self) -> None:
+        from datetime import datetime, timezone
+
+        now = datetime(2026, 9, 24, 2, 0, tzinfo=timezone.utc)
+
+        def warm(name, key, created, *, phase="Running", idle="900", version="1"):
+            return SimpleNamespace(
+                metadata=SimpleNamespace(
+                    name=name, labels={"sandbox.platform/warm-key": key}, deletion_timestamp=None,
+                    creation_timestamp=datetime.fromisoformat(created), resource_version=version,
+                ),
+                spec=SimpleNamespace(containers=[SimpleNamespace(
+                    name="sandbox",
+                    env=[SimpleNamespace(name="SANDBOX_WARM_POOL_IDLE_SECONDS", value=idle)],
+                )]),
+                status=SimpleNamespace(phase=phase),
+            )
+
+        pods = [
+            warm("seeded-old", "cuda", "2026-09-23T20:00:00+00:00"),
+            warm("refill-old", "blender", "2026-09-24T01:40:00+00:00", version="7"),
+            warm("refill-young", "blender6", "2026-09-24T01:50:00+00:00"),
+            warm("refill-failed", "blender8", "2026-09-24T01:59:00+00:00", phase="Failed", version="3"),
+            warm("refill-no-timer", "other", "2026-09-23T00:00:00+00:00", idle="0"),
+        ]
+        core = MagicMock()
+        core.list_namespaced_pod.return_value.items = pods
+        with patch.object(self.platform, "_core_api", return_value=core):
+            expired = self.platform.expire_idle_warm_pods(keep_keys={"cuda"}, now=now)
+
+        self.assertEqual(expired, ["refill-old", "refill-failed"])
+        core.delete_namespaced_pod.assert_any_call(
+            "refill-old", "sandboxes",
+            body={"gracePeriodSeconds": 0, "preconditions": {"resourceVersion": "7"}},
+        )
+        self.assertIn("sandbox.platform/neutral-pool=true", core.list_namespaced_pod.call_args.kwargs["label_selector"])
+
+    def test_expire_idle_warm_pods_yields_to_a_concurrent_claim(self) -> None:
+        from datetime import datetime, timezone
+
+        pod = SimpleNamespace(
+            metadata=SimpleNamespace(name="warm-a", labels={"sandbox.platform/warm-key": "x"},
+                                     deletion_timestamp=None, resource_version="1",
+                                     creation_timestamp=datetime(2026, 9, 1, tzinfo=timezone.utc)),
+            spec=SimpleNamespace(containers=[SimpleNamespace(
+                name="sandbox", env=[SimpleNamespace(name="SANDBOX_WARM_POOL_IDLE_SECONDS", value="900")])]),
+            status=SimpleNamespace(phase="Running"),
+        )
+        core = MagicMock()
+        core.list_namespaced_pod.return_value.items = [pod]
+        core.delete_namespaced_pod.side_effect = _ApiError(409)
+        with patch.object(self.platform, "_core_api", return_value=core):
+            self.assertEqual(self.platform.expire_idle_warm_pods(keep_keys=set()), [])
+
     def test_unschedulable_reports_only_a_scheduler_rejection(self) -> None:
         def pod(node=None, reason=None):
             conditions = [SimpleNamespace(type="PodScheduled", status="False", reason=reason)] if reason else []

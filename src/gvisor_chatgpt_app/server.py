@@ -1535,11 +1535,15 @@ def _replenish_neutral_pool(platform: SandboxPlatform, spec: SandboxSpec) -> Non
     ).start()
 
 
-def _bootstrap_neutral_pool() -> None:
-    """Seed reviewed common profiles without constructing any tenant identity."""
+def _bootstrap_neutral_pool() -> set[str]:
+    """Seed reviewed common profiles without constructing any tenant identity.
+
+    Returns the warm keys of the seeded profiles, which stay warm indefinitely;
+    any other profile's warm Pod is a per-request refill that must expire.
+    """
 
     if not _neutral_pool_enabled() or not os.getenv("KUBERNETES_SERVICE_HOST"):
-        return
+        return set()
     aliases = [
         value.strip()
         for value in os.getenv("GVISOR_APP_NEUTRAL_POOL_IMAGES", "python,node").split(",")
@@ -1551,6 +1555,7 @@ def _bootstrap_neutral_pool() -> None:
             raise RuntimeError("tenant-neutral pool requires the secure database gateway")
         proxy = DatabaseProxy(image=os.environ["GVISOR_APP_DATABASE_GATEWAY_IMAGE"], dynamic=True)
     platform = _neutral_platform()
+    seeded: set[str] = set()
     for image in aliases:
         spec = SandboxSpec(
             image=_allowed_image(image),
@@ -1568,6 +1573,7 @@ def _bootstrap_neutral_pool() -> None:
                 "gvisor-sandbox/storage": "disposable",
             },
         )
+        seeded.add(platform.disposable_pool_key(_neutral_pool_spec(spec), tenant_neutral=True))
         _replenish_neutral_pool(platform, spec)
 
     if (
@@ -1600,7 +1606,9 @@ def _bootstrap_neutral_pool() -> None:
                     "gvisor-sandbox/storage": "disposable",
                 },
             )
+            seeded.add(platform.disposable_pool_key(_neutral_pool_spec(spec), tenant_neutral=True))
             _replenish_neutral_pool(platform, spec)
+    return seeded
 
 
 def _start_neutral_pool_reconciler() -> None:
@@ -1616,7 +1624,11 @@ def _start_neutral_pool_reconciler() -> None:
         while True:
             time.sleep(interval)
             try:
-                _bootstrap_neutral_pool()
+                seeded = _bootstrap_neutral_pool()
+                # A request for any other profile leaves a refill Pod behind;
+                # on g6f that holds a whole GPU node. Expire it once idle.
+                for name in _neutral_platform().expire_idle_warm_pods(keep_keys=seeded):
+                    LOGGER.info("expired idle warm Pod %s", name)
             except Exception:
                 LOGGER.exception("tenant-neutral pool reconciliation failed")
 

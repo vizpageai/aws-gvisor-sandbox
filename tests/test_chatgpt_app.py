@@ -1249,7 +1249,9 @@ class ChatGptAppTests(unittest.TestCase):
             self.assertEqual(server._cpu_request_for_image("blender"), "2")
 
     def test_blender_neutral_pool_profile_matches_claim_resources(self) -> None:
-        platform = MagicMock()
+        # A real platform: disposable_pool_key is pure, and a mock would make
+        # the seeded-key assertion below pass vacuously.
+        platform = server.SandboxPlatform(namespace="gvisor-instant-pool")
         with (
             patch.dict(
                 os.environ,
@@ -1272,9 +1274,16 @@ class ChatGptAppTests(unittest.TestCase):
                     workspace_size_gib=4,
                 )
             )
-            server._bootstrap_neutral_pool()
+            seeded = server._bootstrap_neutral_pool()
 
         spec = replenish.call_args.args[1]
+        # The reconciler must never expire a seeded profile: its key has to be
+        # the one ensure_disposable_pool labels the Pods with.
+        platform = replenish.call_args.args[0]
+        self.assertIn(
+            platform.disposable_pool_key(server._neutral_pool_spec(spec), tenant_neutral=True),
+            seeded,
+        )
         self.assertEqual(spec.image, server.BLENDER_IMAGE)
         self.assertEqual(spec.resources.cpu, "1")
         self.assertEqual(spec.resources.memory, "2Gi")
