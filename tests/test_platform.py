@@ -472,6 +472,55 @@ class PlatformResourceTests(unittest.TestCase):
         with patch.object(self.platform, "_core_api", return_value=core):
             self.assertEqual(self.platform.expire_idle_warm_pods(keep_keys=set()), [])
 
+    def test_startup_progress_classifies_without_exposing_placement(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        created = datetime.now(timezone.utc) - timedelta(seconds=30)
+
+        def pod(*, node=None, phase="Pending", waiting=None, running=False, ready=False):
+            state = SimpleNamespace(
+                waiting=SimpleNamespace(reason=waiting) if waiting else None,
+                running=SimpleNamespace() if running else None,
+            )
+            return SimpleNamespace(
+                metadata=SimpleNamespace(creation_timestamp=created),
+                spec=SimpleNamespace(node_name=node),
+                status=SimpleNamespace(phase=phase, init_container_statuses=[],
+                                       container_statuses=[SimpleNamespace(state=state)] if (waiting or running) else []),
+                _ready=ready,
+            )
+
+        cases = [
+            (pod(), "waiting_for_capacity"),
+            (pod(node="n1", waiting="ContainerCreating"), "starting_environment"),
+            (pod(node="n1", waiting="ImagePullBackOff"), "error"),
+            (pod(node="n1", phase="Running", running=True), "starting"),
+            (pod(node="n1", phase="Running", running=True, ready=True), "ready"),
+            (pod(node="n1", phase="Failed"), "error"),
+        ]
+        for current, expected in cases:
+            with (
+                self.subTest(expected=expected),
+                patch.object(self.platform, "_sandbox_pod", return_value=current),
+                patch.object(self.platform, "_pod_ready", side_effect=lambda p: p._ready),
+            ):
+                stage, age = self.platform.startup_progress("sandbox-a")
+            self.assertEqual(stage, expected)
+            self.assertGreaterEqual(age, 29)
+
+    def test_startup_progress_without_a_pod(self) -> None:
+        durable = SimpleNamespace(metadata=SimpleNamespace(annotations={}), spec=SimpleNamespace(replicas=1))
+        apps = MagicMock()
+        apps.read_namespaced_deployment.return_value = durable
+        with (
+            patch.object(self.platform, "_sandbox_pod", return_value=None),
+            patch.object(self.platform, "_apps_api", return_value=apps),
+            patch.object(self.platform, "_stored_spec", return_value=SandboxSpec()),
+        ):
+            self.assertEqual(self.platform.startup_progress("sandbox-a"), ("queued", None))
+            durable.spec.replicas = 0
+            self.assertEqual(self.platform.startup_progress("sandbox-a"), ("stopped", None))
+
     def test_unschedulable_reports_only_a_scheduler_rejection(self) -> None:
         def pod(node=None, reason=None):
             conditions = [SimpleNamespace(type="PodScheduled", status="False", reason=reason)] if reason else []

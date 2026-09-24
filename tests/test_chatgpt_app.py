@@ -1397,6 +1397,13 @@ class ChatGptAppTests(unittest.TestCase):
 
 
 class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        # Tool calls wait briefly for readiness; these fakes never become
+        # ready, so do not spend that budget in unit tests.
+        patcher = patch.object(server, "_ready_wait_seconds", return_value=0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _status(self, phase: str = "Pending", ready: bool = False) -> SandboxStatus:
         return SandboxStatus(
             name="internal-name",
@@ -2535,3 +2542,149 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(result[1]["persistent_storage_deleted"])
         self.assertTrue(result[1]["storage_retained"])
+
+
+class _FakeClock:
+    """Deterministic time for the bounded readiness wait."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _readiness_status(*, ready: bool = False, phase: str = "Pending", gpu: GPU | None = None) -> SandboxStatus:
+    return SandboxStatus(
+        name="internal",
+        namespace="tenant",
+        phase=phase,
+        ready=ready,
+        node_name=None,
+        runtime_class_name="gvisor",
+        image="python@sha256:test",
+        gpu=gpu,
+        workspace_type="ephemeral",
+        workspace_size_gib=4,
+    )
+
+
+class SandboxReadinessTests(unittest.TestCase):
+    def _platform(self, statuses, stage=("waiting_for_capacity", 12)):
+        platform = MagicMock()
+        platform.status.side_effect = statuses
+        platform.startup_progress.return_value = stage
+        return platform
+
+    def test_returns_as_soon_as_the_sandbox_is_ready(self) -> None:
+        clock = _FakeClock()
+        platform = self._platform([_readiness_status(), _readiness_status(), _readiness_status(ready=True, phase="Running")])
+        with patch.object(server, "time", clock), patch.object(server, "_ready_wait_seconds", return_value=40):
+            payload = server._await_sandbox_ready(platform, "internal", "demo")
+
+        self.assertTrue(payload["ready"])
+        self.assertEqual(payload["stage"], "ready")
+        self.assertIn("run_python", payload["next_action"])
+        self.assertEqual(clock.now, 2)
+
+    def test_still_starting_tells_the_model_to_keep_waiting(self) -> None:
+        """A bare Pending made models end the turn; the payload must say what to do next."""
+
+        clock = _FakeClock()
+        gpu = GPU(type="l4-3gb", count=1)
+        platform = self._platform(lambda _name: _readiness_status(gpu=gpu))
+        with patch.object(server, "time", clock), patch.object(server, "_ready_wait_seconds", return_value=40):
+            payload = server._await_sandbox_ready(platform, "internal", "demo")
+
+        self.assertFalse(payload["ready"])
+        self.assertEqual(clock.now, 40)
+        self.assertEqual(payload["stage"], "waiting_for_capacity")
+        self.assertEqual(payload["starting_for_seconds"], 12)
+        self.assertEqual(payload["expected_ready_seconds"], 180)
+        self.assertIn("wait_for_sandbox", payload["next_action"])
+        self.assertIn("Do not end your turn", payload["next_action"])
+        # Placement never reaches the tenant.
+        self.assertNotIn("node_name", payload)
+
+    def test_startup_failure_returns_immediately(self) -> None:
+        clock = _FakeClock()
+        platform = self._platform(lambda _name: _readiness_status(), stage=("error", 30))
+        with patch.object(server, "time", clock), patch.object(server, "_ready_wait_seconds", return_value=40):
+            payload = server._await_sandbox_ready(platform, "internal", "demo")
+
+        self.assertEqual(payload["stage"], "error")
+        self.assertEqual(clock.now, 0)
+        self.assertIn("delete_sandbox", payload["next_action"])
+
+    def test_stage_lookup_failures_never_fail_the_tool(self) -> None:
+        platform = self._platform(lambda _name: _readiness_status())
+        platform.startup_progress.side_effect = RuntimeError("api down")
+        payload = server._await_sandbox_ready(platform, "internal", "demo", wait_seconds=0)
+        self.assertEqual(payload["stage"], "starting")
+
+    def test_wait_budget_stays_under_client_tool_timeouts(self) -> None:
+        with patch.dict(os.environ, {"GVISOR_APP_READY_WAIT_SECONDS": "600"}):
+            self.assertEqual(server._ready_wait_seconds(), 55)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(server._ready_wait_seconds(), 40)
+
+    def test_run_tools_do_not_dispatch_into_a_starting_sandbox(self) -> None:
+        payload = server._starting_command_payload(
+            {"ready": False, "stage": "starting_environment", "stage_message": "loading", "expected_ready_seconds": 30},
+            "run_command",
+        )
+        self.assertEqual(payload["status"], "starting")
+        self.assertIn("Call run_command again with the same arguments", payload["next_action"])
+        self.assertIn("Nothing was run yet", payload["next_action"])
+
+
+class SandboxReadinessToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_run_command_waits_then_reports_starting_without_running(self) -> None:
+        platform = MagicMock()
+        platform.status.return_value = _readiness_status()
+        platform.startup_progress.return_value = ("starting_environment", 20)
+        token = AccessToken(token="secret", client_id="chatgpt", scopes=["sandbox:read", "sandbox:write"],
+                            subject="user-123", claims={"iss": "https://identity.example"})
+        with (
+            patch.dict(os.environ, {"GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                                    "GVISOR_APP_DEV_TOKEN": "secret"}, clear=True),
+            patch.object(server, "get_access_token", return_value=token),
+            patch.object(server, "_sandbox_platform", return_value=platform),
+            patch.object(server, "_ready_wait_seconds", return_value=0),
+        ):
+            app = server.create_app()
+            names = {tool.name for tool in await app.list_tools()}
+            result = await app.call_tool("run_command", {"sandbox": "demo", "argv": ["echo", "hi"]})
+
+        self.assertIn("wait_for_sandbox", names)
+        payload = result[1] if isinstance(result, tuple) else result
+        self.assertEqual(payload["status"], "starting")
+        platform.sandbox.assert_not_called()
+
+    async def test_progress_is_reported_from_the_worker_thread(self) -> None:
+        from mcp.server.lowlevel.server import request_ctx
+
+        session = MagicMock()
+        sent = asyncio.Event()
+
+        async def send_progress_notification(**kwargs):
+            session.kwargs = kwargs
+            sent.set()
+
+        session.send_progress_notification = send_progress_notification
+        context = MagicMock(meta=MagicMock(progressToken="tok-1"), session=session, request_id="req-9")
+        ctx_token = request_ctx.set(context)
+        loop_token = server._TOOL_EVENT_LOOP.set(asyncio.get_running_loop())
+        try:
+            await asyncio.to_thread(server._report_tool_progress, 12.0, 180.0, "Waiting for compute capacity")
+        finally:
+            server._TOOL_EVENT_LOOP.reset(loop_token)
+            request_ctx.reset(ctx_token)
+
+        self.assertTrue(sent.is_set())
+        self.assertEqual(session.kwargs["progress_token"], "tok-1")
+        self.assertEqual(session.kwargs["related_request_id"], "req-9")
+        self.assertEqual(session.kwargs["message"], "Waiting for compute capacity")

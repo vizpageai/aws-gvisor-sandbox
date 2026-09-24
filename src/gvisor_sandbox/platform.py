@@ -1206,6 +1206,43 @@ class SandboxPlatform:
             stopped=stopped,
         )
 
+    def startup_progress(self, name: str) -> tuple[str, int | None]:
+        """Classify how far a sandbox has got towards ready, and for how long.
+
+        Returns (stage, seconds since the Pod was created). Stages are coarse on
+        purpose - they reach tenants and must not describe placement:
+        ready, stopped, queued, waiting_for_capacity, starting_environment,
+        starting, or error.
+        """
+
+        name = self._validate_name(name)
+        pod = self._sandbox_pod(name, require=False)
+        if pod is None:
+            deployment = self._apps_api().read_namespaced_deployment(name, self.namespace)
+            spec = self._stored_spec(deployment.metadata.annotations or {})
+            if spec.ephemeral_workspace is not None or (deployment.spec.replicas or 0) == 0:
+                return "stopped", None
+            return "queued", None
+        created = pod.metadata.creation_timestamp
+        age = int((datetime.now(timezone.utc) - created).total_seconds()) if created is not None else None
+        if self._pod_ready(pod):
+            return "ready", age
+        status = pod.status
+        if status is not None and status.phase == "Failed":
+            return "error", age
+        if not pod.spec.node_name:
+            return "waiting_for_capacity", age
+        failing = {"ErrImagePull", "ImagePullBackOff", "CreateContainerError", "CreateContainerConfigError",
+                   "CrashLoopBackOff", "InvalidImageName", "RunContainerError"}
+        statuses = [*(status.init_container_statuses or []), *(status.container_statuses or [])] if status else []
+        for container in statuses:
+            waiting = container.state.waiting if container.state else None
+            if waiting is not None and waiting.reason in failing:
+                return "error", age
+        if any(container.state and container.state.running for container in (status.container_statuses or [])):
+            return "starting", age
+        return "starting_environment", age
+
     def sandbox_spec(self, name: str) -> SandboxSpec:
         deployment = self._apps_api().read_namespaced_deployment(self._validate_name(name), self.namespace)
         return self._stored_spec(deployment.metadata.annotations or {})

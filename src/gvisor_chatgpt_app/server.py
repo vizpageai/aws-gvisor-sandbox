@@ -255,6 +255,9 @@ TERMINAL_KEYS = {
 }
 P = ParamSpec("P")
 R = TypeVar("R")
+# The event loop serving the current tool call. Tools run in a worker thread,
+# so progress notifications must be scheduled back onto this loop.
+_TOOL_EVENT_LOOP: ContextVar[asyncio.AbstractEventLoop | None] = ContextVar("tool_event_loop", default=None)
 
 
 def _offload(function: Callable[P, R]) -> Callable[P, Awaitable[R]]:
@@ -276,7 +279,11 @@ def _offload(function: Callable[P, R]) -> Callable[P, Awaitable[R]]:
                 LOGGER.exception("MCP tool %s failed", function.__name__)
                 raise
 
-        return await asyncio.to_thread(guarded_call)
+        loop_token = _TOOL_EVENT_LOOP.set(asyncio.get_running_loop())
+        try:
+            return await asyncio.to_thread(guarded_call)
+        finally:
+            _TOOL_EVENT_LOOP.reset(loop_token)
 
     return wrapped
 
@@ -2397,6 +2404,156 @@ def _assert_storage_available(storage: EBSBlockStorage, *, exclude: str | None =
         )
 
 
+_STAGE_MESSAGES = {
+    "queued": "The sandbox is queued to start.",
+    "waiting_for_capacity": "Waiting for compute capacity; a new machine may be starting.",
+    "starting_environment": "Capacity is assigned; the environment image is loading.",
+    "starting": "The environment is starting.",
+    "ready": "The sandbox is ready.",
+    "stopped": "The sandbox is stopped.",
+    "error": "The sandbox failed to start.",
+}
+_KEEP_WAITING = (
+    "Still starting - this is normal and is not an error. Do not end your turn or ask the user to check "
+    "back: call wait_for_sandbox with this sandbox now, and repeat until ready is true, then continue the "
+    "user's original request."
+)
+
+
+def _ready_wait_seconds() -> float:
+    """Longest a single tool call blocks on startup; must stay under client timeouts."""
+
+    return min(55.0, max(0.0, float(os.getenv("GVISOR_APP_READY_WAIT_SECONDS", "40"))))
+
+
+def _expected_ready_seconds(status: Any) -> int:
+    gpu = getattr(status, "gpu", None) is not None
+    persistent = getattr(status, "workspace_type", None) == "ebs"
+    if gpu:
+        return 600 if persistent else 180
+    return 90 if persistent else 30
+
+
+def _report_tool_progress(progress: float, total: float | None, message: str) -> None:
+    """Best-effort MCP progress notification from a worker thread.
+
+    Sent only when the client asked for progress (a progressToken); clients that
+    support it can show it and keep a long call alive. Never fails the tool.
+    """
+
+    loop = _TOOL_EVENT_LOOP.get()
+    if loop is None:
+        return
+    try:
+        from mcp.server.lowlevel.server import request_ctx
+
+        context = request_ctx.get()
+    except LookupError:
+        return
+    token = context.meta.progressToken if context.meta else None
+    if token is None:
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(
+            context.session.send_progress_notification(
+                progress_token=token,
+                progress=progress,
+                total=total,
+                message=message,
+                related_request_id=context.request_id,
+            ),
+            loop,
+        ).result(timeout=2)
+    except Exception:
+        LOGGER.debug("could not send tool progress", exc_info=True)
+
+
+def _startup_stage(platform: Any, internal_name: str) -> tuple[str, int | None]:
+    """Best-effort startup stage; describing progress must never fail a tool."""
+
+    try:
+        stage, age = platform.startup_progress(internal_name)
+    except Exception:
+        LOGGER.debug("could not read sandbox startup stage", exc_info=True)
+        return "starting", None
+    if stage not in _STAGE_MESSAGES:
+        return "starting", None
+    return stage, age if isinstance(age, int) else None
+
+
+def _await_sandbox_ready(
+    platform: Any,
+    internal_name: str,
+    alias: str,
+    *,
+    wait_seconds: float | None = None,
+    read_status: Callable[[], Any] | None = None,
+    first_status: Any = None,
+) -> dict[str, Any]:
+    """Wait a bounded time for readiness and tell the model exactly what to do next.
+
+    Every call stays short enough for chat clients' tool timeouts. A sandbox that
+    is still starting returns a stage and an explicit next_action instead of a
+    bare Pending, which models otherwise treat as the end of the task.
+    """
+
+    started = time.monotonic()
+    deadline = started + (_ready_wait_seconds() if wait_seconds is None else wait_seconds)
+    while True:
+        if first_status is not None:
+            status, first_status = first_status, None
+        else:
+            status = read_status() if read_status is not None else platform.status(internal_name)
+        stage, age = ("ready", None) if status.ready else _startup_stage(platform, internal_name)
+        if status.stopped and stage != "stopped":
+            stage = "stopped"
+        if stage in {"ready", "stopped", "error"} or time.monotonic() >= deadline:
+            break
+        expected = _expected_ready_seconds(status)
+        _report_tool_progress(float(age or 0), float(max(expected, age or 0)), _STAGE_MESSAGES[stage])
+        time.sleep(1)
+    payload = _status_payload(status, alias)
+    payload["stage"] = stage
+    payload["stage_message"] = _STAGE_MESSAGES[stage]
+    if stage == "ready":
+        payload["next_action"] = "Ready. Continue the user's request with run_python or run_command."
+    elif stage == "stopped":
+        payload["next_action"] = "The sandbox is stopped. Call start_sandbox if the user wants to use it."
+    elif stage == "error":
+        payload["next_action"] = (
+            "Startup failed. Tell the user, then delete_sandbox and create it again if they want to retry."
+        )
+    else:
+        payload["starting_for_seconds"] = age
+        payload["expected_ready_seconds"] = _expected_ready_seconds(status)
+        payload["next_action"] = _KEEP_WAITING
+    return payload
+
+
+def _await_handle_ready(handle: Any, alias: str) -> dict[str, Any]:
+    return _await_sandbox_ready(handle.platform, handle.name, alias, read_status=handle.status)
+
+
+def _starting_command_payload(readiness: dict[str, Any], tool: str) -> dict[str, Any]:
+    """The run tools' answer while a sandbox is still starting: nothing was run."""
+
+    return {
+        "status": "starting",
+        "ready": False,
+        "stage": readiness.get("stage"),
+        "stage_message": readiness.get("stage_message"),
+        "expected_ready_seconds": readiness.get("expected_ready_seconds"),
+        "output": "",
+        "truncated": False,
+        "next_action": (
+            f"Nothing was run yet because the sandbox is still starting. Call {tool} again with the same "
+            "arguments now (or wait_for_sandbox first); do not end your turn."
+            if readiness.get("stage") not in {"stopped", "error"}
+            else readiness.get("next_action")
+        ),
+    }
+
+
 def _status_payload(status: Any, alias: str) -> dict[str, Any]:
     # Build the public contract from an allowlist. SandboxStatus also contains
     # trusted placement fields (namespace, node, runtime class, and private
@@ -2499,8 +2656,11 @@ def create_app() -> FastMCP:
         "ATL Sandbox",
         instructions=(
             "Use these tools when the user asks to run generated code or retain artifacts in ATL Sandbox. "
-            "Create and lifecycle tools return promptly while capacity starts in the background. "
-            "Poll get_sandbox until ready is true before running code. "
+            "Create and start tools wait briefly and usually return a ready sandbox. If ready is false, the "
+            "sandbox is still starting, which is normal and can take up to 10 minutes for GPU: keep calling "
+            "wait_for_sandbox until ready is true, then finish the user's request in the same turn. Never end "
+            "your turn or ask the user to check back just because a sandbox is starting. Always follow "
+            "next_action in tool results. "
             "Use sandbox automation tools for cron schedules and desired-state control; never request infrastructure access. "
             "For Codex, create a codex sandbox, use device-code login, and interact through durable terminal tools. "
             "When the user asks to receive a generated file, use download_workspace_artifact with either its relative "
@@ -4021,10 +4181,23 @@ explicitly included in your subscription.
     @app.tool(title="Get sandbox status", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
     def get_sandbox(sandbox: str) -> dict[str, Any]:
-        """Inspect one sandbox. Poll this after create/start until ready is true before running code."""
+        """Inspect one sandbox without waiting. To wait for startup, call wait_for_sandbox instead."""
         _require_scope(_read_scope())
         alias = _safe_alias(sandbox)
-        return _status_payload(_sandbox_platform(alias).status(_sandbox_name(alias)), alias)
+        return _await_sandbox_ready(_sandbox_platform(alias), _sandbox_name(alias), alias, wait_seconds=0)
+
+    @app.tool(title="Wait for sandbox", annotations=READ_ONLY, meta=read_auth, structured_output=True)
+    @_offload
+    def wait_for_sandbox(sandbox: str) -> dict[str, Any]:
+        """Wait up to about 40 seconds for a starting sandbox to become ready.
+
+        Call this after create or start whenever ready is false, and keep calling it until ready is true.
+        Startup can take up to 10 minutes for a GPU sandbox; that is expected, not a failure. Never end
+        your turn while a sandbox is starting - follow next_action, then continue the user's request.
+        """
+        _require_scope(_read_scope())
+        alias = _safe_alias(sandbox)
+        return _await_sandbox_ready(_sandbox_platform(alias), _sandbox_name(alias), alias)
 
     @app.tool(title="List available GPU types", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
@@ -4108,7 +4281,7 @@ explicitly included in your subscription.
         with no persistent attachment, checkpoint, automatic object save, or automatic restart after infrastructure
         loss. Scheduled jobs can recreate it and retry infrastructure failures. Use the provided tenant-scoped
         object storage gateway explicitly for any files that must survive.
-        Creation returns promptly; poll get_sandbox until ready is true.
+        Creation waits briefly; if ready is false, call wait_for_sandbox until it is true.
         """
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
@@ -4177,7 +4350,7 @@ explicitly included in your subscription.
                     _replenish_neutral_pool(platform, spec)
                 else:
                     _replenish_instant_pool(platform, spec)
-                return _status_payload(handle.status(), alias)
+                return _await_handle_ready(handle, alias)
             if neutral_eligible:
                 _release_neutral_quota(alias, quota_slot)
 
@@ -4255,7 +4428,7 @@ explicitly included in your subscription.
                 _replenish_neutral_pool(_neutral_platform(), neutral_spec)
             else:
                 _replenish_instant_pool(platform, spec)
-        return _status_payload(handle.status(), alias)
+        return _await_handle_ready(handle, alias)
 
     @app.tool(title="Create Codex sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
@@ -4317,7 +4490,7 @@ explicitly included in your subscription.
             ttl_seconds=_plan_ttl(selected, int(os.getenv("GVISOR_APP_SANDBOX_TTL", "86400"))),
         )
         handle = _platform().create(internal_name, spec, start=start, wait=False)
-        return _status_payload(handle.status(), alias)
+        return _await_handle_ready(handle, alias)
 
     @app.tool(title="Create GPU sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
@@ -4334,9 +4507,9 @@ explicitly included in your subscription.
     ) -> dict[str, Any]:
         """Create an isolated one-GPU ATL sandbox.
 
-        Call list_gpu_types and list_sandbox_environments first, then select gpu_type and a GPU image alias. This returns promptly
-        because GPU capacity can take several minutes to schedule when autoscaling starts from
-        zero. Poll get_sandbox until ready is true, then use run_python to verify torch.cuda or run_command with
+        Call list_gpu_types and list_sandbox_environments first, then select gpu_type and a GPU image alias. This waits briefly,
+        but GPU capacity can take several minutes to schedule when autoscaling starts from
+        zero. If ready is false, keep calling wait_for_sandbox until it is true, then use run_python to verify torch.cuda or run_command with
         nvidia-smi. Use security_profile=developer when apt-get must install system packages; it adds only the
         package-manager capability set. l4-3gb requires startup_class=instant and uses disposable storage with no
         checkpoint, automatic save, or restart after capacity loss. Lower-cost interruptible capacity is preferred
@@ -4400,7 +4573,7 @@ explicitly included in your subscription.
                 raise
             if handle is not None:
                 _replenish_neutral_pool(platform, spec)
-                return _status_payload(handle.status(), alias)
+                return _await_handle_ready(handle, alias)
             _release_neutral_quota(alias, quota_slot)
 
         record = _ensure_tenant_resources(provision_default_storage=not instant)
@@ -4436,7 +4609,7 @@ explicitly included in your subscription.
                     _neutral_platform(),
                     replace(spec, database_proxy=_database_proxy(record, dynamic=True)),
                 )
-            return _status_payload(handle.status(), alias)
+            return _await_handle_ready(handle, alias)
 
         volume = (
             _ensure_user_storage("default", storage_size_gib)
@@ -4482,12 +4655,12 @@ explicitly included in your subscription.
             start=start,
             wait=False,
         )
-        return _status_payload(handle.status(), alias)
+        return _await_handle_ready(handle, alias)
 
     @app.tool(title="Start sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
     def start_sandbox(sandbox: str) -> dict[str, Any]:
-        """Begin starting a sandbox and return promptly. Poll get_sandbox until ready is true."""
+        """Start a stopped sandbox, waiting briefly for it. If ready is false, call wait_for_sandbox until it is."""
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
         platform = _sandbox_platform(alias)
@@ -4512,13 +4685,13 @@ explicitly included in your subscription.
                 raise ValueError(
                     "a stopped instant sandbox is disposable; delete and create it again to claim a pristine slot"
                 )
-            return _status_payload(current, alias)
+            return _await_sandbox_ready(platform, internal_name, alias)
         current = platform.status(internal_name)
         if not current.stopped:
             # Start is idempotent. In particular, do not reconcile and replace a
             # live Deployment or enqueue another restore when ChatGPT retries a
             # request whose previous response was lost.
-            return _status_payload(current, alias)
+            return _await_sandbox_ready(platform, internal_name, alias)
         if billing_enabled():
             if (
                 spec.labels.get("gvisor-sandbox/billing") != "true"
@@ -4583,8 +4756,8 @@ explicitly included in your subscription.
                 "checkpoint_request": request["metadata"]["name"],
                 "poll_with": "get_checkpoint_operation",
             }
-        status = platform.start(internal_name, wait=False)
-        return _status_payload(status, alias)
+        started = platform.start(internal_name, wait=False)
+        return _await_sandbox_ready(platform, internal_name, alias, first_status=started)
 
     @app.tool(title="Attach sandbox object storage", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
@@ -4686,8 +4859,12 @@ explicitly included in your subscription.
             raise ValueError("code exceeds 256 KB")
         if not 1 <= timeout_seconds <= int(os.getenv("GVISOR_APP_MAX_RUN_SECONDS", "900")):
             raise ValueError("timeout_seconds is outside the configured limit")
+        platform = _sandbox_platform(sandbox)
+        readiness = _await_sandbox_ready(platform, _sandbox_name(sandbox), sandbox)
+        if not readiness["ready"]:
+            return _starting_command_payload(readiness, "run_python")
         try:
-            result = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run_python(
+            result = platform.sandbox(_sandbox_name(sandbox)).run_python(
                 code, timeout_seconds=timeout_seconds
             )
         except CommandStillRunning as exc:
@@ -4713,8 +4890,12 @@ explicitly included in your subscription.
         _require_scope(_write_scope())
         if not argv or len(argv) > 128 or any(len(item) > 8192 for item in argv):
             raise ValueError("argv must contain 1-128 bounded arguments")
+        platform = _sandbox_platform(sandbox)
+        readiness = _await_sandbox_ready(platform, _sandbox_name(sandbox), sandbox)
+        if not readiness["ready"]:
+            return _starting_command_payload(readiness, "run_command")
         try:
-            result = _sandbox_platform(sandbox).sandbox(_sandbox_name(sandbox)).run(
+            result = platform.sandbox(_sandbox_name(sandbox)).run(
                 argv, timeout_seconds=timeout_seconds
             )
         except CommandStillRunning as exc:
