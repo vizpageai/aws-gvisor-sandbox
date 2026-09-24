@@ -275,7 +275,9 @@ class _RegistryClient:
         for _attempt in range(6):
             request = urllib.request.Request(url, method=method, headers={"Accept": accept})
             if self.token:
-                request.add_header("Authorization", f"Bearer {self.token}")
+                # Registries redirect blob reads to a CDN. The token is for the
+                # registry only: never forward it, and signed CDN URLs reject it.
+                request.add_unredirected_header("Authorization", f"Bearer {self.token}")
             try:
                 with urllib.request.urlopen(request, timeout=10) as response:
                     headers = {key.lower(): value for key, value in response.headers.items()}
@@ -299,7 +301,11 @@ class _RegistryClient:
                     continue
                 if exc.code in {401, 403, 404}:
                     raise ImageNotAllowed(f"{self.host}/{self.repository} was not found or is not public") from exc
-                raise
+                raise ImageNotAllowed(
+                    f"could not verify {self.host}/{self.repository} (registry answered {exc.code}); try again"
+                ) from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                raise ImageNotAllowed(f"could not reach {self.host} to verify the image; try again") from exc
         raise ImageNotAllowed(f"{self.host}/{self.repository} refused anonymous access")
 
     def _token(self, challenge: str) -> str:

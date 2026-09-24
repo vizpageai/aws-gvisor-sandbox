@@ -235,3 +235,45 @@ class ServerImageChoiceTests(unittest.TestCase):
             # ...while an arbitrary trusted image is never pooled or resolved here.
             self.assertFalse(server._neutral_pool_eligible(image="python:3.13-slim", **eligible))
         resolve.assert_not_called()
+
+
+class RegistryClientTests(unittest.TestCase):
+    def test_token_is_never_forwarded_on_redirect(self) -> None:
+        client = images._RegistryClient("registry-1.docker.io", "mathworks/matlab")
+        client.token = "secret-token"
+        seen = []
+
+        class _Response:
+            headers = {"Content-Type": "application/json"}
+
+            def read(self, _limit):
+                return b"{}"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def urlopen(request, timeout):
+            seen.append(request)
+            return _Response()
+
+        with patch("urllib.request.urlopen", urlopen):
+            client.get("blobs/sha256:" + "c" * 64, accept="*/*")
+        self.assertEqual(seen[0].unredirected_hdrs.get("Authorization"), "Bearer secret-token")
+        self.assertNotIn("Authorization", seen[0].headers)
+
+    def test_unexpected_registry_failures_become_clean_refusals(self) -> None:
+        import urllib.error
+
+        client = images._RegistryClient("registry-1.docker.io", "vendor/tool")
+        error = urllib.error.HTTPError("https://x", 400, "Bad Request", {}, None)
+        with patch("urllib.request.urlopen", side_effect=error), self.assertRaisesRegex(
+            images.ImageNotAllowed, "could not verify"
+        ):
+            client.get("manifests/1", accept="*/*")
+        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("down")), self.assertRaisesRegex(
+            images.ImageNotAllowed, "could not reach"
+        ):
+            client.get("manifests/1", accept="*/*")
