@@ -138,3 +138,25 @@ resource "aws_iam_role_policy" "sandbox_automations" {
   role   = var.chatgpt_app_iam_role_name
   policy = data.aws_iam_policy_document.sandbox_automations[0].json
 }
+
+# Sandbox creation pins a trusted image tag to its digest before any Pod is
+# created. For first-party images that lookup is ecr:DescribeImages, limited to
+# the sandbox image repositories; it grants no pull, push, or layer access.
+data "aws_iam_policy_document" "chatgpt_sandbox_images" {
+  count = var.enable_chatgpt_multi_tenancy ? 1 : 0
+
+  statement {
+    sid       = "ResolveSandboxImageDigests"
+    effect    = "Allow"
+    actions   = ["ecr:DescribeImages"]
+    resources = ["arn:${data.aws_partition.current.partition}:ecr:${var.region}:${data.aws_caller_identity.current.account_id}:repository/${var.sandbox_image_repository_prefix}*"]
+  }
+}
+
+resource "aws_iam_role_policy" "chatgpt_sandbox_images" {
+  count = var.enable_chatgpt_multi_tenancy ? 1 : 0
+
+  name   = "${var.name}-chatgpt-sandbox-images"
+  role   = var.chatgpt_app_iam_role_name
+  policy = data.aws_iam_policy_document.chatgpt_sandbox_images[0].json
+}

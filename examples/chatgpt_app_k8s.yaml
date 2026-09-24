@@ -795,6 +795,21 @@ spec:
           value: gvisor-gp3-encrypted
         - name: GVISOR_APP_STORAGE_RECONCILE_TIMEOUT_SECONDS
           value: "20"
+        # Besides the catalog aliases, users may create sandboxes from any image
+        # whose repository matches one of these patterns. Tags are pinned to a
+        # digest at creation; Docker Official Images are pulled from their
+        # byte-identical ECR Public mirror to stay clear of Docker Hub limits.
+        # Only list sources you trust to run in tenant sandboxes.
+        - name: GVISOR_APP_TRUSTED_IMAGE_SOURCES
+          value: docker.io/library/*,public.ecr.aws/docker/library/*,045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-*,docker.io/mathworks/*,docker.io/pytorch/*,docker.io/nvidia/cuda,docker.io/tensorflow/tensorflow,docker.io/continuumio/*
+        # Compressed size cap. CPU nodes have ~35 GB for all images and
+        # workspaces; images unpack to roughly 2-3x their compressed size.
+        - name: GVISOR_APP_MAX_IMAGE_GIB
+          value: "6"
+        # Add first-party images here (pinned by digest) to give them an alias:
+        # [{"alias": "codex", "image": "...@sha256:...", "description": "...", "cpu": true, "gpu": false}]
+        - name: GVISOR_APP_IMAGE_CATALOG
+          value: "[]"
         - name: GVISOR_APP_ALLOWED_IMAGES
           value: docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65,docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03,docker.io/library/gcc@sha256:3ae15afe768b06d0c0fe088d822ba5f8045c26630bdacc8d8e7713cf5d8e7289,docker.io/library/rust@sha256:f75071363e7f4771769d4cf81b1b7b290e607f4d4459e8731f6abdcee9982dc8,045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:3f659f1ad356397ad92e23ad9adeca913dc4899d618163f39b05f00b831163cc
         - name: GVISOR_APP_CODEX_IMAGE

@@ -834,3 +834,14 @@ variable "gvisor_warm_pool_sleep_image" {
     error_message = "gvisor_warm_pool_sleep_image must be pinned by digest."
   }
 }
+
+variable "sandbox_image_repository_prefix" {
+  description = "ECR repository name prefix of first-party sandbox images the app may resolve by tag."
+  type        = string
+  default     = "gvisor-sandbox-"
+
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9._/-]*$", var.sandbox_image_repository_prefix))
+    error_message = "sandbox_image_repository_prefix must be a non-empty ECR repository name prefix."
+  }
+}

@@ -49,6 +49,7 @@ from gvisor_sandbox import (
     SecurityProfile,
 )
 
+from . import images as sandbox_images
 from .app_exposure import (
     PublicApp,
     PublicAppResources,
@@ -159,6 +160,23 @@ DEFAULT_GPU_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox
 GPU_IMAGE_ALIASES = {
     "cuda": DEFAULT_GPU_IMAGE,
     "blender-gpu": BLENDER_IMAGE,
+}
+CPU_IMAGE_DESCRIPTIONS = {
+    "python": "Python 3.12",
+    "node": "Node.js 24",
+    "cpp": "GCC C/C++ toolchain",
+    "rust": "Rust toolchain",
+    "blender": (
+        "Blender headless modeling, export, CPU rendering, and external FFmpeg encoding. "
+        "Use Cycles or Workbench for CPU renders; Eevee is not optimized "
+        "for the headless CPU runtime. For the fastest warm start, use "
+        "startup_class=instant, security_profile=restricted, memory_gib=2, "
+        "and workspace_size_gib=4."
+    ),
+}
+GPU_IMAGE_DESCRIPTIONS = {
+    "cuda": "CUDA 12.8 development environment",
+    "blender-gpu": "Blender with an attached GPU for Cycles CUDA rendering",
 }
 DEFAULT_CODEX_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:ca7ee2bcd059fbeac67d706502611a1a1754f5668973b2b2e0f6e3a04bb1350f"
 TENANT_RESOURCES_VERSION = "20260919.2"
@@ -1246,34 +1264,61 @@ def _public_site_prefix(site: str, release: str) -> str:
     return f"sites/{_tenant_id()}/{_safe_alias(site)}/{release}"
 
 
+def _image_catalog() -> dict[str, sandbox_images.CatalogEntry]:
+    """Built-in environment aliases plus operator entries from GVISOR_APP_IMAGE_CATALOG."""
+
+    builtin = [
+        sandbox_images.CatalogEntry(alias, image, CPU_IMAGE_DESCRIPTIONS.get(alias, ""), cpu=True, gpu=False)
+        for alias, image in CPU_IMAGE_ALIASES.items()
+    ] + [
+        sandbox_images.CatalogEntry(alias, image, GPU_IMAGE_DESCRIPTIONS.get(alias, ""), cpu=False, gpu=True)
+        for alias, image in GPU_IMAGE_ALIASES.items()
+    ]
+    return sandbox_images.load_catalog(builtin)
+
+
+def _exact_allowed_images(variable: str, defaults: list[str]) -> set[str]:
+    return {value.strip() for value in os.getenv(variable, ",".join(defaults)).split(",") if value.strip()}
+
+
+def _image_choice_error(exc: Exception, *, gpu: bool) -> ValueError:
+    aliases = [entry.alias for entry in _image_catalog().values() if (entry.gpu if gpu else entry.cpu)]
+    sources = ", ".join(sandbox_images.trusted_sources()) or "none"
+    return ValueError(
+        f"{exc}. Use an environment alias ({', '.join(aliases)}) or an image from a trusted source "
+        f"({sources}); call list_sandbox_environments for details."
+    )
+
+
 def _allowed_image(image: str) -> str:
+    """Resolve a CPU image choice to a pinned reference, or refuse it."""
+
     requested = image.strip().lower()
     alias = CPU_IMAGE_TAG_ALIASES.get(requested, requested)
-    resolved = CPU_IMAGE_ALIASES.get(alias, image.strip())
-    allowed = {
-        value.strip()
-        for value in os.getenv("GVISOR_APP_ALLOWED_IMAGES", ",".join(CPU_IMAGE_ALIASES.values())).split(",")
-        if value.strip()
-    }
-    if resolved not in allowed:
-        raise ValueError(f"image is not allowed; choose one of: {', '.join(CPU_IMAGE_ALIASES)}")
-    return resolved
+    entry = _image_catalog().get(alias)
+    if entry is not None and entry.cpu:
+        return entry.image
+    if image.strip() in _exact_allowed_images("GVISOR_APP_ALLOWED_IMAGES", list(CPU_IMAGE_ALIASES.values())):
+        return image.strip()
+    try:
+        return sandbox_images.resolve_trusted(image).image
+    except sandbox_images.ImageNotAllowed as exc:
+        raise _image_choice_error(exc, gpu=False) from None
 
 
 def _allowed_gpu_image(image: str) -> str:
+    """Resolve a GPU image choice to a pinned reference, or refuse it."""
+
     requested = image.strip().lower()
-    resolved = GPU_IMAGE_ALIASES.get(requested, image.strip())
-    allowed = {
-        value.strip()
-        for value in os.getenv(
-            "GVISOR_APP_ALLOWED_GPU_IMAGES",
-            ",".join(GPU_IMAGE_ALIASES.values()),
-        ).split(",")
-        if value.strip()
-    }
-    if resolved not in allowed:
-        raise ValueError(f"GPU image is not allowed; choose one of: {', '.join(GPU_IMAGE_ALIASES)}")
-    return resolved
+    entry = _image_catalog().get(requested)
+    if entry is not None and entry.gpu:
+        return entry.image
+    if image.strip() in _exact_allowed_images("GVISOR_APP_ALLOWED_GPU_IMAGES", list(GPU_IMAGE_ALIASES.values())):
+        return image.strip()
+    try:
+        return sandbox_images.resolve_trusted(image).image
+    except sandbox_images.ImageNotAllowed as exc:
+        raise _image_choice_error(exc, gpu=True) from None
 
 
 def _cpu_request_for_image(image: str) -> str:
@@ -1481,10 +1526,17 @@ def _neutral_pool_eligible(
         for value in os.getenv("GVISOR_APP_NEUTRAL_POOL_IMAGES", "python,node").split(",")
         if value.strip()
     }
-    requested = image.strip().lower()
-    requested = CPU_IMAGE_TAG_ALIASES.get(requested, requested)
-    resolved = CPU_IMAGE_ALIASES.get(requested, image.strip())
-    eligible_images = {CPU_IMAGE_ALIASES.get(CPU_IMAGE_TAG_ALIASES.get(value, value), value) for value in aliases}
+    catalog = _image_catalog()
+
+    def cpu_catalog_image(value: str) -> str:
+        alias = CPU_IMAGE_TAG_ALIASES.get(value.strip().lower(), value.strip().lower())
+        entry = catalog.get(alias)
+        return entry.image if entry is not None and entry.cpu else value.strip()
+
+    # Only catalog aliases are pooled; an arbitrary trusted image is never
+    # resolved here, so eligibility checks make no registry requests.
+    resolved = cpu_catalog_image(image)
+    eligible_images = {cpu_catalog_image(value) for value in aliases}
     return (
         resolved in eligible_images and security_profile == "restricted" and memory_gib == 2 and workspace_size_gib == 4
     )
@@ -4228,35 +4280,28 @@ explicitly included in your subscription.
     @app.tool(title="List sandbox environments", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
     def list_sandbox_environments() -> dict[str, Any]:
-        """List administrator-approved image aliases accepted by CPU and GPU sandbox creation."""
+        """List environment aliases and the trusted image sources accepted by sandbox creation.
+
+        Pass an alias, or any image reference from a trusted source (for example "python:3.13-slim" or
+        "mathworks/matlab:r2026b"), as image to create_sandbox or create_gpu_sandbox.
+        """
 
         _require_scope(_read_scope())
+        catalog = _image_catalog().values()
+        sources = list(sandbox_images.trusted_sources())
         return {
-            "cpu": [
-                {"image": "python", "description": "Python 3.12"},
-                {"image": "node", "description": "Node.js 24"},
-                {"image": "cpp", "description": "GCC C/C++ toolchain"},
-                {"image": "rust", "description": "Rust toolchain"},
-                {
-                    "image": "blender",
-                    "description": (
-                        "Blender headless modeling, export, CPU rendering, and external FFmpeg encoding. "
-                        "Use Cycles or Workbench for CPU renders; Eevee is not optimized "
-                        "for the headless CPU runtime. For the fastest warm start, use "
-                        "startup_class=instant, security_profile=restricted, memory_gib=2, "
-                        "and workspace_size_gib=4."
-                    ),
-                },
-            ],
-            "gpu": [
-                {"image": "cuda", "description": "CUDA 12.8 development environment"},
-                {
-                    "image": "blender-gpu",
-                    "description": "Blender with an attached GPU for Cycles CUDA rendering",
-                },
-            ],
-            "custom_images_allowed": False,
-            "selection": "Pass an image alias to create_sandbox or create_gpu_sandbox.",
+            "cpu": [{"image": entry.alias, "description": entry.description} for entry in catalog if entry.cpu],
+            "gpu": [{"image": entry.alias, "description": entry.description} for entry in catalog if entry.gpu],
+            "custom_images_allowed": bool(sources),
+            "trusted_image_sources": sources,
+            "custom_image_rules": (
+                "Any image whose repository matches a trusted source may be passed as image, with a tag or "
+                "@sha256 digest; tags are pinned to a digest when the sandbox is created. The image must be "
+                "linux/amd64, include /bin/sh, and be at most "
+                f"{sandbox_images.max_image_bytes() // 1024**3} GiB compressed. Its ENTRYPOINT is not run: "
+                "start programs with run_command. Large images take longer to start the first time."
+            ),
+            "selection": "Pass an alias or a trusted image reference to create_sandbox or create_gpu_sandbox.",
         }
 
     @app.tool(title="Create sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
