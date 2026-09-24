@@ -218,6 +218,46 @@ class BillingPlanTests(unittest.TestCase):
         )
 
 
+    def test_consume_skips_neutral_quota_slots_sharing_the_tenant_index(self) -> None:
+        table = MagicMock()
+        slot = {
+            "identity_hash": "neutral-slot#tenant#0",
+            "record_type": "neutral_sandbox_slot",
+            "tenant_id": "tenant",
+        }
+        account = {
+            "identity_hash": "identity",
+            "tenant_id": "tenant",
+            "billing_version": 0,
+            "billing_included_microusd": 1_000_000,
+            "billing_purchased_microusd": 0,
+            "billing_metered_through": {},
+        }
+        table.query.side_effect = [
+            {"Items": [slot], "LastEvaluatedKey": {"identity_hash": slot["identity_hash"]}},
+            {"Items": [account]},
+        ]
+        table.get_item.return_value = {"Item": account}
+
+        funded = billing.BillingStore(table).consume("tenant", "sandbox", 1000, 1060, 80_000)
+
+        self.assertTrue(funded)
+        table.get_item.assert_called_once_with(Key={"identity_hash": "identity"}, ConsistentRead=True)
+        self.assertEqual(
+            table.query.call_args_list[1].kwargs["ExclusiveStartKey"],
+            {"identity_hash": "neutral-slot#tenant#0"},
+        )
+
+    def test_tenant_account_never_returns_a_quota_slot(self) -> None:
+        table = MagicMock()
+        table.query.return_value = {
+            "Items": [{"identity_hash": "neutral-slot#tenant#0", "record_type": "neutral_sandbox_slot"}]
+        }
+
+        with self.assertRaises(KeyError):
+            billing.BillingStore(table).tenant_account("tenant")
+
+
 class StripeEventTests(unittest.TestCase):
     def test_paid_credit_checkout_is_fulfilled_once_by_store(self) -> None:
         store = MagicMock()

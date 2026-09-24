@@ -165,14 +165,21 @@ class BillingStore:
     def tenant_account(self, tenant_id: str) -> dict[str, Any]:
         from boto3.dynamodb.conditions import Key
 
-        items = self.table.query(
-            IndexName="tenant-id-index",
-            KeyConditionExpression=Key("tenant_id").eq(tenant_id),
-            Limit=1,
-        ).get("Items", [])
-        if not items:
-            raise KeyError("billing tenant does not exist")
-        return items[0]
+        # The index also holds tenant-neutral quota slots, which carry the
+        # tenant_id but no credit. Taking the first match could read one as a
+        # zero-balance account and stop a funded sandbox, so skip them.
+        kwargs: dict[str, Any] = {
+            "IndexName": "tenant-id-index",
+            "KeyConditionExpression": Key("tenant_id").eq(tenant_id),
+        }
+        while True:
+            response = self.table.query(**kwargs)
+            for item in response.get("Items", []):
+                if "record_type" not in item and not str(item.get("identity_hash", "")).startswith("neutral-slot#"):
+                    return item
+            if "LastEvaluatedKey" not in response:
+                raise KeyError("billing tenant does not exist")
+            kwargs["ExclusiveStartKey"] = response["LastEvaluatedKey"]
 
     def require_credit(self, tenant: dict[str, str]) -> dict[str, Any]:
         account = self.ensure_account(tenant)
@@ -195,20 +202,14 @@ class BillingStore:
 
         if through <= started or rate_microusd_hour <= 0:
             return True
-        from boto3.dynamodb.conditions import Key
         from botocore.exceptions import ClientError
 
-        results = self.table.query(
-            IndexName="tenant-id-index",
-            KeyConditionExpression=Key("tenant_id").eq(tenant_id),
-            Limit=1,
-        ).get("Items", [])
-        if not results:
-            raise KeyError("billing tenant is not indexed yet")
+        try:
+            identity_hash = self.tenant_account(tenant_id)["identity_hash"]
+        except KeyError:
+            raise KeyError("billing tenant is not indexed yet") from None
         for _ in range(5):
-            item = self.table.get_item(
-                Key={"identity_hash": results[0]["identity_hash"]}, ConsistentRead=True
-            ).get("Item", {})
+            item = self.table.get_item(Key={"identity_hash": identity_hash}, ConsistentRead=True).get("Item", {})
             if "billing_metered_through" not in item:
                 try:
                     self.table.update_item(
