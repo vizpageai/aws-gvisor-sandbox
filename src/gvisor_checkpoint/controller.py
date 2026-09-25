@@ -160,6 +160,8 @@ class ControllerConfig:
     # the work in that window was measured to run twice. GPU is excluded until
     # cuda-checkpoint is verified against stopped processes.
     freeze_before_stop: bool = True
+    # Opt-in until cuda-checkpoint is verified against SIGSTOPped processes.
+    freeze_gpu: bool = False
     restore_timeout_seconds: int = 900
     restore_stabilization_seconds: int = 10
     same_az_cpu_timeout_seconds: int = 180
@@ -219,6 +221,7 @@ class ControllerConfig:
                 os.getenv("CHECKPOINT_SPOT_RECOVERY_CAPACITY_TYPE", "on-demand")
             ),
             freeze_before_stop=os.getenv("CHECKPOINT_FREEZE_BEFORE_STOP", "true").strip().lower() == "true",
+            freeze_gpu=os.getenv("CHECKPOINT_FREEZE_GPU", "false").strip().lower() == "true",
             restore_timeout_seconds=int(os.getenv("CHECKPOINT_RESTORE_TIMEOUT_SECONDS", "900")),
             restore_stabilization_seconds=int(
                 os.getenv("CHECKPOINT_RESTORE_STABILIZATION_SECONDS", "10")
@@ -1085,7 +1088,11 @@ class CheckpointController:
         # the trusted uploader can retrieve the host artifact after compute is
         # scaled to zero.
         reservation = self._reserve_restore_node(pod.spec.node_name) if stop_after else None
-        frozen = stop_after and not gpu and self.settings.freeze_before_stop
+        frozen = (
+            stop_after
+            and self.settings.freeze_before_stop
+            and (not gpu or getattr(self.settings, "freeze_gpu", False))
+        )
         try:
             if frozen:
                 self._signal_sandbox(namespace, pod.metadata.name, "STOP", thaw_after_seconds=checkpoint_timeout + 120)
