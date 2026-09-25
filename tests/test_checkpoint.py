@@ -328,6 +328,31 @@ class CheckpointControllerTests(unittest.TestCase):
                 {"nvidiaDriverVersion": "590.48.01"},
             )
 
+    def test_restored_pod_is_thawed_once_as_soon_as_it_is_ready(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(restore_stabilization_seconds=10)
+        controller._heartbeat = MagicMock()
+        ready = SimpleNamespace(
+            metadata=SimpleNamespace(uid="uid-1", name="pod-1", deletion_timestamp=None),
+            status=SimpleNamespace(
+                phase="Running",
+                conditions=[SimpleNamespace(type="Ready", status="True")],
+                container_statuses=[SimpleNamespace(restart_count=0, state=SimpleNamespace(terminated=None))],
+            ),
+        )
+        controller.core = MagicMock()
+        controller.core.list_namespaced_pod.return_value.items = [ready]
+        clock = iter(range(0, 1000, 5))
+        thawed = []
+        with patch("gvisor_checkpoint.controller.time.monotonic", lambda: next(clock)), patch(
+            "gvisor_checkpoint.controller.time.sleep"
+        ):
+            pod = controller._wait_pod_ready("ns", "sb", 600, on_first_ready=thawed.append)
+
+        self.assertIs(pod, ready)
+        # Thawed on the first Ready observation, before stabilization, exactly once.
+        self.assertEqual(thawed, [ready])
+
     def test_restore_wait_requires_stable_ready_pod(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
         controller.settings = SimpleNamespace(restore_stabilization_seconds=10)
@@ -405,6 +430,7 @@ class CheckpointControllerTests(unittest.TestCase):
             checkpoint_cpu_timeout_seconds=180,
             checkpoint_gpu_timeout_seconds=900,
             spot_checkpoint_timeout_seconds=75,
+            freeze_before_stop=True,
         )
         events: list[str] = []
         deployment = SimpleNamespace(
@@ -461,6 +487,11 @@ class CheckpointControllerTests(unittest.TestCase):
         controller._kubelet_checkpoint = MagicMock(
             side_effect=lambda *_args, **_kwargs: events.append("checkpoint")
         )
+        # Processes are frozen before the dump so nothing written between the
+        # dump and the stop reaches the volume and replays after restore.
+        controller._signal_sandbox = MagicMock(
+            side_effect=lambda _ns, _pod, signal, **_kwargs: events.append(f"signal-{signal}")
+        )
         controller._stop_sandbox = MagicMock(
             side_effect=lambda *_args: events.append("stop")
         )
@@ -494,12 +525,13 @@ class CheckpointControllerTests(unittest.TestCase):
 
         self.assertEqual(
             events,
-            ["reserve", "checkpoint", "stop", "upload", "release", "snapshot"],
+            ["reserve", "signal-STOP", "checkpoint", "stop", "upload", "release", "snapshot"],
         )
         self.assertEqual(
             controller._kubelet_checkpoint.call_args.kwargs["timeout_seconds"],
             180,
         )
+        self.assertEqual(controller._signal_sandbox.call_args.kwargs["thaw_after_seconds"], 300)
 
     def test_stale_periodic_checkpoint_is_completed_without_calling_kubelet(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
@@ -2239,6 +2271,7 @@ class SpotDeadlineBudgetTests(unittest.TestCase):
             checkpoint_gpu_timeout_seconds=900,
             spot_checkpoint_timeout_seconds=75,
             spot_gpu_live_checkpoint=allow_gpu_live,
+            freeze_before_stop=True,
         )
         resources = (
             client.V1ResourceRequirements(limits={"nvidia.com/gpu": "1"}) if gpu else None
@@ -2299,6 +2332,7 @@ class SpotDeadlineBudgetTests(unittest.TestCase):
         controller._reserve_restore_node = MagicMock(return_value="reservation")
         controller._release_restore_node = MagicMock()
         controller._kubelet_checkpoint = MagicMock()
+        controller._signal_sandbox = MagicMock()
         controller._stop_sandbox = MagicMock()
         controller._run_helper = MagicMock(
             return_value={
@@ -2351,6 +2385,29 @@ class SpotDeadlineBudgetTests(unittest.TestCase):
         self.assertEqual(
             controller._kubelet_checkpoint.call_args.kwargs["timeout_seconds"], 75
         )
+
+    def test_cpu_stop_checkpoint_freezes_processes_but_gpu_does_not(self) -> None:
+        controller, request = self._controller(gpu=False, reason="spot-EC2 Instance Rebalance Recommendation")
+        controller._checkpoint(request)
+        controller._signal_sandbox.assert_called_once()
+        self.assertEqual(controller._signal_sandbox.call_args.args[2], "STOP")
+
+        controller, request = self._controller(
+            gpu=True, reason="spot-EC2 Instance Rebalance Recommendation", allow_gpu_live=True
+        )
+        controller._checkpoint(request)
+        controller._signal_sandbox.assert_not_called()
+
+    def test_a_failed_dump_never_leaves_the_live_sandbox_frozen(self) -> None:
+        controller, request = self._controller(gpu=False, reason="spot-EC2 Instance Rebalance Recommendation")
+        controller._kubelet_checkpoint.side_effect = RuntimeError("dump failed")
+        controller._thaw_quietly = MagicMock()
+
+        with self.assertRaisesRegex(RuntimeError, "dump failed"):
+            controller._checkpoint(request)
+
+        controller._thaw_quietly.assert_called_once()
+        controller._stop_sandbox.assert_not_called()
 
     def test_interruption_warning_never_freezes_a_gpu_sandbox_it_cannot_save(self) -> None:
         """A dump that cannot finish in the window costs the freeze and the sandbox."""

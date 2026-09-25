@@ -91,6 +91,11 @@ rules:
 - apiGroups: [""]
   resources: [pods, pods/log, persistentvolumeclaims, persistentvolumes]
   verbs: [create, get, list, watch, patch, delete]
+# Freeze (SIGSTOP) a sandbox's processes just before a stopping checkpoint and
+# thaw them after restore, so writes after the memory dump never replay.
+- apiGroups: [""]
+  resources: [pods/exec]
+  verbs: [create, get]
 - apiGroups: [""]
   resources: [nodes]
   verbs: [delete, get, list, watch, patch]

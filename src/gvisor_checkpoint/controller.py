@@ -9,6 +9,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
@@ -141,6 +142,13 @@ class ControllerConfig:
     # pools are being reclaimed every Spot replacement is warned again within
     # minutes, so the sandbox bounces from node to node. None means any.
     spot_recovery_capacity_type: str | None = "on-demand"
+    # Freeze every sandbox process (SIGSTOP) before a checkpoint that stops the
+    # sandbox, and thaw it (SIGCONT) once restored. The runtime checkpoints with
+    # --leave-running, so without this, writes between the memory dump and the
+    # stop reach the persistent volume while restore rewinds memory to the dump:
+    # the work in that window was measured to run twice. GPU is excluded until
+    # cuda-checkpoint is verified against stopped processes.
+    freeze_before_stop: bool = True
     restore_timeout_seconds: int = 900
     restore_stabilization_seconds: int = 10
     same_az_cpu_timeout_seconds: int = 180
@@ -199,6 +207,7 @@ class ControllerConfig:
             spot_recovery_capacity_type=_spot_recovery_capacity_type(
                 os.getenv("CHECKPOINT_SPOT_RECOVERY_CAPACITY_TYPE", "on-demand")
             ),
+            freeze_before_stop=os.getenv("CHECKPOINT_FREEZE_BEFORE_STOP", "true").strip().lower() == "true",
             restore_timeout_seconds=int(os.getenv("CHECKPOINT_RESTORE_TIMEOUT_SECONDS", "900")),
             restore_stabilization_seconds=int(
                 os.getenv("CHECKPOINT_RESTORE_STABILIZATION_SECONDS", "10")
@@ -1061,13 +1070,22 @@ class CheckpointController:
         # the trusted uploader can retrieve the host artifact after compute is
         # scaled to zero.
         reservation = self._reserve_restore_node(pod.spec.node_name) if stop_after else None
+        frozen = stop_after and not gpu and self.settings.freeze_before_stop
         try:
-            self._kubelet_checkpoint(
-                pod.spec.node_name,
-                namespace,
-                pod.metadata.name,
-                timeout_seconds=checkpoint_timeout,
-            )
+            if frozen:
+                self._signal_sandbox(namespace, pod.metadata.name, "STOP", thaw_after_seconds=checkpoint_timeout + 120)
+            try:
+                self._kubelet_checkpoint(
+                    pod.spec.node_name,
+                    namespace,
+                    pod.metadata.name,
+                    timeout_seconds=checkpoint_timeout,
+                )
+            except Exception:
+                if frozen:
+                    # The sandbox stays live after a failed dump; never leave it frozen.
+                    self._thaw_quietly(namespace, pod.metadata.name)
+                raise
             # The patched shim uses --leave-running so periodic recovery points
             # do not interrupt live sandboxes. For an explicit stop or Spot
             # handoff, stop immediately after the state file is committed before
@@ -1108,6 +1126,7 @@ class CheckpointController:
             "podSpecSha256": source_spec_digest,
             "supervisorVersion": supervisor_version,
             "supervisorSha256": supervisor_sha256,
+            "frozenForCheckpoint": "true" if frozen else "false",
             "createdAt": datetime.now(timezone.utc).isoformat(),
             **snapshot,
         }
@@ -1212,6 +1231,76 @@ class CheckpointController:
                 remove=("workspaceSnapshotRequired",),
             )
         return metadata
+
+    def _signal_sandbox(
+        self, namespace: str, pod_name: str, signal: str, *, thaw_after_seconds: int | None = None
+    ) -> str:
+        """Send SIGSTOP/SIGCONT to every process in the sandbox container.
+
+        kill -1 reaches all processes in the container's PID namespace except
+        PID 1 and the caller; the supervisor at PID 1 is idle while its children
+        are stopped. Before stopping, a detached watchdog is started that thaws
+        everything after thaw_after_seconds, so a controller crash between
+        freeze and dump can never leave a live sandbox frozen.
+        """
+
+        if signal not in {"STOP", "CONT"}:
+            raise ValueError("signal must be STOP or CONT")
+        # Portable across shells: dash's kill rejects the -1 "all processes"
+        # target, so walk /proc and signal every PID but 1 and this shell. Two
+        # passes catch anything forked while the first pass was running.
+        each = (
+            'for d in /proc/[0-9]*; do p=${d#/proc/}; '
+            '[ "$p" = 1 ] || [ "$p" = "$$" ] || kill -s %s "$p" 2>/dev/null; done; '
+        )
+        watchdog = ""
+        if signal == "STOP" and thaw_after_seconds:
+            # Started after the freeze, so it is not itself stopped.
+            watchdog = (
+                f"(setsid sh -c 'sleep {int(thaw_after_seconds)}; "
+                + (each % "CONT").replace("'", "'\''").replace("$$", "$PPID")
+                + "' </dev/null >/dev/null 2>&1 &) ; "
+            )
+        # Thaw twice as well: PTY proxies such as script(1) stop themselves again
+        # when they notice a child that is still stopped, so resume once more
+        # after every child has been continued.
+        pause = "sleep 0.2; " if signal == "CONT" else ""
+        script = (
+            (each % signal)
+            + pause
+            + (each % signal)
+            + watchdog
+            + "n=0; for f in /proc/[0-9]*/stat; do { read -r _ _ st _ < \"$f\"; } 2>/dev/null || continue; "
+            "case \"$st\" in T|t) n=$((n+1));; esac; done; echo \"stopped=$n\""
+        )
+        from kubernetes.stream import stream
+
+        # stream() patches the API client it is given; keep it off the shared one.
+        api = client.CoreV1Api(client.ApiClient())
+        output = stream(
+            api.connect_get_namespaced_pod_exec,
+            pod_name,
+            namespace,
+            container="sandbox",
+            command=["sh", "-c", script],
+            stderr=True,
+            stdin=False,
+            stdout=True,
+            tty=False,
+            _request_timeout=20,
+        )
+        LOGGER.info(
+            "signalled sandbox processes",
+            extra={"namespace": namespace, "pod": pod_name, "signal": signal, "result": str(output).strip()[-64:]},
+        )
+        return str(output)
+
+    def _thaw_quietly(self, namespace: str, pod_name: str) -> None:
+        try:
+            self._signal_sandbox(namespace, pod_name, "CONT")
+        except Exception:
+            LOGGER.warning("could not thaw sandbox processes", exc_info=True,
+                           extra={"namespace": namespace, "pod": pod_name})
 
     def _stop_sandbox(self, namespace: str, sandbox: str) -> None:
         deployment = self._managed_deployment(namespace, sandbox)
@@ -1388,7 +1477,15 @@ class CheckpointController:
                 ]
             self.apps.patch_namespaced_deployment(sandbox, namespace, patch)
             self.apps.patch_namespaced_deployment_scale(sandbox, namespace, {"spec": {"replicas": 1}})
-            pod = self._wait_pod_ready(namespace, sandbox, self.settings.restore_timeout_seconds)
+            # Thaw as soon as the restored pod is Ready rather than after the
+            # stabilization window, so freezing adds no downtime. SIGCONT is a
+            # no-op for processes that were not stopped.
+            pod = self._wait_pod_ready(
+                namespace,
+                sandbox,
+                self.settings.restore_timeout_seconds,
+                on_first_ready=lambda ready: self._thaw_quietly(namespace, ready.metadata.name),
+            )
             if migration:
                 self._finalize_workspace_migration(namespace, sandbox, migration)
             else:
@@ -2231,10 +2328,17 @@ class CheckpointController:
         stage = "after node assignment" if progress_deadline is not None else "while scheduling"
         raise TimeoutError(f"checkpoint helper {name} timed out {stage}")
 
-    def _wait_pod_ready(self, namespace: str, sandbox: str, timeout: int) -> Any:
+    def _wait_pod_ready(
+        self,
+        namespace: str,
+        sandbox: str,
+        timeout: int,
+        on_first_ready: Callable[[Any], None] | None = None,
+    ) -> Any:
         deadline = time.monotonic() + timeout
         ready_uid: str | None = None
         ready_since: float | None = None
+        notified: set[str] = set()
         while time.monotonic() < deadline:
             self._heartbeat()
             pods = self.core.list_namespaced_pod(
@@ -2255,6 +2359,9 @@ class CheckpointController:
                     )
                     uid = str(pod.metadata.uid or pod.metadata.name)
                     now = time.monotonic()
+                    if on_first_ready is not None and not unhealthy and uid not in notified:
+                        notified.add(uid)
+                        on_first_ready(pod)
                     if unhealthy:
                         ready_uid = None
                         ready_since = None
