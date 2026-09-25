@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -2646,10 +2647,8 @@ class AlreadyHandledRequestTests(unittest.TestCase):
                              "reason": "spot-EC2 Instance Rebalance Recommendation"},
                 }
                 controller = self._controller(request, SandboxAlreadyHandled(message))
-                try:
+                with contextlib.suppress(Exception):
                     controller.reconcile_once()
-                except Exception:
-                    pass
                 controller._recover_to_durable_checkpoint.assert_not_called()
                 controller._cold_restart.assert_not_called()
                 final = controller._set_status.call_args_list[-1].args
@@ -2663,8 +2662,6 @@ class AlreadyHandledRequestTests(unittest.TestCase):
                      "reason": "spot-EC2 Spot Instance Interruption Warning"},
         }
         controller = self._controller(request, RuntimeError("sandbox pod changed or stopped before checkpoint"))
-        try:
+        with contextlib.suppress(Exception):
             controller.reconcile_once()
-        except Exception:
-            pass
         controller._recover_to_durable_checkpoint.assert_called_once()
