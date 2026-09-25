@@ -1735,8 +1735,11 @@ class CheckpointController:
                 )
             ]
             mounts = [client.V1VolumeMount(name="stop-intent", mount_path="/intent")]
+            # The helper image is distroless (no test(1)); probe with Python.
             probe = client.V1Probe(
-                _exec=client.V1ExecAction(command=["test", "-f", marker]),
+                _exec=client.V1ExecAction(
+                    command=["python", "-c", f"import os, sys; sys.exit(0 if os.path.exists({marker!r}) else 1)"]
+                ),
                 period_seconds=1,
                 initial_delay_seconds=0,
             )

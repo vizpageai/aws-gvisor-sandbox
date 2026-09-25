@@ -2573,7 +2573,10 @@ class StopIntentReservationTests(unittest.TestCase):
         pod = controller.core.create_namespaced_pod.call_args.args[1]
         container = pod.spec.containers[0]
         self.assertEqual(pod.spec.volumes[0].host_path.path, "/run/gvisor-checkpoint/stop")
-        self.assertEqual(container.readiness_probe._exec.command, ["test", "-f", f"/intent/{uid}"])
+        probe = container.readiness_probe._exec.command
+        self.assertEqual(probe[:2], ["python", "-c"])
+        self.assertIn(f"/intent/{uid}", probe[2])
+        compile(probe[2], "<probe>", "exec")
         self.assertIn(f"/intent/{uid}", container.command[2])
         compile(container.command[2], "<reservation>", "exec")
         # A grace period lets the marker be removed when the reservation ends.

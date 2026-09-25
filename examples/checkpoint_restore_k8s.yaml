@@ -247,7 +247,10 @@ metadata:
   name: checkpoint-helpers-guard
   namespace: gvisor-checkpoint-system
 spec:
-  maxUnavailable: 0
+  # Helper Pods have no controller, so maxUnavailable cannot be evaluated
+  # ("UnmanagedPods"). An integer minAvailable far above any real count makes
+  # every eviction fail, which is the intent.
+  minAvailable: 100000
   selector:
     matchLabels:
       app: gvisor-checkpoint-helper
@@ -258,7 +261,10 @@ metadata:
   name: checkpoint-reservations-guard
   namespace: gvisor-checkpoint-system
 spec:
-  maxUnavailable: 0
+  # Helper Pods have no controller, so maxUnavailable cannot be evaluated
+  # ("UnmanagedPods"). An integer minAvailable far above any real count makes
+  # every eviction fail, which is the intent.
+  minAvailable: 100000
   selector:
     matchLabels:
       app: gvisor-checkpoint-reservation
