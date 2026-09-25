@@ -1086,7 +1086,12 @@ class CheckpointController:
         # Karpenter disruption. Reserve the source node before checkpointing so
         # the trusted uploader can retrieve the host artifact after compute is
         # scaled to zero.
-        reservation = self._reserve_restore_node(pod.spec.node_name) if stop_after else None
+        reservation = (
+            self._reserve_restore_node(pod.spec.node_name, stop_intent_uid=str(pod.metadata.uid))
+            if stop_after
+            else None
+        )
+        stop_intent = bool(reservation) and self._wait_reservation_ready(reservation, timeout_seconds=30)
         frozen = stop_after and not gpu and self.settings.freeze_before_stop
         try:
             if frozen:
@@ -1146,6 +1151,7 @@ class CheckpointController:
             "supervisorVersion": supervisor_version,
             "supervisorSha256": supervisor_sha256,
             "frozenForCheckpoint": "true" if frozen else "false",
+            "stopIntent": "true" if stop_intent else "false",
             "createdAt": datetime.now(timezone.utc).isoformat(),
             **snapshot,
         }
@@ -1681,10 +1687,67 @@ class CheckpointController:
             totals[key] = totals.get(key, 0) + parse_quantity(str(value))
         return {key: format(value, "f") for key, value in totals.items()}
 
-    def _reserve_restore_node(self, node_name: str) -> str:
-        """Keep a staged checkpoint's node alive while its EBS volume is materialized."""
+    def _reserve_restore_node(self, node_name: str, *, stop_intent_uid: str | None = None) -> str:
+        """Keep a staged checkpoint's node alive while its EBS volume is materialized.
+
+        With stop_intent_uid, the reservation also writes the node-local marker
+        the patched shim reads (``/run/gvisor-checkpoint/stop/<pod uid>``): that
+        checkpoint then ends the sandbox inside runsc instead of leaving it
+        running, so no write after the memory dump can replay on restore. The
+        marker is removed when the reservation is released; the shim also
+        consumes it and ignores any older than ten minutes.
+        """
 
         name = f"checkpoint-reservation-{os.urandom(5).hex()}"
+        command = ["python", "-c", "import time; time.sleep(7200)"]
+        volumes = None
+        mounts = None
+        probe = None
+        security = client.V1SecurityContext(
+            allow_privilege_escalation=False,
+            read_only_root_filesystem=True,
+            run_as_non_root=True,
+        )
+        if stop_intent_uid:
+            if not re.fullmatch(r"[0-9a-f-]{36}", stop_intent_uid):
+                raise ValueError("stop intent requires a pod UID")
+            marker = f"/intent/{stop_intent_uid}"
+            command = [
+                "python",
+                "-c",
+                "import os, signal, sys, time\n"
+                f"marker = {marker!r}\n"
+                "open(marker, 'w').close()\n"
+                "def release(*_):\n"
+                "    try:\n"
+                "        os.remove(marker)\n"
+                "    except OSError:\n"
+                "        pass\n"
+                "    sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, release)\n"
+                "time.sleep(7200)\n"
+                "release()\n",
+            ]
+            volumes = [
+                client.V1Volume(
+                    name="stop-intent",
+                    host_path=client.V1HostPathVolumeSource(path="/run/gvisor-checkpoint/stop", type="DirectoryOrCreate"),
+                )
+            ]
+            mounts = [client.V1VolumeMount(name="stop-intent", mount_path="/intent")]
+            probe = client.V1Probe(
+                _exec=client.V1ExecAction(command=["test", "-f", marker]),
+                period_seconds=1,
+                initial_delay_seconds=0,
+            )
+            # The host directory is root-owned; writing a marker needs root,
+            # but nothing else about the reservation changes.
+            security = client.V1SecurityContext(
+                allow_privilege_escalation=False,
+                read_only_root_filesystem=True,
+                run_as_user=0,
+                capabilities=client.V1Capabilities(drop=["ALL"], add=["DAC_OVERRIDE"]),
+            )
         pod = client.V1Pod(
             metadata=client.V1ObjectMeta(
                 name=name,
@@ -1696,21 +1759,20 @@ class CheckpointController:
                 automount_service_account_token=False,
                 restart_policy="Never",
                 node_name=node_name,
-                termination_grace_period_seconds=0,
+                termination_grace_period_seconds=5 if stop_intent_uid else 0,
+                volumes=volumes,
                 containers=[
                     client.V1Container(
                         name="reservation",
                         image=self.settings.image,
-                        command=["python", "-c", "import time; time.sleep(7200)"],
+                        command=command,
                         resources=client.V1ResourceRequirements(
                             requests={"cpu": "10m", "memory": "32Mi"},
                             limits={"cpu": "100m", "memory": "64Mi"},
                         ),
-                        security_context=client.V1SecurityContext(
-                            allow_privilege_escalation=False,
-                            read_only_root_filesystem=True,
-                            run_as_non_root=True,
-                        ),
+                        security_context=security,
+                        volume_mounts=mounts,
+                        readiness_probe=probe,
                     )
                 ],
             ),
@@ -1725,6 +1787,30 @@ class CheckpointController:
             self.core.delete_namespaced_pod(name, self.settings.helper_namespace, grace_period_seconds=0)
             raise
         return name
+
+    def _wait_reservation_ready(self, name: str, *, timeout_seconds: int) -> bool:
+        """Wait (bounded) until the reservation has written its stop marker.
+
+        Returns False on timeout: the checkpoint then proceeds exactly as before
+        (leave-running plus the CPU freeze), never blocking a Spot handoff.
+        """
+
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            try:
+                pod = self.core.read_namespaced_pod(name, self.settings.helper_namespace)
+            except Exception:
+                return False
+            if any(
+                condition.type == "Ready" and condition.status == "True"
+                for condition in (pod.status.conditions or [])
+            ):
+                return True
+            if pod.status.phase in {"Failed", "Succeeded"}:
+                return False
+            time.sleep(0.5)
+        LOGGER.warning("stop-intent marker not confirmed in time; checkpoint leaves the sandbox running")
+        return False
 
     def _update_reservation_taint(self, node_name: str, reservation: str, *, add: bool) -> None:
         for attempt in range(5):

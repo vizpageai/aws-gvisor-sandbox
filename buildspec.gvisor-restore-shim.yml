@@ -1,0 +1,35 @@
+version: 0.2
+
+# Builds the patched gVisor restore shim and runsc exactly as
+# scripts/build-gvisor-restore-shim.ps1 does, for machines without enough
+# memory for a local Bazel build. The CodeBuild role can only push to ECR, so
+# the outputs travel as a FROM-scratch image in $IMAGE_URI (/out/...).
+env:
+  variables:
+    GVISOR_RELEASE: "20260817.0"
+    # Built from the checked-out release's own images/default: the pinned
+    # presubmit tag was pruned from Google's registry.
+    PRESUBMIT_IMAGE: "gvisor-builder:local"
+
+phases:
+  build:
+    commands:
+      - git -c core.autocrlf=false clone --filter=blob:none --branch "release-${GVISOR_RELEASE}" https://github.com/google/gvisor.git gvisor
+      - git -C gvisor apply --unidiff-zero --check ../patches/gvisor-20260817-kubernetes-restore.patch
+      - git -C gvisor apply --unidiff-zero ../patches/gvisor-20260817-kubernetes-restore.patch
+      - git -C gvisor diff --check
+      - docker build -t "$PRESUBMIT_IMAGE" gvisor/images/default
+      - >-
+        docker run --rm --privileged --user 0:0 --entrypoint bash
+        -v "$PWD/gvisor:/workspace" -w /workspace "$PRESUBMIT_IMAGE"
+        -lc "bazel test //pkg/shim/v1/runsc:runsc_test
+        && bazel test //runsc/container:container_test --test_filter='Test(SpecValidation|CheckpointRestoreExecKilled|CheckpointRestoreExecPreserved|CheckpointRestoreDetachedExecChildPreserved)'
+        && bazel build //debian:gvisor-release-tar
+        && mkdir -p /workspace/out
+        && cp -L bazel-bin/debian/gvisor.tar.bz2 /workspace/out/
+        && tar -xjf /workspace/out/gvisor.tar.bz2 -C /workspace/out runsc containerd-shim-runsc-v1
+        && cd /workspace/out && sha256sum containerd-shim-runsc-v1 runsc gvisor.tar.bz2 | tee SHA256SUMS"
+      - printf 'FROM scratch\nCOPY out/ /out/\n' > gvisor/Dockerfile.out
+      - docker build -t "$IMAGE_URI" -f gvisor/Dockerfile.out gvisor
+      - aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin "${IMAGE_URI%%/*}"
+      - docker push "$IMAGE_URI"

@@ -484,7 +484,11 @@ class CheckpointControllerTests(unittest.TestCase):
         )
         controller._managed_deployment = MagicMock(return_value=deployment)
         controller._reserve_restore_node = MagicMock(
-            side_effect=lambda _node: events.append("reserve") or "reservation"
+            side_effect=lambda _node, **kwargs: events.append(f"reserve-intent={bool(kwargs.get('stop_intent_uid'))}")
+            or "reservation"
+        )
+        controller._wait_reservation_ready = MagicMock(
+            side_effect=lambda *_a, **_k: events.append("marker-ready") or True
         )
         controller._kubelet_checkpoint = MagicMock(
             side_effect=lambda *_args, **_kwargs: events.append("checkpoint")
@@ -527,7 +531,7 @@ class CheckpointControllerTests(unittest.TestCase):
 
         self.assertEqual(
             events,
-            ["reserve", "signal-STOP", "checkpoint", "stop", "upload", "release", "snapshot"],
+            ["reserve-intent=True", "marker-ready", "signal-STOP", "checkpoint", "stop", "upload", "release", "snapshot"],
         )
         self.assertEqual(
             controller._kubelet_checkpoint.call_args.kwargs["timeout_seconds"],
@@ -537,6 +541,7 @@ class CheckpointControllerTests(unittest.TestCase):
         metadata = controller._patch_checkpoint_metadata.call_args.args[-1]
         self.assertEqual((metadata["cpuManufacturer"], metadata["cpuGeneration"]), ("amd", "7"))
         self.assertEqual(metadata["frozenForCheckpoint"], "true")
+        self.assertEqual(metadata["stopIntent"], "true")
 
     def test_stale_periodic_checkpoint_is_completed_without_calling_kubelet(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
@@ -2546,3 +2551,53 @@ class DisruptionGuardTests(unittest.TestCase):
             controller._ensure_disruption_guards()
             controller._ensure_disruption_guards()
         self.assertEqual(controller.apps.list_deployment_for_all_namespaces.call_count, 1)
+
+
+class StopIntentReservationTests(unittest.TestCase):
+    """A stopping checkpoint asks the patched shim to end the sandbox inside
+    runsc (no --leave-running), closing the dump-to-stop replay window for CPU
+    and GPU alike; freezing with SIGSTOP hung cuda-checkpoint for 15 minutes."""
+
+    def _controller(self):
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(helper_namespace="gvisor-checkpoint-system", image="helper@sha256:x")
+        controller.core = MagicMock()
+        controller._update_reservation_taint = MagicMock()
+        return controller
+
+    def test_stop_intent_reservation_writes_a_marker_and_reports_ready_on_it(self) -> None:
+        controller = self._controller()
+        uid = "035a951c-afcb-46c4-b366-17afe0a24a39"
+        controller._reserve_restore_node("node-a", stop_intent_uid=uid)
+
+        pod = controller.core.create_namespaced_pod.call_args.args[1]
+        container = pod.spec.containers[0]
+        self.assertEqual(pod.spec.volumes[0].host_path.path, "/run/gvisor-checkpoint/stop")
+        self.assertEqual(container.readiness_probe._exec.command, ["test", "-f", f"/intent/{uid}"])
+        self.assertIn(f"/intent/{uid}", container.command[2])
+        compile(container.command[2], "<reservation>", "exec")
+        # A grace period lets the marker be removed when the reservation ends.
+        self.assertEqual(pod.spec.termination_grace_period_seconds, 5)
+
+    def test_plain_reservation_is_unchanged(self) -> None:
+        controller = self._controller()
+        controller._reserve_restore_node("node-a")
+        pod = controller.core.create_namespaced_pod.call_args.args[1]
+        self.assertIsNone(pod.spec.volumes)
+        self.assertEqual(pod.spec.termination_grace_period_seconds, 0)
+        self.assertTrue(pod.spec.containers[0].security_context.run_as_non_root)
+
+    def test_stop_intent_rejects_anything_but_a_pod_uid(self) -> None:
+        with self.assertRaises(ValueError):
+            self._controller()._reserve_restore_node("node-a", stop_intent_uid="../../etc/passwd")
+
+    def test_an_unconfirmed_marker_never_blocks_the_checkpoint(self) -> None:
+        controller = self._controller()
+        controller.core.read_namespaced_pod.return_value = SimpleNamespace(
+            status=SimpleNamespace(phase="Pending", conditions=[])
+        )
+        clock = iter(range(0, 1000))
+        with patch("gvisor_checkpoint.controller.time.monotonic", lambda: next(clock)), patch(
+            "gvisor_checkpoint.controller.time.sleep"
+        ):
+            self.assertFalse(controller._wait_reservation_ready("r", timeout_seconds=30))

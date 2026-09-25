@@ -59,7 +59,7 @@ index 2cf6f91..4027ecb 100644
  func (c *Container) Delete(ctx context.Context, r *task.DeleteRequest) (extension.Process, error) {
  	p, err := c.Process(r.ExecID)
 diff --git a/pkg/shim/v1/runsc/service.go b/pkg/shim/v1/runsc/service.go
-index 2653ca2..c4391a5 100644
+index 8c74bfb..0e9e64c 100644
 --- a/pkg/shim/v1/runsc/service.go
 +++ b/pkg/shim/v1/runsc/service.go
 @@ -24,6 +24,7 @@ import (
@@ -133,7 +133,7 @@ index 2653ca2..c4391a5 100644
  	c, err := NewContainer(ctx, s.platform, &ContainerConfig{
  		ID:                 rfs.Create.ID,
  		Bundle:             rfs.Create.Bundle,
-@@ -207,6 +257,21 @@ func (s *runscService) CreateWithFSRestore(ctx context.Context, rfs *extension.C
+@@ -207,6 +258,21 @@ func (s *runscService) CreateWithFSRestore(ctx context.Context, rfs *extension.C
  	if err != nil {
  		return nil, err
  	}
@@ -155,7 +155,7 @@ index 2653ca2..c4391a5 100644
  
  	s.containers[rfs.Create.ID] = c
  
-@@ -256,7 +321,15 @@ func (s *runscService) Start(ctx context.Context, r *task.StartRequest) (*task.S
+@@ -256,7 +322,15 @@ func (s *runscService) Start(ctx context.Context, r *task.StartRequest) (*task.S
  	if err != nil {
  		return nil, err
  	}
@@ -172,12 +172,49 @@ index 2653ca2..c4391a5 100644
  	if err != nil {
  		return nil, errgrpc.ToGRPC(err)
  	}
-@@ -474,9 +547,28 @@ func (s *runscService) CloseIO(ctx context.Context, r *task.CloseIORequest) (*ty
+@@ -474,9 +548,65 @@ func (s *runscService) CloseIO(ctx context.Context, r *task.CloseIORequest) (*ty
  	return empty, nil
  }
  
 -// Checkpoint checkpoints the container.
-+// Checkpoint checkpoints the entire gVisor sandbox and leaves it running.
++// StopIntentDir holds node-local markers, one per pod UID, that a trusted
++// checkpoint controller writes when the checkpoint it is about to request will
++// be followed by stopping the sandbox (a Spot handoff or an explicit stop).
++const StopIntentDir = "/run/gvisor-checkpoint/stop"
++
++// stopIntentMaxAge bounds how long a marker stays valid, so a marker left by a
++// failed request can never turn a later routine checkpoint into a stop.
++const stopIntentMaxAge = 10 * time.Minute
++
++// consumeStopIntent reports whether this checkpoint should end the sandbox
++// instead of leaving it running, and removes the marker either way.
++//
++// With --leave-running the sandbox resumes after the state file is written
++// and keeps writing to its volumes until it is stopped a few seconds later;
++// restore then rewinds memory but not those writes, so the work in between
++// runs twice. Ending the sandbox inside the same runsc checkpoint closes that
++// window completely, and unlike freezing processes with SIGSTOP it does not
++// block cuda-checkpoint on GPU sandboxes.
++func consumeStopIntent(bundle string) bool {
++	spec, err := utils.ReadSpec(bundle)
++	if err != nil || spec == nil {
++		return false
++	}
++	uid := spec.Annotations["io.kubernetes.cri.sandbox-uid"]
++	if uid == "" || strings.Trim(uid, "0123456789abcdef-") != "" {
++		return false
++	}
++	marker := filepath.Join(StopIntentDir, uid)
++	info, err := os.Stat(marker)
++	if err != nil {
++		return false
++	}
++	_ = os.Remove(marker)
++	return time.Since(info.ModTime()) <= stopIntentMaxAge
++}
++
++// Checkpoint checkpoints the entire gVisor sandbox. It leaves the sandbox
++// running unless the controller marked the checkpoint as stopping it.
  func (s *runscService) Checkpoint(ctx context.Context, r *task.CheckpointTaskRequest) (*types.Empty, error) {
 -	return empty, errdefs.ErrNotImplemented
 +	c, err := s.getContainer(r.ID)
@@ -191,7 +228,7 @@ index 2653ca2..c4391a5 100644
 +		return empty, fmt.Errorf("create checkpoint path: %w", err)
 +	}
 +	if err := c.task.Runtime().Checkpoint(ctx, r.ID, &runsccmd.CheckpointOpts{
-+		ImagePath: r.Path, LeaveRunning: true,
++		ImagePath: r.Path, LeaveRunning: !consumeStopIntent(c.Bundle),
 +		SaveRestoreExecArgv: c.saveRestoreExecArgv,
 +		SaveRestoreExecTimeout: c.saveRestoreExecTimeout,
 +		CudaCheckpointPath: c.cudaCheckpointPath,
@@ -203,43 +240,92 @@ index 2653ca2..c4391a5 100644
  }
  
  // Restore restores the container.
-diff --git a/runsc/container/container_test.go b/runsc/container/container_test.go
-index 6a57f09..a57b06f 100644
---- a/runsc/container/container_test.go
-+++ b/runsc/container/container_test.go
-@@ -5176,6 +5176,14 @@ func TestSpecValidation(t *testing.T) {
- 			},
- 			wantErr: "\"Args\" does not match across checkpoint restore",
- 		},
-+		{
-+			name: "OOMScoreAdjMayChangeAcrossNodes",
-+			mutate: func(spec, restoreSpec *specs.Spec, _, _ string) {
-+				checkpointOOMScore, restoreOOMScore := 100, 900
-+				spec.Process.OOMScoreAdj = &checkpointOOMScore
-+				restoreSpec.Process.OOMScoreAdj = &restoreOOMScore
-+			},
-+		},
- 		{
- 			name: "Device",
- 			mutate: func(spec, restoreSpec *specs.Spec, _, _ string) {
-diff --git a/runsc/specutils/restore.go b/runsc/specutils/restore.go
-index 65ed8ed..043f80d 100644
---- a/runsc/specutils/restore.go
-+++ b/runsc/specutils/restore.go
-@@ -467,6 +467,11 @@ func validateSpecForContainer(oSpec, nSpec *specs.Spec, cName string) error {
- 	oldSpec.Hostname, newSpec.Hostname = "", ""
- 	oldSpec.Domainname, newSpec.Domainname = "", ""
- 	oldProcess.Env, newProcess.Env = nil, nil
-+	// Kubernetes derives OOMScoreAdj from the container memory request and the
-+	// destination node's allocatable memory. It can legitimately change when a
-+	// pod is restored on another compatible node and does not affect the saved
-+	// process or sandbox state.
-+	oldProcess.OOMScoreAdj, newProcess.OOMScoreAdj = nil, nil
- 	oldLinux.CgroupsPath, newLinux.CgroupsPath = "", ""
- 	oldSpec.Hooks, newSpec.Hooks = nil, nil
-
+diff --git a/pkg/shim/v1/runsc/service_test.go b/pkg/shim/v1/runsc/service_test.go
+index 9990447..b212e1a 100644
+--- a/pkg/shim/v1/runsc/service_test.go
++++ b/pkg/shim/v1/runsc/service_test.go
+@@ -16,7 +16,10 @@ package runsc
+ 
+ import (
+ 	"errors"
++	"os"
++	"path/filepath"
+ 	"testing"
++	"time"
+ 
+ 	task "github.com/containerd/containerd/api/runtime/task/v2"
+ 	"github.com/containerd/errdefs"
+@@ -32,6 +35,68 @@ func TestContainerUpdateNilResources(t *testing.T) {
+ 	}
+ }
+ 
++func TestStripGVisorRestoreAnnotationsPreservesProcessPolicy(t *testing.T) {
++	spec := &specs.Spec{Annotations: map[string]string{
++		RestoreHostPathAnnotation:                 "/trusted/host/path",
++		RestoreDirectAnnotation:                   "true",
++		RestorePreserveExecProcessesAnnotation:    "true",
++		"example.com/unrelated":                  "retained",
++	}}
++
++	stripGVisorRestoreAnnotations(spec)
++
++	if got := spec.Annotations[RestorePreserveExecProcessesAnnotation]; got != "true" {
++		t.Fatalf("process preservation policy = %q, want true", got)
++	}
++	if got := spec.Annotations["example.com/unrelated"]; got != "retained" {
++		t.Fatalf("unrelated annotation = %q, want retained", got)
++	}
++	if _, ok := spec.Annotations[RestoreHostPathAnnotation]; ok {
++		t.Fatal("trusted host restore path leaked into the runtime spec")
++	}
++	if _, ok := spec.Annotations[RestoreDirectAnnotation]; ok {
++		t.Fatal("trusted direct-restore control leaked into the runtime spec")
++	}
++}
++
++func TestConsumeStopIntent(t *testing.T) {
++	bundle := t.TempDir()
++	uid := "035a951c-afcb-46c4-b366-17afe0a24a39"
++	spec := &specs.Spec{Version: "1.0.2", Annotations: map[string]string{"io.kubernetes.cri.sandbox-uid": uid}}
++	if err := utils.WriteSpec(bundle, spec); err != nil {
++		t.Fatalf("write spec: %v", err)
++	}
++	if consumeStopIntent(bundle) {
++		t.Fatal("stop intent reported without a marker")
++	}
++	if err := os.MkdirAll(StopIntentDir, 0o755); err != nil {
++		t.Skipf("cannot create %s: %v", StopIntentDir, err)
++	}
++	marker := filepath.Join(StopIntentDir, uid)
++	if err := os.WriteFile(marker, nil, 0o600); err != nil {
++		t.Fatalf("write marker: %v", err)
++	}
++	if !consumeStopIntent(bundle) {
++		t.Fatal("fresh marker not honored")
++	}
++	if _, err := os.Stat(marker); !os.IsNotExist(err) {
++		t.Fatal("marker not consumed")
++	}
++	if err := os.WriteFile(marker, nil, 0o600); err != nil {
++		t.Fatalf("write marker: %v", err)
++	}
++	old := time.Now().Add(-2 * stopIntentMaxAge)
++	if err := os.Chtimes(marker, old, old); err != nil {
++		t.Fatalf("age marker: %v", err)
++	}
++	if consumeStopIntent(bundle) {
++		t.Fatal("stale marker honored")
++	}
++	if _, err := os.Stat(marker); !os.IsNotExist(err) {
++		t.Fatal("stale marker not removed")
++	}
++}
++
+ func TestCgroupPath(t *testing.T) {
+ 	for _, tc := range []struct {
+ 		name string
 diff --git a/runsc/boot/restore.go b/runsc/boot/restore.go
-index eefe57f..208fd27 100644
+index eefe57f..6f13ece 100644
 --- a/runsc/boot/restore.go
 +++ b/runsc/boot/restore.go
 @@ -563,14 +563,50 @@ func (r *restorer) restore(l *Loader) error {
@@ -302,7 +388,7 @@ index eefe57f..208fd27 100644
  		}
  	}
 diff --git a/runsc/container/container_test.go b/runsc/container/container_test.go
-index 6a57f09..a5a0f3a 100644
+index 6a57f09..5c4f22c 100644
 --- a/runsc/container/container_test.go
 +++ b/runsc/container/container_test.go
 @@ -1991,6 +1991,138 @@ func TestCheckpointRestoreExecKilled(t *testing.T) {
@@ -444,39 +530,34 @@ index 6a57f09..a5a0f3a 100644
  // TestCheckpointRestoreCreateMountPoint tests that mountpoints created during
  // container creation are re-created after checkpoint/restore.
  func TestCheckpointRestoreCreateMountPoint(t *testing.T) {
-
-diff --git a/pkg/shim/v1/runsc/service_test.go b/pkg/shim/v1/runsc/service_test.go
-index f5eeb70..7f2a9c1 100644
---- a/pkg/shim/v1/runsc/service_test.go
-+++ b/pkg/shim/v1/runsc/service_test.go
-@@ -32,6 +32,30 @@ func TestContainerUpdateNilResources(t *testing.T) {
- 	}
- }
+@@ -5176,6 +5308,14 @@ func TestSpecValidation(t *testing.T) {
+ 			},
+ 			wantErr: "\"Args\" does not match across checkpoint restore",
+ 		},
++		{
++			name: "OOMScoreAdjMayChangeAcrossNodes",
++			mutate: func(spec, restoreSpec *specs.Spec, _, _ string) {
++				checkpointOOMScore, restoreOOMScore := 100, 900
++				spec.Process.OOMScoreAdj = &checkpointOOMScore
++				restoreSpec.Process.OOMScoreAdj = &restoreOOMScore
++			},
++		},
+ 		{
+ 			name: "Device",
+ 			mutate: func(spec, restoreSpec *specs.Spec, _, _ string) {
+diff --git a/runsc/specutils/restore.go b/runsc/specutils/restore.go
+index 65ed8ed..043f80d 100644
+--- a/runsc/specutils/restore.go
++++ b/runsc/specutils/restore.go
+@@ -467,6 +467,11 @@ func validateSpecForContainer(oSpec, nSpec *specs.Spec, cName string) error {
+ 	oldSpec.Hostname, newSpec.Hostname = "", ""
+ 	oldSpec.Domainname, newSpec.Domainname = "", ""
+ 	oldProcess.Env, newProcess.Env = nil, nil
++	// Kubernetes derives OOMScoreAdj from the container memory request and the
++	// destination node's allocatable memory. It can legitimately change when a
++	// pod is restored on another compatible node and does not affect the saved
++	// process or sandbox state.
++	oldProcess.OOMScoreAdj, newProcess.OOMScoreAdj = nil, nil
+ 	oldLinux.CgroupsPath, newLinux.CgroupsPath = "", ""
+ 	oldSpec.Hooks, newSpec.Hooks = nil, nil
  
-+func TestStripGVisorRestoreAnnotationsPreservesProcessPolicy(t *testing.T) {
-+	spec := &specs.Spec{Annotations: map[string]string{
-+		RestoreHostPathAnnotation:                 "/trusted/host/path",
-+		RestoreDirectAnnotation:                   "true",
-+		RestorePreserveExecProcessesAnnotation:    "true",
-+		"example.com/unrelated":                  "retained",
-+	}}
-+
-+	stripGVisorRestoreAnnotations(spec)
-+
-+	if got := spec.Annotations[RestorePreserveExecProcessesAnnotation]; got != "true" {
-+		t.Fatalf("process preservation policy = %q, want true", got)
-+	}
-+	if got := spec.Annotations["example.com/unrelated"]; got != "retained" {
-+		t.Fatalf("unrelated annotation = %q, want retained", got)
-+	}
-+	if _, ok := spec.Annotations[RestoreHostPathAnnotation]; ok {
-+		t.Fatal("trusted host restore path leaked into the runtime spec")
-+	}
-+	if _, ok := spec.Annotations[RestoreDirectAnnotation]; ok {
-+		t.Fatal("trusted direct-restore control leaked into the runtime spec")
-+	}
-+}
-+
- func TestCgroupPath(t *testing.T) {
- 	for _, tc := range []struct {
- 		name string
