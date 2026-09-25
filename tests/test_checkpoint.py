@@ -477,6 +477,8 @@ class CheckpointControllerTests(unittest.TestCase):
                 labels={
                     "sandbox.gvisor.dev/runtime-release": "20260817.0",
                     "sandbox.gvisor.dev/restore-format": "directory-v1",
+                    "karpenter.k8s.aws/instance-cpu-manufacturer": "amd",
+                    "karpenter.k8s.aws/instance-generation": "7",
                 }
             )
         )
@@ -532,6 +534,9 @@ class CheckpointControllerTests(unittest.TestCase):
             180,
         )
         self.assertEqual(controller._signal_sandbox.call_args.kwargs["thaw_after_seconds"], 300)
+        metadata = controller._patch_checkpoint_metadata.call_args.args[-1]
+        self.assertEqual((metadata["cpuManufacturer"], metadata["cpuGeneration"]), ("amd", "7"))
+        self.assertEqual(metadata["frozenForCheckpoint"], "true")
 
     def test_stale_periodic_checkpoint_is_completed_without_calling_kubelet(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
@@ -1465,7 +1470,7 @@ class CheckpointControllerTests(unittest.TestCase):
         # attempt still removes its own pod.
         self.assertEqual(controller.core.delete_namespaced_pod.call_count, 3)
 
-    def _restore_placement(self, reason: str | None) -> tuple[dict, dict]:
+    def _restore_placement(self, reason: str | None, extra_annotations: dict | None = None) -> tuple[dict, dict]:
         controller = CheckpointController.__new__(CheckpointController)
         controller.settings = SimpleNamespace(
             bucket="checkpoint-bucket",
@@ -1482,6 +1487,7 @@ class CheckpointControllerTests(unittest.TestCase):
             f"{LATEST_PREFIX}runtimeClass": "gvisor",
             f"{LATEST_PREFIX}runtimeRelease": "20260817.0",
             f"{LATEST_PREFIX}restoreFormat": "directory-v1",
+            **(extra_annotations or {}),
         }
         deployment = SimpleNamespace(
             metadata=SimpleNamespace(annotations=annotations),
@@ -1543,6 +1549,53 @@ class CheckpointControllerTests(unittest.TestCase):
                 same_az, cross_az = self._restore_placement(reason)
                 self.assertEqual(same_az["capacity_type"], "on-demand")
                 self.assertEqual(cross_az["capacity_type"], "on-demand")
+
+    def test_restore_stays_on_the_checkpoints_cpu_generation(self) -> None:
+        """A Zen 4 (c7a) checkpoint panicked in gVisor's fpu.AfterLoad on Zen 3 (c6a)."""
+
+        same_az, cross_az = self._restore_placement(
+            "spot-EC2 Instance Rebalance Recommendation",
+            {f"{LATEST_PREFIX}cpuManufacturer": "amd", f"{LATEST_PREFIX}cpuGeneration": "7"},
+        )
+        expected = {
+            "karpenter.k8s.aws/instance-cpu-manufacturer": "amd",
+            "karpenter.k8s.aws/instance-generation": "7",
+        }
+        self.assertEqual(same_az["node_requirements"], expected)
+        self.assertEqual(cross_az["node_requirements"], expected)
+        # Checkpoints recorded before this metadata existed stay unconstrained.
+        legacy, _ = self._restore_placement(None)
+        self.assertEqual(legacy["node_requirements"], {})
+
+    def test_cold_restart_clears_a_stuck_pod_before_waiting(self) -> None:
+        """A Pod whose restore panicked took minutes to terminate; the last-resort
+        path timed out waiting and left the template on the broken restore."""
+
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(restore_timeout_seconds=600)
+        controller.apps = MagicMock()
+        controller.core = MagicMock()
+        stuck = SimpleNamespace(metadata=SimpleNamespace(name="sandbox-pod-stuck"))
+        controller.core.list_namespaced_pod.return_value.items = [stuck]
+        order: list[str] = []
+        controller.core.delete_namespaced_pod.side_effect = lambda *a, **k: order.append("force-delete")
+        controller._wait_pod_gone = MagicMock(side_effect=lambda *a: order.append("wait-gone"))
+        controller.apps.patch_namespaced_deployment.side_effect = lambda *a, **k: order.append("clear-restore")
+        controller._managed_deployment = MagicMock(
+            return_value=SimpleNamespace(spec=SimpleNamespace(template=SimpleNamespace(spec=SimpleNamespace(volumes=[1]))))
+        )
+        controller._wait_pod_ready = MagicMock(
+            return_value=SimpleNamespace(spec=SimpleNamespace(node_name="n"), metadata=SimpleNamespace(name="p"))
+        )
+        controller._finalize_pending_workspace_migration = MagicMock()
+
+        result = controller._cold_restart(
+            {"metadata": {"namespace": "tenant-a"}, "spec": {"sandbox": "demo"}}, "restore panicked"
+        )
+
+        self.assertEqual(order, ["force-delete", "wait-gone", "clear-restore"])
+        controller.core.delete_namespaced_pod.assert_called_once_with("sandbox-pod-stuck", "tenant-a", grace_period_seconds=0)
+        self.assertEqual(result["recoveryMode"], "cold-restart")
 
     def test_spot_recovery_capacity_type_is_configurable(self) -> None:
         from gvisor_checkpoint.controller import _spot_recovery_capacity_type

@@ -9,7 +9,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
@@ -30,6 +30,15 @@ MANAGED_LABEL = "sandbox.platform/managed"
 KIND_LABEL = "sandbox.platform/kind"
 STARTUP_CLASS_LABEL = "gvisor-sandbox/startup-class"
 RESTORE_ANNOTATION = "dev.gvisor.internal.restore.host-image-path"
+# gVisor saves the full host XSAVE/FPU state, whose layout differs across CPU
+# microarchitectures even when the guest CPUID is masked to a portable set: a
+# checkpoint from a Zen 4 (c7a) node panicked in fpu.AfterLoad on Zen 3 (c6a).
+# Restores therefore stay within the source's manufacturer and generation,
+# which Karpenter exposes as well-known node labels.
+CPU_COMPATIBILITY_LABELS = (
+    "karpenter.k8s.aws/instance-cpu-manufacturer",
+    "karpenter.k8s.aws/instance-generation",
+)
 LATEST_PREFIX = "sandbox.gvisor.dev/checkpoint-"
 ACTIVE_NODE_ANNOTATION = "sandbox.gvisor.dev/active-node"
 RECOVERY_REQUEST_ANNOTATION = "sandbox.gvisor.dev/recovery-request"
@@ -1121,6 +1130,8 @@ class CheckpointController:
             "sourceNode": pod.spec.node_name,
             "runtimeClass": pod.spec.runtime_class_name or "",
             "runtimeRelease": node_labels.get("sandbox.gvisor.dev/runtime-release", ""),
+            "cpuManufacturer": node_labels.get(CPU_COMPATIBILITY_LABELS[0], ""),
+            "cpuGeneration": node_labels.get(CPU_COMPATIBILITY_LABELS[1], ""),
             "restoreFormat": node_labels.get("sandbox.gvisor.dev/restore-format", ""),
             "image": pod.spec.containers[0].image,
             "podSpecSha256": source_spec_digest,
@@ -1375,6 +1386,14 @@ class CheckpointController:
             if str(request.get("spec", {}).get("reason", "")).startswith("spot-")
             else None
         )
+        cpu_compatibility = {
+            label: value
+            for label, value in (
+                (CPU_COMPATIBILITY_LABELS[0], annotations.get(f"{LATEST_PREFIX}cpuManufacturer", "")),
+                (CPU_COMPATIBILITY_LABELS[1], annotations.get(f"{LATEST_PREFIX}cpuGeneration", "")),
+            )
+            if value
+        }
         try:
             staged = self._run_helper(
                 "download",
@@ -1387,6 +1406,7 @@ class CheckpointController:
                 runtime_release=runtime_release,
                 target_zone=source_zone,
                 capacity_type=capacity_type,
+                node_requirements=cpu_compatibility,
                 timeout=same_az_timeout,
             )
         except TimeoutError:
@@ -1407,6 +1427,7 @@ class CheckpointController:
                 runtime_release=runtime_release,
                 excluded_zone=source_zone,
                 capacity_type=capacity_type,
+                node_requirements=cpu_compatibility,
                 timeout=self.settings.restore_timeout_seconds,
             )
         destination_node = self.core.read_node(staged["nodeName"])
@@ -1783,6 +1804,7 @@ class CheckpointController:
         target_zone: str | None = None,
         excluded_zone: str | None = None,
         capacity_type: str | None = None,
+        node_requirements: Mapping[str, str] | None = None,
         timeout: int | None = None,
     ) -> dict[str, Any]:
         helper_name = f"checkpoint-{operation}-{os.urandom(5).hex()}"
@@ -1844,6 +1866,9 @@ class CheckpointController:
             node_selector = dict(deployment.spec.template.spec.node_selector or {})
             node_selector["sandbox.gvisor.dev/runtime-release"] = runtime_release
             node_selector["sandbox.gvisor.dev/restore-format"] = "directory-v1"
+            if node_requirements and not gpu:
+                # GPU restores already match hardware through gpuCompatibility.
+                node_selector.update(node_requirements)
             if capacity_type:
                 if capacity_type not in {"spot", "on-demand"}:
                     raise ValueError("restore helper capacity type must be spot or on-demand")
@@ -2459,6 +2484,18 @@ class CheckpointController:
         sandbox = request["spec"]["sandbox"]
         deployment = self._managed_deployment(namespace, sandbox)
         self.apps.patch_namespaced_deployment_scale(sandbox, namespace, {"spec": {"replicas": 0}})
+        # A Pod whose runtime failed to restore can take minutes to terminate;
+        # the last-resort path must not time out waiting for it and leave the
+        # template still pointing at the broken restore. Nothing in it is worth
+        # a graceful shutdown.
+        for leftover in self.core.list_namespaced_pod(
+            namespace, label_selector=f"sandbox.platform/name={sandbox},sandbox.platform/kind=sandbox"
+        ).items:
+            try:
+                self.core.delete_namespaced_pod(leftover.metadata.name, namespace, grace_period_seconds=0)
+            except Exception as delete_error:
+                if getattr(delete_error, "status", None) != 404:
+                    raise
         self._wait_pod_gone(namespace, sandbox)
         self.apps.patch_namespaced_deployment(
             sandbox,
