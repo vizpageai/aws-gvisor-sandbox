@@ -2493,3 +2493,56 @@ class SpotDeadlineBudgetTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DisruptionGuardTests(unittest.TestCase):
+    """A FIS Spot interruption let Karpenter drain the node 35s after the warning,
+    before the checkpoint finished; zero-eviction PDBs make that drain wait."""
+
+    @staticmethod
+    def _deployment(name: str, *, instant: bool = False):
+        labels = {"gvisor-sandbox/startup-class": "instant"} if instant else {}
+        return SimpleNamespace(metadata=SimpleNamespace(namespace="tenant-a", name=name, uid=f"uid-{name}", labels=labels))
+
+    def _controller(self, deployments, guards):
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.api_client = MagicMock()
+        controller.apps = MagicMock()
+        controller.apps.list_deployment_for_all_namespaces.return_value.items = deployments
+        policy = MagicMock()
+        policy.list_pod_disruption_budget_for_all_namespaces.return_value.items = guards
+        return controller, policy
+
+    def test_durable_sandboxes_get_an_owned_zero_eviction_guard(self) -> None:
+        controller, policy = self._controller(
+            [self._deployment("durable"), self._deployment("disposable", instant=True)], []
+        )
+        with patch("gvisor_checkpoint.controller.client.PolicyV1Api", return_value=policy):
+            controller._ensure_disruption_guards(force=True)
+
+        policy.create_namespaced_pod_disruption_budget.assert_called_once()
+        namespace, body = policy.create_namespaced_pod_disruption_budget.call_args.args
+        self.assertEqual(namespace, "tenant-a")
+        self.assertEqual(body.spec.max_unavailable, 0)
+        self.assertEqual(body.spec.selector.match_labels["sandbox.platform/name"], "durable")
+        self.assertEqual(body.metadata.owner_references[0].uid, "uid-durable")
+        policy.delete_namespaced_pod_disruption_budget.assert_not_called()
+
+    def test_orphaned_guards_are_removed_and_existing_ones_kept(self) -> None:
+        guard = lambda name: SimpleNamespace(  # noqa: E731
+            metadata=SimpleNamespace(name=f"{name}-checkpoint-guard", namespace="tenant-a",
+                                     labels={"sandbox.platform/name": name})
+        )
+        controller, policy = self._controller([self._deployment("kept")], [guard("kept"), guard("gone")])
+        with patch("gvisor_checkpoint.controller.client.PolicyV1Api", return_value=policy):
+            controller._ensure_disruption_guards(force=True)
+
+        policy.create_namespaced_pod_disruption_budget.assert_not_called()
+        policy.delete_namespaced_pod_disruption_budget.assert_called_once_with("gone-checkpoint-guard", "tenant-a")
+
+    def test_guards_are_reconciled_at_most_once_a_minute(self) -> None:
+        controller, policy = self._controller([], [])
+        with patch("gvisor_checkpoint.controller.client.PolicyV1Api", return_value=policy):
+            controller._ensure_disruption_guards()
+            controller._ensure_disruption_guards()
+        self.assertEqual(controller.apps.list_deployment_for_all_namespaces.call_count, 1)

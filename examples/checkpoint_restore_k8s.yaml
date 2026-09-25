@@ -96,6 +96,10 @@ rules:
 - apiGroups: [""]
   resources: [pods/exec]
   verbs: [create, get]
+# Zero-eviction guards so a Spot drain waits for the checkpoint to finish.
+- apiGroups: [policy]
+  resources: [poddisruptionbudgets]
+  verbs: [create, get, list, watch, delete]
 - apiGroups: [""]
   resources: [nodes]
   verbs: [delete, get, list, watch, patch]
@@ -233,6 +237,31 @@ spec:
           # while reconciling a busy multi-tenant request set.
           requests: {cpu: 250m, memory: 1Gi}
           limits: {cpu: "1", memory: 2Gi}
+---
+# Karpenter drains an interrupted Spot node at once. The controller's upload,
+# download, and node-reservation Pods must survive that drain until the
+# checkpoint artifact is safely in S3; EC2 still reclaims at two minutes.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: checkpoint-helpers-guard
+  namespace: gvisor-checkpoint-system
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: gvisor-checkpoint-helper
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: checkpoint-reservations-guard
+  namespace: gvisor-checkpoint-system
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: gvisor-checkpoint-reservation
 ---
 # Bind this role in each tenant namespace. The ChatGPT app can submit and poll
 # requests but cannot use node proxy, read checkpoint artifacts, or run helpers.

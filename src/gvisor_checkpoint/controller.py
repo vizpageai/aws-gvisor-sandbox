@@ -28,6 +28,8 @@ VERSION = "v1alpha1"
 PLURAL = "sandboxcheckpoints"
 MANAGED_LABEL = "sandbox.platform/managed"
 KIND_LABEL = "sandbox.platform/kind"
+GUARD_LABEL = "sandbox.gvisor.dev/checkpoint-guard"
+GUARD_SYNC_SECONDS = 60
 STARTUP_CLASS_LABEL = "gvisor-sandbox/startup-class"
 RESTORE_ANNOTATION = "dev.gvisor.internal.restore.host-image-path"
 # gVisor saves the full host XSAVE/FPU state, whose layout differs across CPU
@@ -411,6 +413,10 @@ class CheckpointController:
 
     def reconcile_once(self) -> None:
         self._cleanup_restore_reservations()
+        try:
+            self._ensure_disruption_guards()
+        except Exception:
+            LOGGER.warning("could not reconcile sandbox disruption guards", exc_info=True)
         self._drain_interruption_events()
         self._drain_karpenter_disruptions()
         requests = self.custom.list_cluster_custom_object(GROUP, VERSION, PLURAL).get("items", [])
@@ -1242,6 +1248,75 @@ class CheckpointController:
                 remove=("workspaceSnapshotRequired",),
             )
         return metadata
+
+    def _ensure_disruption_guards(self, *, force: bool = False) -> None:
+        """Keep a zero-eviction PodDisruptionBudget on every durable sandbox.
+
+        On a Spot interruption warning Karpenter drains and terminates the node
+        at once - in a FIS test 35s after the warning, before a ~20s checkpoint
+        could finish, so recovery fell back to an older recovery point. Drains
+        use the eviction API, which honors PDBs, so Karpenter now waits (up to
+        the NodePool terminationGracePeriod, or EC2's own reclaim) while this
+        controller freezes, checkpoints, and stops the sandbox. Stopping deletes
+        the Pod directly, which a PDB does not block. Each guard is owned by its
+        Deployment and disappears with it.
+        """
+
+        now = time.monotonic()
+        if not force and now < getattr(self, "_next_guard_sync", 0.0):
+            return
+        self._next_guard_sync = now + GUARD_SYNC_SECONDS
+        policy = client.PolicyV1Api(self.api_client)
+        wanted = {
+            (item.metadata.namespace, item.metadata.name): item
+            for item in self.apps.list_deployment_for_all_namespaces(
+                label_selector=f"{MANAGED_LABEL}=true,{KIND_LABEL}=sandbox"
+            ).items
+            if not self._is_instant(item)
+        }
+        existing = {
+            (item.metadata.namespace, (item.metadata.labels or {}).get("sandbox.platform/name")): item
+            for item in policy.list_pod_disruption_budget_for_all_namespaces(
+                label_selector=f"{GUARD_LABEL}=true"
+            ).items
+        }
+        for (namespace, name), deployment in wanted.items():
+            if (namespace, name) in existing:
+                continue
+            body = client.V1PodDisruptionBudget(
+                metadata=client.V1ObjectMeta(
+                    name=f"{name}-checkpoint-guard",
+                    namespace=namespace,
+                    labels={GUARD_LABEL: "true", "sandbox.platform/name": name},
+                    owner_references=[
+                        client.V1OwnerReference(
+                            api_version="apps/v1",
+                            kind="Deployment",
+                            name=name,
+                            uid=deployment.metadata.uid,
+                        )
+                    ],
+                ),
+                spec=client.V1PodDisruptionBudgetSpec(
+                    max_unavailable=0,
+                    selector=client.V1LabelSelector(
+                        match_labels={"sandbox.platform/name": name, KIND_LABEL: "sandbox"}
+                    ),
+                ),
+            )
+            try:
+                policy.create_namespaced_pod_disruption_budget(namespace, body)
+                LOGGER.info("created sandbox disruption guard", extra={"namespace": namespace, "sandbox": name})
+            except Exception as exc:
+                if getattr(exc, "status", None) != 409:
+                    raise
+        for (namespace, name), guard in existing.items():
+            if (namespace, name) not in wanted:
+                try:
+                    policy.delete_namespaced_pod_disruption_budget(guard.metadata.name, namespace)
+                except Exception as exc:
+                    if getattr(exc, "status", None) != 404:
+                        raise
 
     def _signal_sandbox(
         self, namespace: str, pod_name: str, signal: str, *, thaw_after_seconds: int | None = None
