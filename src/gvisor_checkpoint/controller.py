@@ -130,6 +130,17 @@ def _spot_recovery_capacity_type(value: str) -> str | None:
     return value
 
 
+class SandboxAlreadyHandled(RuntimeError):
+    """The request targets a sandbox another operation (or the user) already moved.
+
+    A checkpoint for a sandbox scaled to zero, or a restore for one already
+    running, is a stale duplicate - two interruption events, or a user stop
+    racing a Spot handoff. It must never trigger the Spot fallback, which stops
+    the sandbox and rewinds it to its last recovery point: in testing that
+    rewound a healthy, just-restored sandbox three times.
+    """
+
+
 @dataclass(frozen=True)
 class ControllerConfig:
     bucket: str
@@ -440,6 +451,17 @@ class CheckpointController:
                 else:
                     result = self._restore(request)
                 self._set_status(request, "Completed", "Operation completed", result)
+            except SandboxAlreadyHandled as exc:
+                self._set_status(
+                    request,
+                    "Completed",
+                    f"Skipped: {exc}",
+                    {"skipped": True, "skipReason": str(exc)},
+                )
+                LOGGER.info(
+                    "skipped a request for a sandbox that was already handled",
+                    extra={"namespace": request["metadata"]["namespace"], "sandbox": request["spec"]["sandbox"]},
+                )
             except Exception as exc:
                 reason = request.get("spec", {}).get("reason", "")
                 if reason.startswith("spot-"):
@@ -903,9 +925,11 @@ class CheckpointController:
         self,
         request: dict[str, Any],
         message: str,
+        *,
+        already_handled: bool = False,
     ) -> dict[str, Any]:
         if not self._periodic_request(request):
-            raise RuntimeError(message)
+            raise (SandboxAlreadyHandled if already_handled else RuntimeError)(message)
         LOGGER.info(
             "skipping stale periodic checkpoint",
             extra={
@@ -1017,7 +1041,7 @@ class CheckpointController:
         if self._is_instant(deployment):
             raise ValueError("instant sandboxes are disposable and do not support runtime checkpoints")
         if (deployment.spec.replicas or 0) != 1:
-            return self._unavailable_checkpoint(request, "sandbox is not running")
+            return self._unavailable_checkpoint(request, "sandbox is not running", already_handled=True)
         previous = dict(deployment.metadata.annotations or {})
         pods = self.core.list_namespaced_pod(
             namespace, label_selector=f"sandbox.platform/name={sandbox},sandbox.platform/kind=sandbox"
@@ -1407,7 +1431,7 @@ class CheckpointController:
         sandbox = request["spec"]["sandbox"]
         deployment = self._managed_deployment(namespace, sandbox)
         if (deployment.spec.replicas or 0) != 0:
-            raise RuntimeError("sandbox must be stopped before restore")
+            raise SandboxAlreadyHandled("sandbox must be stopped before restore")
         annotations = deployment.metadata.annotations or {}
         bucket = annotations.get(f"{LATEST_PREFIX}s3Bucket")
         key = annotations.get(f"{LATEST_PREFIX}s3Key")

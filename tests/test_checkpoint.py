@@ -2604,3 +2604,67 @@ class StopIntentReservationTests(unittest.TestCase):
             "gvisor_checkpoint.controller.time.sleep"
         ):
             self.assertFalse(controller._wait_reservation_ready("r", timeout_seconds=30))
+
+
+class AlreadyHandledRequestTests(unittest.TestCase):
+    """Duplicate Spot requests rewound a healthy sandbox three times: a
+    checkpoint for a stopped sandbox and a restore for a running one each fell
+    into the Spot fallback, which stops and restores the last recovery point."""
+
+    def _controller(self, request, failure):
+        from gvisor_checkpoint.controller import SandboxAlreadyHandled  # noqa: F401
+
+        controller = CheckpointController.__new__(CheckpointController)
+        controller._cleanup_restore_reservations = MagicMock()
+        controller._ensure_disruption_guards = MagicMock()
+        controller._drain_interruption_events = MagicMock()
+        controller._drain_karpenter_disruptions = MagicMock()
+        controller.custom = MagicMock()
+        controller.custom.list_cluster_custom_object.return_value = {"items": [request]}
+        controller._set_status = MagicMock()
+        controller._checkpoint_metadata_for_request = MagicMock(return_value=None)
+        controller._checkpoint = MagicMock(side_effect=failure)
+        controller._restore = MagicMock(side_effect=failure)
+        controller._durable_checkpoint_available = MagicMock(return_value=True)
+        controller._recover_to_durable_checkpoint = MagicMock()
+        controller._cold_restart = MagicMock()
+        for name in ("_reconcile_periodic_checkpoints", "_retire_drained_interrupted_nodes", "_garbage_collect"):
+            setattr(controller, name, MagicMock())
+        return controller
+
+    def test_duplicate_spot_requests_are_skipped_not_rewound(self) -> None:
+        from gvisor_checkpoint.controller import SandboxAlreadyHandled
+
+        for operation, message in (
+            ("checkpoint", "sandbox is not running"),
+            ("restore", "sandbox must be stopped before restore"),
+        ):
+            with self.subTest(operation=operation):
+                request = {
+                    "metadata": {"namespace": "tenant-a", "name": "req"},
+                    "spec": {"sandbox": "demo", "operation": operation,
+                             "reason": "spot-EC2 Instance Rebalance Recommendation"},
+                }
+                controller = self._controller(request, SandboxAlreadyHandled(message))
+                try:
+                    controller.reconcile_once()
+                except Exception:
+                    pass
+                controller._recover_to_durable_checkpoint.assert_not_called()
+                controller._cold_restart.assert_not_called()
+                final = controller._set_status.call_args_list[-1].args
+                self.assertEqual(final[1], "Completed")
+                self.assertTrue(final[3]["skipped"])
+
+    def test_a_genuinely_lost_sandbox_still_uses_the_fallback(self) -> None:
+        request = {
+            "metadata": {"namespace": "tenant-a", "name": "req"},
+            "spec": {"sandbox": "demo", "operation": "checkpoint",
+                     "reason": "spot-EC2 Spot Instance Interruption Warning"},
+        }
+        controller = self._controller(request, RuntimeError("sandbox pod changed or stopped before checkpoint"))
+        try:
+            controller.reconcile_once()
+        except Exception:
+            pass
+        controller._recover_to_durable_checkpoint.assert_called_once()
