@@ -740,7 +740,7 @@ _FONT_ASSETS = frozenset({"inter-latin.woff2", "newsreader-latin.woff2", "newsre
 
 
 def _dashboard_asset(name: str) -> bytes:
-    if name not in {"dashboard.css", "dashboard.js", "atl-sandbox-logo.svg"} and name not in {
+    if name not in {"dashboard.css", "dashboard.js", "site.js", "atl-sandbox-logo.svg"} and name not in {
         f"fonts/{font}" for font in _FONT_ASSETS
     }:
         raise KeyError(name)
@@ -763,12 +763,12 @@ def _dashboard_headers(*, html_response: bool = False) -> dict[str, str]:
     return headers
 
 
-_ASSET_VERSION = "20261005-design1"
+_ASSET_VERSION = "20261005-demo1"
 
 
-def _page_head(title: str, description: str = "", *, script: bool = False) -> str:
+def _page_head(title: str, description: str = "", *, script: str | None = None) -> str:
     meta = f'<meta name="description" content="{html.escape(description)}">' if description else ""
-    js = f'<script src="/assets/dashboard.js?v={_ASSET_VERSION}" defer></script>' if script else ""
+    js = f'<script src="/assets/{script}?v={_ASSET_VERSION}" defer></script>' if script else ""
     return (
         '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -861,6 +861,7 @@ def _landing_html() -> str:
         _page_head(
             "ATL Sandbox — a real workspace for your AI agent",
             "Give ChatGPT and Claude isolated cloud sandboxes to run code, use GPUs, keep files, and publish what they build.",
+            script="site.js",
         )
         + _site_header()
         + f"""<main>
@@ -870,26 +871,34 @@ def _landing_html() -> str:
 <p class="lede">ATL Sandbox gives your assistant isolated cloud computers to run code, render on GPUs, keep files, and publish what it builds — all from the conversation you are already having.</p>
 <div class="actions"><a class="button" href="/dashboard/login">Get started free</a><a class="button secondary" href="#pricing">See pricing</a></div>
 <div class="proof"><span>Isolated per account</span><span>CPU and GPU</span><span>Persistent workspaces</span><span>Prepaid, no overages</span></div>
-<div class="showcase">
-<div class="chat" aria-label="Example conversation">
+<div class="demo-picker" role="group" aria-label="Try an example">
+<button type="button" class="demo-pick active" aria-pressed="true" data-demo-pick="render">Render on a GPU</button>
+<button type="button" class="demo-pick" aria-pressed="false" data-demo-pick="analyze">Analyze a spreadsheet</button>
+<button type="button" class="demo-pick" aria-pressed="false" data-demo-pick="site">Build and publish a site</button>
+<button type="button" class="demo-pick" aria-pressed="false" data-demo-pick="schedule">Schedule a daily job</button>
+</div>
+<div class="showcase" data-demo>
+<div class="chat" data-demo-chat aria-label="Example conversation" aria-live="polite">
 <span class="chat-label">In your assistant</span>
 <div class="bubble user">Render my Blender scene on a GPU and send me the frames.</div>
 <span class="tool-chip">create_gpu_sandbox · blender-gpu</span>
-<span class="tool-chip">run_command · render frames 1–48</span>
-<div class="bubble agent"><strong>Done.</strong> 48 frames rendered on the GPU in 3 minutes and saved to your storage.</div>
+<span class="tool-chip">run_command · blender -b scene.blend -a</span>
+<span class="tool-chip">save_workspace_file_to_object_storage</span>
+<div class="bubble agent"><strong>Done.</strong> All 48 frames rendered on the GPU and saved to your storage as renders/frames.zip.</div>
 </div>
-<div class="terminal" aria-label="Example sandbox session"><div class="terminal-bar"><i class="dot"></i><i class="dot"></i><i class="dot"></i><span class="terminal-label">sandbox · render-studio</span></div><pre><span class="comment"># what runs behind the conversation</span>
-<span class="prompt">›</span> create sandbox <span class="value">render-studio</span> --gpu l4
+<div class="terminal" aria-label="Example sandbox session"><div class="terminal-bar"><i class="dot"></i><i class="dot"></i><i class="dot"></i><span class="terminal-label" data-demo-label>sandbox · render-studio</span><button type="button" class="demo-replay" data-demo-replay aria-label="Replay the example">Replay</button></div><pre data-demo-terminal><span class="comment"># what runs behind the conversation</span>
+<span class="prompt">› </span>create sandbox <span class="value">render-studio</span> --gpu l4
   isolation  <span class="ok">enabled</span>
   gpu        <span class="value">NVIDIA L4</span>
   status     <span class="ok">ready in 6.7s</span>
 
-<span class="prompt">›</span> blender -b scene.blend -a
+<span class="prompt">› </span>blender -b scene.blend -a
   device     <span class="value">CUDA</span>
   frames     <span class="value">48 / 48</span>
 
-<span class="prompt">›</span> save frames/ to storage
-  <span class="ok">saved</span> renders/frames.zip</pre></div>
+<span class="prompt">› </span>save frames.zip to storage
+  <span class="ok">saved</span> renders/frames.zip
+</pre></div>
 </div>
 </section>
 
@@ -931,7 +940,7 @@ def _landing_html() -> str:
 
 def _dashboard_html() -> str:
     return (
-        _page_head("Your sandboxes — ATL Sandbox", script=True)
+        _page_head("Your sandboxes — ATL Sandbox", script="dashboard.js")
         + _site_header(dashboard=True, bordered=True)
         + """<main class="shell">
 <div class="dash-title"><div><span class="eyebrow">Dashboard</span><h1>Your sandboxes</h1></div><p>Compute, storage and billing for your signed-in account. Infrastructure credentials and account identifiers never enter the browser.</p></div>
@@ -3247,6 +3256,14 @@ def create_app() -> FastMCP:
     async def dashboard_js(_: Request) -> Response:
         return Response(
             _dashboard_asset("dashboard.js"),
+            media_type="application/javascript",
+            headers={"Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.custom_route("/assets/site.js", methods=["GET"], name="site-js", include_in_schema=False)
+    async def site_js(_: Request) -> Response:
+        return Response(
+            _dashboard_asset("site.js"),
             media_type="application/javascript",
             headers={"Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff"},
         )
