@@ -2515,7 +2515,10 @@ _STAGE_MESSAGES = {
     ),
     "ready": "The sandbox is ready.",
     "stopped": "The sandbox is stopped.",
-    "error": "The sandbox failed to start.",
+    "error": (
+        "The sandbox failed to start. A custom image must be a linux/amd64 container image that "
+        "includes /bin/sh; distroless and scratch images cannot run as a sandbox."
+    ),
 }
 _KEEP_WAITING = (
     "Still starting - this is normal and is not an error. Do not end your turn or ask the user to check "

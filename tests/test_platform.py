@@ -477,16 +477,17 @@ class PlatformResourceTests(unittest.TestCase):
 
         created = datetime.now(timezone.utc) - timedelta(seconds=30)
 
-        def pod(*, node=None, phase="Pending", waiting=None, running=False, ready=False):
+        def pod(*, node=None, phase="Pending", waiting=None, running=False, ready=False, terminated=False):
             state = SimpleNamespace(
                 waiting=SimpleNamespace(reason=waiting) if waiting else None,
                 running=SimpleNamespace() if running else None,
+                terminated=SimpleNamespace(exit_code=128) if terminated else None,
             )
             return SimpleNamespace(
                 metadata=SimpleNamespace(creation_timestamp=created),
                 spec=SimpleNamespace(node_name=node),
                 status=SimpleNamespace(phase=phase, init_container_statuses=[],
-                                       container_statuses=[SimpleNamespace(state=state)] if (waiting or running) else []),
+                                       container_statuses=[SimpleNamespace(state=state)] if (waiting or running or terminated) else []),
                 _ready=ready,
             )
 
@@ -497,6 +498,8 @@ class PlatformResourceTests(unittest.TestCase):
             (pod(node="n1", phase="Running", running=True), "starting"),
             (pod(node="n1", phase="Running", running=True, ready=True), "ready"),
             (pod(node="n1", phase="Failed"), "error"),
+            # An image without /bin/sh: the sandbox exits while its sidecar keeps the Pod Running.
+            (pod(node="n1", phase="Running", terminated=True), "error"),
         ]
         for current, expected in cases:
             with (

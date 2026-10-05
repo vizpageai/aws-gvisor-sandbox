@@ -1245,6 +1245,11 @@ class SandboxPlatform:
             waiting = container.state.waiting if container.state else None
             if waiting is not None and waiting.reason in failing:
                 return "error", age
+        # Disposable Pods never restart their containers, so a main container
+        # that has already exited (an image without /bin/sh fails this way) can
+        # never become ready while its sidecar keeps the Pod Running.
+        if any(container.state and container.state.terminated for container in (status.container_statuses or [])):
+            return "error", age
         if any(container.state and container.state.running for container in (status.container_statuses or [])):
             return "starting", age
         return "starting_environment", age
