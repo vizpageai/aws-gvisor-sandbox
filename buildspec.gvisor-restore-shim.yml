@@ -18,7 +18,7 @@ phases:
       - git -C gvisor apply --unidiff-zero --check ../patches/gvisor-20260817-kubernetes-restore.patch
       - git -C gvisor apply --unidiff-zero ../patches/gvisor-20260817-kubernetes-restore.patch
       - git -C gvisor diff --check
-      - docker build -t "$PRESUBMIT_IMAGE" gvisor/images/default
+      - docker build --build-arg BASE_IMAGE=public.ecr.aws/docker/library/ubuntu:22.04 -t "$PRESUBMIT_IMAGE" gvisor/images/default
       - >-
         docker run --rm --privileged --user 0:0 --entrypoint bash
         -v "$PWD/gvisor:/workspace" -w /workspace "$PRESUBMIT_IMAGE"
