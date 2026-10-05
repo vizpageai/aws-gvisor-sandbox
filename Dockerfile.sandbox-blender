@@ -8,3 +8,9 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && ffmpeg -version | head -1
+
+# Cycles ignores scene.cycles.device = "GPU" until a compute backend is chosen
+# and its devices are enabled in preferences, so GPU renders silently ran on the
+# single CPU core. This system startup module enables CUDA whenever an
+# NVIDIA device is attached, for every launch including -b and factory-startup.
+COPY images/blender/sandbox_gpu_defaults.py /blender/5.2/scripts/startup/sandbox_gpu_defaults.py

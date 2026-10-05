@@ -141,7 +141,7 @@ MAX_CODE_BYTES = 256_000
 MAX_TEXT_BYTES = 1_000_000
 MAX_OUTPUT_CHARS = 100_000
 INTERNAL_SANDBOX_RE = re.compile(r"cgpt-([0-9a-f]{16}|[0-9a-f]{24})-([a-z0-9](?:[-a-z0-9]{0,28}[a-z0-9])?)")
-BLENDER_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:3f659f1ad356397ad92e23ad9adeca913dc4899d618163f39b05f00b831163cc"
+BLENDER_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:8a208964c25b9fa02aac9e8804b44858dd341e3109ff47e5a2f45a9f20bd11c5"
 CPU_IMAGE_ALIASES = {
     "python": "docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65",
     "node": "docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03",
@@ -161,6 +161,11 @@ GPU_IMAGE_ALIASES = {
     "cuda": DEFAULT_GPU_IMAGE,
     "blender-gpu": BLENDER_IMAGE,
 }
+BLENDER_RENDER_GUIDANCE = (
+    "Start renders longer than a minute in the background (nohup blender -b ... > render.log 2>&1 &) "
+    "and poll the log, so a command timeout does not leave an orphaned render; stop any earlier "
+    "render (pkill -f blender) before starting a new one, because concurrent renders share the CPU."
+)
 CPU_IMAGE_DESCRIPTIONS = {
     "python": "Python 3.12",
     "node": "Node.js 24",
@@ -171,12 +176,16 @@ CPU_IMAGE_DESCRIPTIONS = {
         "Use Cycles or Workbench for CPU renders; Eevee is not optimized "
         "for the headless CPU runtime. For the fastest warm start, use "
         "startup_class=instant, security_profile=restricted, memory_gib=2, "
-        "and workspace_size_gib=4."
+        "and workspace_size_gib=4. " + BLENDER_RENDER_GUIDANCE
     ),
 }
 GPU_IMAGE_DESCRIPTIONS = {
     "cuda": "CUDA 12.8 development environment",
-    "blender-gpu": "Blender with an attached GPU for Cycles CUDA rendering",
+    "blender-gpu": (
+        "Blender with an attached GPU for Cycles CUDA rendering. Cycles is preconfigured "
+        "for the GPU: set scene.render.engine = 'CYCLES' and scene.cycles.device = 'GPU' "
+        "(about 2-3x faster than the CPU). " + BLENDER_RENDER_GUIDANCE
+    ),
 }
 DEFAULT_CODEX_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:ca7ee2bcd059fbeac67d706502611a1a1754f5668973b2b2e0f6e3a04bb1350f"
 TENANT_RESOURCES_VERSION = "20260919.2"

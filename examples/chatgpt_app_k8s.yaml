@@ -552,7 +552,7 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:aaf0cc845752b6d25d67dcf809a31b480038f0665de83b7f9a795860c8b36add
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:61222831edaf29e49c6a9455a667de405ed0ab27b2cc985806c69f12887607f3
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
@@ -811,7 +811,7 @@ spec:
         - name: GVISOR_APP_IMAGE_CATALOG
           value: "[]"
         - name: GVISOR_APP_ALLOWED_IMAGES
-          value: docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65,docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03,docker.io/library/gcc@sha256:3ae15afe768b06d0c0fe088d822ba5f8045c26630bdacc8d8e7713cf5d8e7289,docker.io/library/rust@sha256:f75071363e7f4771769d4cf81b1b7b290e607f4d4459e8731f6abdcee9982dc8,045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:3f659f1ad356397ad92e23ad9adeca913dc4899d618163f39b05f00b831163cc
+          value: docker.io/library/python@sha256:dd29372629eeba2dd003fd9e9d35a5b8236c44727875a0364254b5127af88e65,docker.io/library/node@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03,docker.io/library/gcc@sha256:3ae15afe768b06d0c0fe088d822ba5f8045c26630bdacc8d8e7713cf5d8e7289,docker.io/library/rust@sha256:f75071363e7f4771769d4cf81b1b7b290e607f4d4459e8731f6abdcee9982dc8,045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:8a208964c25b9fa02aac9e8804b44858dd341e3109ff47e5a2f45a9f20bd11c5
         - name: GVISOR_APP_CODEX_IMAGE
           value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:ca7ee2bcd059fbeac67d706502611a1a1754f5668973b2b2e0f6e3a04bb1350f
         - name: GVISOR_APP_ALLOWED_CODEX_IMAGES
@@ -825,7 +825,7 @@ spec:
         - name: GVISOR_APP_DEFAULT_GPU_TYPE
           value: t4-16gb
         - name: GVISOR_APP_ALLOWED_GPU_IMAGES
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:c0002fce939def52def3d00a8bf9c3e9cd0d26f1ae89b215db64c50123b5dd2c,045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:3f659f1ad356397ad92e23ad9adeca913dc4899d618163f39b05f00b831163cc
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:c0002fce939def52def3d00a8bf9c3e9cd0d26f1ae89b215db64c50123b5dd2c,045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-blender@sha256:8a208964c25b9fa02aac9e8804b44858dd341e3109ff47e5a2f45a9f20bd11c5
         - name: GVISOR_APP_GPU_SANDBOX_TTL
           value: "7200"
         # Maintain one fully initialized, tenant-neutral restricted G6f Pod.
@@ -852,7 +852,7 @@ spec:
         - name: GVISOR_APP_CHECKPOINT_RESTORE
           value: "true"
         - name: GVISOR_APP_CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:aaf0cc845752b6d25d67dcf809a31b480038f0665de83b7f9a795860c8b36add
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:61222831edaf29e49c6a9455a667de405ed0ab27b2cc985806c69f12887607f3
         - name: GVISOR_APP_MAX_INSTANT_WORKSPACE_GIB
           value: "20"
         # Common disposable CPU profiles claim one-time-use, tenant-neutral
