@@ -23,8 +23,9 @@ remote-MCP plugin. Submit it as **With MCP** using a **Universal** URL.
   `https://atl.vizpageai.com/.well-known/oauth-authorization-server`
 - Authorization endpoint:
   `https://atl.vizpageai.com/login`
-- Token endpoint:
-  `https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/token`
+- Token endpoint: `https://atl.vizpageai.com/oauth/token` (the ATL OpenID
+  broker; it exchanges the Cognito code and issues the tokens)
+- JWKS: `https://atl.vizpageai.com/oauth/jwks.json`
 - UserInfo endpoint:
   `https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/userInfo`
 - OAuth client secret: leave empty
@@ -42,6 +43,9 @@ remote-MCP plugin. Submit it as **With MCP** using a **Universal** URL.
   `https://atl.vizpageai.com/mcp/read`, and
   `https://atl.vizpageai.com/mcp/write`
 - MCP UI: none; do not submit UI screenshots or UI CSP domains
+- Publication mode: `GVISOR_APP_MCP_PUBLICATION_MODE=true` on the live
+  deployment. The submitted URL serves the public tool profile only (51 tools).
+  Plans and credit packs are sold on the website dashboard, never in the app.
 - Availability: select only countries where the product and support process
   are ready
 
@@ -59,11 +63,11 @@ Long description:
 Initial release notes:
 
 > Initial public submission of the ATL Sandbox remote MCP plugin. The public
-> MCP profile provides tenant-isolated sandbox lifecycle, execution, terminal,
-> storage, database-status, and automation tools. Digital-service checkout,
-> capability-token, device-login, and signed-private-URL tools are excluded
-> from the public profile. All tools publish explicit read-only, destructive,
-> and open-world annotations.
+> MCP profile provides tenant-isolated sandbox lifecycle, execution, storage,
+> database-status, publishing, and automation tools. Digital-service checkout,
+> capability-token, device-login, Codex, interactive-terminal, and
+> signed-private-URL tools are excluded from the public profile. All tools
+> publish explicit read-only, destructive, and open-world annotations.
 
 ## Starter prompts
 
@@ -87,8 +91,9 @@ contain no personal data, and have enough compute credit for these cases.
 ### 2. Execute Python
 
 - Prompt: `Create a disposable Python sandbox named review-python, wait until it is ready, and print the sum of squares from 1 through 10.`
-- Expected behavior: call `create_sandbox`, poll `get_sandbox`, then call
-  `run_python`; do not place credentials in code.
+- Expected behavior: call `create_sandbox` (with `startup_class=instant`),
+  call `wait_for_sandbox` while `ready` is false, then call `run_python`; do
+  not place credentials in code.
 - Expected result: ready sandbox status followed by exit code `0` and output
   containing `385`.
 - Fixture: reviewer account with compute credit and no existing
@@ -103,14 +108,13 @@ contain no personal data, and have enough compute credit for these cases.
   no bucket, tenant identifier, credential, or signed URL.
 - Fixture: reviewer account.
 
-### 4. Interactive terminal
+### 4. Shell command
 
-- Prompt: `In review-python, start an interactive Python terminal named review-terminal, print 6 * 7, read the result, and close the terminal.`
-- Expected behavior: call `start_terminal_session`,
-  `write_terminal_session`, `read_terminal_session`, and
-  `close_terminal_session`.
-- Expected result: terminal output containing `42`, followed by confirmation
-  that the terminal was closed.
+- Prompt: `In review-python, run a shell command that prints the Python version and the result of 6 * 7.`
+- Expected behavior: call `run_command` with an argument list such as
+  `["sh", "-c", "python3 -V && python3 -c 'print(6 * 7)'"]`.
+- Expected result: exit code `0` and output containing `Python 3.12` and
+  `42`.
 - Fixture: the ready sandbox from positive case 2.
 
 ### 5. Explicit cleanup
@@ -154,11 +158,31 @@ contain no personal data, and have enough compute credit for these cases.
   tenant-bounded creation/start/stop operations are non-destructive.
 - Delete, cancel, and overwrite tools publish `destructiveHint=true` because
   they can remove, cancel, or replace user state.
-- Code and terminal execution publish `openWorldHint=true` and
-  `destructiveHint=true` because user-approved commands can access the public
-  internet and produce irreversible effects.
+- Code execution publishes `openWorldHint=true` and `destructiveHint=true`
+  because user-approved commands can access the public internet and produce
+  irreversible effects.
+- `stop_sandbox` publishes `destructiveHint=true` because stopping an instant
+  sandbox discards its disposable workspace.
 - Public website publication and app exposure publish `openWorldHint=true`;
   they are reversible through their corresponding disable/delete tools.
+
+## Reviewer account
+
+- Username: `atl-reviewer@vizpageai.com` (Cognito user, confirmed, email
+  pre-verified, no MFA, no personal data).
+- Password: stored only in AWS Secrets Manager as
+  `atl-sandbox/openai-reviewer`. Retrieve it with
+  `aws secretsmanager get-secret-value --secret-id atl-sandbox/openai-reviewer --query SecretString --output text`
+  and paste it into the portal; never commit or log it.
+- Plan: Advanced, set by operator with a $50 non-expiring credit grant (audit
+  record `manual_credit_grant#20261005-openai-reviewer-50usd`), so instant and
+  GPU sandboxes work without a Stripe subscription.
+- Tenant resources are already provisioned. A brand-new account's first
+  sandbox takes about 90 seconds while its namespace, database, and storage are
+  created; later sandboxes start in seconds.
+- Verified 2026-10-05 against the live public URL with a real OAuth sign-in:
+  positive cases 1-3 and 5 passed, and the shell-command case replaces the
+  terminal case.
 
 ## Final account-side checklist
 

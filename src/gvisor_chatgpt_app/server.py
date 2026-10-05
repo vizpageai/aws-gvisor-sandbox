@@ -138,6 +138,14 @@ PUBLIC_PLUGIN_EXCLUDED_TOOLS = frozenset(
         # Codex sign-in needs the device-login tools above, so a public Codex
         # sandbox would be a dead end for reviewers and users.
         "create_codex_sandbox",
+        # Terminal sessions run on tmux, which only the Codex image ships; in
+        # every public environment they would fail.
+        "list_terminal_sessions",
+        "start_terminal_session",
+        "read_terminal_session",
+        "write_terminal_session",
+        "resize_terminal_session",
+        "close_terminal_session",
     }
 )
 MAX_CODE_BYTES = 256_000

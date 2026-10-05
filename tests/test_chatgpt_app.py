@@ -764,8 +764,6 @@ class ChatGptAppTests(unittest.TestCase):
         for name in (
             "run_python",
             "run_command",
-            "start_terminal_session",
-            "write_terminal_session",
             "write_workspace_file",
             "write_object_storage_text",
             "save_workspace_file_to_object_storage",
