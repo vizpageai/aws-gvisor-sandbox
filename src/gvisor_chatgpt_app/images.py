@@ -7,6 +7,10 @@ Two ways to choose an image:
   first-party image needs a manifest change, not a code change.
 * Any image reference whose repository matches a trusted source pattern from
   GVISOR_APP_TRUSTED_IMAGE_SOURCES (for example "docker.io/library/*").
+* In developer mode, when the operator enables it, any image that a public
+  registry serves anonymously over HTTPS (resolve_public). Every connection made
+  while checking it must reach a public IP address, so a user-chosen registry
+  name can never point the app at an internal service.
 
 Every accepted reference is pinned to an immutable digest before a sandbox is
 created, so a sandbox - and any checkpoint restore of it - always runs exactly
@@ -17,9 +21,12 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import http.client
+import ipaddress
 import json
 import os
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -41,6 +48,12 @@ MANIFEST_ACCEPT = ", ".join(
 INDEX_TYPES = {
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
+}
+# Registries also serve non-runnable OCI artifacts under the same API, such as
+# Docker Model Runner models (ai/gemma3) whose config is a model config.
+IMAGE_CONFIG_TYPES = {
+    "application/vnd.oci.image.config.v1+json",
+    "application/vnd.docker.container.image.v1+json",
 }
 _ECR_HOST = re.compile(r"^(?P<account>\d{12})\.dkr\.ecr\.(?P<region>[a-z0-9-]+)\.amazonaws\.com$")
 _HOST = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[0-9]{1,5})?$")
@@ -181,13 +194,45 @@ def resolve_trusted(value: str) -> ResolvedImage:
     ref = parse_reference(value)
     if not is_trusted(ref):
         raise ImageNotAllowed(f"{ref.name} is not from a trusted image source")
+    return _resolve(ref, public_only=False)
+
+
+def resolve_public(value: str) -> ResolvedImage:
+    """Pin any anonymously pullable public image, for developer-mode sandboxes.
+
+    Trusted references take the trusted path (own ECR, ECR Public mirror). Any
+    other registry is reached only over HTTPS on the default port, and every
+    connection - token endpoint and blob redirects included - must land on a
+    globally routable address.
+    """
+
+    ref = parse_reference(value)
+    if is_trusted(ref):
+        return _resolve(ref, public_only=False)
+    host, _, port = ref.registry.partition(":")
+    if port and port != "443":
+        raise ImageNotAllowed(f"{ref.registry} must be served over HTTPS on port 443")
+    if host == "localhost" or _is_ip_literal(host):
+        raise ImageNotAllowed(f"{ref.registry} must be a public registry host name")
+    return _resolve(ref, public_only=True)
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def _resolve(ref: ImageRef, *, public_only: bool) -> ResolvedImage:
     key = str(ref)
     now = time.monotonic()
     with _CACHE_LOCK:
         cached = _CACHE.get(key)
         if cached is not None and cached[0] > now:
             return cached[1]
-    match = _ECR_HOST.match(ref.registry.split(":")[0])
+    match = None if public_only else _ECR_HOST.match(ref.registry.split(":")[0])
     if match:
         resolved = _resolve_ecr(ref, match["account"], match["region"])
     elif ref.registry == DOCKER_HUB and ref.repository.startswith("library/"):
@@ -201,7 +246,7 @@ def resolve_trusted(value: str) -> ResolvedImage:
         except Exception:
             resolved = _resolve_registry(ref)
     else:
-        resolved = _resolve_registry(ref)
+        resolved = _resolve_registry(ref, public_only=public_only)
     if resolved.size_bytes is not None and resolved.size_bytes > max_image_bytes():
         raise ImageNotAllowed(
             f"{ref.name} is {resolved.size_bytes / 1024**3:.1f} GiB compressed; the limit is "
@@ -226,9 +271,9 @@ def _resolve_ecr(ref: ImageRef, account: str, region: str) -> ResolvedImage:
     return ResolvedImage(ref.pinned(detail["imageDigest"]), detail.get("imageSizeInBytes"))
 
 
-def _resolve_registry(ref: ImageRef) -> ResolvedImage:
+def _resolve_registry(ref: ImageRef, *, public_only: bool = False) -> ResolvedImage:
     host = "registry-1.docker.io" if ref.registry == DOCKER_HUB else ref.registry
-    client = _RegistryClient(host, ref.repository)
+    client = _RegistryClient(host, ref.repository, public_only=public_only)
     body, headers = client.get(f"manifests/{ref.digest or ref.tag}", accept=MANIFEST_ACCEPT)
     # A manifest's digest is the sha256 of its exact bytes; some registries
     # (ECR Public on GET) omit the header, so derive it from the body.
@@ -250,7 +295,9 @@ def _resolve_registry(ref: ImageRef) -> ResolvedImage:
             raise ImageNotAllowed(f"{ref} has no linux/amd64 image")
         body, _ = client.get(f"manifests/{platforms[0]['digest']}", accept=MANIFEST_ACCEPT)
         manifest = json.loads(body)
+        _require_image_config(ref, manifest)
     else:
+        _require_image_config(ref, manifest)
         config = manifest.get("config") or {}
         config_body, _ = client.get(f"blobs/{config.get('digest')}", accept="*/*")
         config_json = json.loads(config_body)
@@ -261,13 +308,66 @@ def _resolve_registry(ref: ImageRef) -> ResolvedImage:
     return ResolvedImage(pinned, size or None)
 
 
+def _require_image_config(ref: ImageRef, manifest: dict) -> None:
+    media_type = (manifest.get("config") or {}).get("mediaType")
+    if media_type not in IMAGE_CONFIG_TYPES:
+        raise ImageNotAllowed(
+            f"{ref} is not a container image (its config is {media_type or 'missing'}); "
+            "models and other OCI artifacts cannot run as a sandbox"
+        )
+
+
+class _PublicOnlyHTTPSConnection(http.client.HTTPSConnection):
+    """Refuse to talk to anything but a globally routable address.
+
+    The peer is checked after DNS and the TCP connect but before TLS, so a
+    registry name that resolves (or rebinds) to a private, loopback, or
+    link-local address - the instance metadata service included - never gets
+    a request.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = self._create_public_connection
+
+    @staticmethod
+    def _create_public_connection(address, timeout=None, source_address=None, **kwargs):
+        sock = socket.create_connection(address, timeout, source_address, **kwargs)
+        peer = ipaddress.ip_address(sock.getpeername()[0].split("%", 1)[0])
+        if not peer.is_global:
+            sock.close()
+            raise ImageNotAllowed(f"{address[0]} does not resolve to a public address")
+        return sock
+
+
+class _PublicOnlyHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PublicOnlyHTTPSConnection, req, context=self._context)
+
+
+class _NoPlainHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        raise ImageNotAllowed(f"{req.host} redirected to plain HTTP")
+
+
+_PUBLIC_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _PublicOnlyHTTPSHandler(), _NoPlainHTTPHandler()
+)
+
+
 class _RegistryClient:
     """Minimal anonymous OCI distribution client (bearer-token challenge)."""
 
-    def __init__(self, host: str, repository: str) -> None:
+    def __init__(self, host: str, repository: str, *, public_only: bool = False) -> None:
         self.host = host
         self.repository = repository
         self.token: str | None = None
+        self.public_only = public_only
+
+    def _open(self, request, *, timeout: float):
+        if self.public_only:
+            return _PUBLIC_OPENER.open(request, timeout=timeout)
+        return urllib.request.urlopen(request, timeout=timeout)
 
     def get(self, path: str, *, accept: str, method: str = "GET") -> tuple[bytes, dict[str, str]]:
         url = f"https://{self.host}/v2/{self.repository}/{path}"
@@ -279,7 +379,7 @@ class _RegistryClient:
                 # registry only: never forward it, and signed CDN URLs reject it.
                 request.add_unredirected_header("Authorization", f"Bearer {self.token}")
             try:
-                with urllib.request.urlopen(request, timeout=10) as response:
+                with self._open(request, timeout=10) as response:
                     headers = {key.lower(): value for key, value in response.headers.items()}
                     body = response.read(_MAX_MANIFEST_BYTES + 1) if method == "GET" else b""
                     if len(body) > _MAX_MANIFEST_BYTES:
@@ -318,7 +418,7 @@ class _RegistryClient:
         query = {"service": fields.get("service", ""), "scope": f"repository:{self.repository}:pull"}
         if self.host == "public.ecr.aws":
             query["scope"] = f"aws:repository:{self.repository}:pull"
-        with urllib.request.urlopen(f"{realm}?{urllib.parse.urlencode(query)}", timeout=10) as response:
+        with self._open(f"{realm}?{urllib.parse.urlencode(query)}", timeout=10) as response:
             data = json.loads(response.read(64 * 1024))
         token = data.get("token") or data.get("access_token")
         if not token:

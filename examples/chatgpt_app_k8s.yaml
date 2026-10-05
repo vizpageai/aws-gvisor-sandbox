@@ -802,6 +802,9 @@ spec:
         # Only list sources you trust to run in tenant sandboxes.
         - name: GVISOR_APP_TRUSTED_IMAGE_SOURCES
           value: docker.io/library/*,public.ecr.aws/docker/library/*,045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-*,docker.io/mathworks/*,docker.io/pytorch/*,docker.io/nvidia/cuda,docker.io/tensorflow/tensorflow,docker.io/continuumio/*
+        # Developer-mode sandboxes may run any anonymously pullable public image.
+        - name: GVISOR_APP_DEVELOPER_PUBLIC_IMAGES
+          value: "true"
         # Compressed size cap. CPU nodes have ~35 GB for all images and
         # workspaces; images unpack to roughly 2-3x their compressed size.
         - name: GVISOR_APP_MAX_IMAGE_GIB

@@ -24,11 +24,11 @@ def _index(*platforms: tuple[str, str]) -> bytes:
     ).encode()
 
 
-def _manifest(*sizes: int) -> bytes:
+def _manifest(*sizes: int, config_type: str = "application/vnd.oci.image.config.v1+json") -> bytes:
     return json.dumps(
         {
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "config": {"digest": "sha256:" + "c" * 64},
+            "config": {"mediaType": config_type, "digest": "sha256:" + "c" * 64},
             "layers": [{"size": size} for size in sizes],
         }
     ).encode()
@@ -200,6 +200,58 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(resolved.image, f"{ECR}/gvisor-sandbox-codex@{DIGEST}")
 
 
+    def test_public_mode_accepts_any_registry_and_pins_it(self) -> None:
+        fake, calls = self._registry(
+            {
+                ("ghcr.io", "manifests/1"): (_index(("linux", "amd64")), {"docker-content-digest": DIGEST}),
+                ("ghcr.io", f"manifests/{CHILD}"): (_manifest(7), {}),
+            }
+        )
+        with fake, patch.dict(os.environ, {"GVISOR_APP_TRUSTED_IMAGE_SOURCES": "docker.io/library/*"}):
+            with self.assertRaises(images.ImageNotAllowed):
+                images.resolve_trusted("ghcr.io/owner/tool:1")
+            resolved = images.resolve_public("ghcr.io/owner/tool:1")
+        self.assertEqual(resolved.image, f"ghcr.io/owner/tool@{DIGEST}")
+        self.assertEqual(calls, [("ghcr.io", "manifests/1"), ("ghcr.io", f"manifests/{CHILD}")])
+
+    def test_public_mode_keeps_the_trusted_path_for_trusted_images(self) -> None:
+        fake, calls = self._registry(
+            {
+                ("public.ecr.aws", "manifests/3.13-slim"): (_index(("linux", "amd64")), {"docker-content-digest": DIGEST}),
+                ("public.ecr.aws", f"manifests/{CHILD}"): (_manifest(1), {}),
+            }
+        )
+        with fake:
+            resolved = images.resolve_public("python:3.13-slim")
+        self.assertEqual(resolved.image, f"public.ecr.aws/docker/library/python@{DIGEST}")
+
+    def test_public_mode_refuses_ports_ip_literals_and_localhost(self) -> None:
+        fake, calls = self._registry({})
+        for value in (
+            "registry.example.com:5000/tool:1",
+            "10.0.0.5/tool:1",
+            "169.254.169.254/latest:1",
+            "localhost/tool:1",
+            "[::1]/tool:1",
+        ):
+            with self.subTest(value=value), fake, self.assertRaises(images.ImageNotAllowed):
+                images.resolve_public(value)
+        self.assertEqual(calls, [])
+
+    def test_public_mode_never_uses_the_app_role_for_other_ecr_accounts(self) -> None:
+        fake, calls = self._registry({})
+        with fake, patch("boto3.client") as client, self.assertRaises(images.ImageNotAllowed):
+            images.resolve_public("111122223333.dkr.ecr.us-east-1.amazonaws.com/private:1")
+        client.assert_not_called()
+        self.assertEqual(calls, [("111122223333.dkr.ecr.us-east-1.amazonaws.com", "manifests/1")])
+
+    def test_models_and_other_artifacts_are_refused(self) -> None:
+        model = _manifest(7 * 1024**2, config_type="application/vnd.cncf.model.config.v1+json")
+        fake, _ = self._registry({("registry-1.docker.io", "manifests/latest"): (model, {"docker-content-digest": DIGEST})})
+        with fake, self.assertRaisesRegex(images.ImageNotAllowed, "not a container image"):
+            images.resolve_public("ai/gemma3")
+
+
 class ServerImageChoiceTests(unittest.TestCase):
     def test_aliases_need_no_registry_lookup(self) -> None:
         with patch.object(images, "resolve_trusted") as resolve:
@@ -235,6 +287,43 @@ class ServerImageChoiceTests(unittest.TestCase):
             # ...while an arbitrary trusted image is never pooled or resolved here.
             self.assertFalse(server._neutral_pool_eligible(image="python:3.13-slim", **eligible))
         resolve.assert_not_called()
+
+    def test_only_developer_mode_accepts_any_public_image(self) -> None:
+        pinned = images.ResolvedImage(f"ghcr.io/owner/tool@{DIGEST}", 1)
+        refused = images.ImageNotAllowed("ghcr.io/owner/tool is not from a trusted image source")
+        on = {"GVISOR_APP_DEVELOPER_PUBLIC_IMAGES": "true"}
+        with (
+            patch.dict(os.environ, on),
+            patch.object(images, "resolve_public", return_value=pinned) as public,
+            patch.object(images, "resolve_trusted", side_effect=refused),
+        ):
+            for allowed in (server._allowed_image, server._allowed_gpu_image):
+                any_public = server._public_images_allowed("developer")
+                self.assertEqual(allowed("ghcr.io/owner/tool:1", any_public=any_public), pinned.image)
+                with self.assertRaisesRegex(ValueError, "accepted with security_profile=developer"):
+                    allowed("ghcr.io/owner/tool:1", any_public=server._public_images_allowed("restricted"))
+        self.assertEqual(public.call_count, 2)
+
+        with patch.dict(os.environ, {"GVISOR_APP_DEVELOPER_PUBLIC_IMAGES": "false"}):
+            self.assertFalse(server._public_images_allowed("developer"))
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(server._public_images_allowed("developer"))
+
+    def test_cpu_request_never_contacts_a_registry(self) -> None:
+        with (
+            patch.object(images, "resolve_public") as public,
+            patch.object(images, "resolve_trusted") as trusted,
+        ):
+            self.assertEqual(server._cpu_request_for_image("ghcr.io/owner/tool:1"), "500m")
+            self.assertEqual(server._cpu_request_for_image("blender"), "1")
+            self.assertEqual(server._cpu_request_for_image(server.BLENDER_IMAGE), "1")
+        public.assert_not_called()
+        trusted.assert_not_called()
+
+    def test_only_catalog_gpu_images_refill_the_warm_pool(self) -> None:
+        self.assertTrue(server._catalog_gpu_image(server.DEFAULT_GPU_IMAGE))
+        self.assertTrue(server._catalog_gpu_image(server.BLENDER_IMAGE))
+        self.assertFalse(server._catalog_gpu_image(f"ghcr.io/owner/tool@{DIGEST}"))
 
 
 class RegistryClientTests(unittest.TestCase):
@@ -277,3 +366,46 @@ class RegistryClientTests(unittest.TestCase):
             images.ImageNotAllowed, "could not reach"
         ):
             client.get("manifests/1", accept="*/*")
+
+    def test_public_only_connections_refuse_internal_addresses_before_tls(self) -> None:
+        import socket
+        import threading
+
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        received = []
+
+        def accept() -> None:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            conn.settimeout(2)
+            try:
+                received.append(conn.recv(1))
+            except OSError:
+                received.append(b"")
+            conn.close()
+
+        thread = threading.Thread(target=accept, daemon=True)
+        thread.start()
+        port = listener.getsockname()[1]
+        with self.assertRaisesRegex(images.ImageNotAllowed, "public address"):
+            images._PUBLIC_OPENER.open(f"https://127.0.0.1:{port}/v2/", timeout=5)
+        thread.join(5)
+        # The connection was closed before any TLS ClientHello was sent.
+        self.assertEqual(received, [b""])
+
+    def test_public_only_connections_accept_global_addresses(self) -> None:
+        sock = MagicMock()
+        sock.getpeername.return_value = ("140.82.112.34", 443)
+        with patch("socket.create_connection", return_value=sock):
+            self.assertIs(images._PublicOnlyHTTPSConnection._create_public_connection(("ghcr.io", 443), 5), sock)
+        sock.getpeername.return_value = ("169.254.169.254", 443)
+        with patch("socket.create_connection", return_value=sock), self.assertRaises(images.ImageNotAllowed):
+            images._PublicOnlyHTTPSConnection._create_public_connection(("evil.example", 443), 5)
+        sock.close.assert_called_once()
+
+    def test_public_only_client_never_follows_plain_http(self) -> None:
+        with self.assertRaisesRegex(images.ImageNotAllowed, "plain HTTP"):
+            images._PUBLIC_OPENER.open("http://registry.example.com/v2/", timeout=5)

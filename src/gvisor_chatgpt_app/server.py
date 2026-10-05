@@ -1290,16 +1290,50 @@ def _exact_allowed_images(variable: str, defaults: list[str]) -> set[str]:
     return {value.strip() for value in os.getenv(variable, ",".join(defaults)).split(",") if value.strip()}
 
 
-def _image_choice_error(exc: Exception, *, gpu: bool) -> ValueError:
+def _developer_public_images_enabled() -> bool:
+    return os.getenv("GVISOR_APP_DEVELOPER_PUBLIC_IMAGES", "false").lower() in {"1", "true", "yes"}
+
+
+def _public_images_allowed(security_profile: str) -> bool:
+    """Developer-mode sandboxes may run any public image when the operator allows it.
+
+    The restricted profile keeps the catalog and trusted sources: it is the
+    default for ChatGPT, and the profile users pick when they have no reason
+    to bring their own image.
+    """
+
+    return security_profile == "developer" and _developer_public_images_enabled()
+
+
+def _image_choice_error(exc: Exception, *, gpu: bool, any_public: bool = False) -> ValueError:
     aliases = [entry.alias for entry in _image_catalog().values() if (entry.gpu if gpu else entry.cpu)]
+    if any_public:
+        return ValueError(
+            f"{exc}. Use an environment alias ({', '.join(aliases)}) or a public linux/amd64 container "
+            "image; call list_sandbox_environments for details."
+        )
     sources = ", ".join(sandbox_images.trusted_sources()) or "none"
+    hint = (
+        " Any other public image is accepted with security_profile=developer."
+        if _developer_public_images_enabled()
+        else ""
+    )
     return ValueError(
         f"{exc}. Use an environment alias ({', '.join(aliases)}) or an image from a trusted source "
-        f"({sources}); call list_sandbox_environments for details."
+        f"({sources}); call list_sandbox_environments for details.{hint}"
     )
 
 
-def _allowed_image(image: str) -> str:
+def _resolve_custom_image(image: str, *, gpu: bool, any_public: bool) -> str:
+    try:
+        if any_public:
+            return sandbox_images.resolve_public(image).image
+        return sandbox_images.resolve_trusted(image).image
+    except sandbox_images.ImageNotAllowed as exc:
+        raise _image_choice_error(exc, gpu=gpu, any_public=any_public) from None
+
+
+def _allowed_image(image: str, *, any_public: bool = False) -> str:
     """Resolve a CPU image choice to a pinned reference, or refuse it."""
 
     requested = image.strip().lower()
@@ -1309,13 +1343,10 @@ def _allowed_image(image: str) -> str:
         return entry.image
     if image.strip() in _exact_allowed_images("GVISOR_APP_ALLOWED_IMAGES", list(CPU_IMAGE_ALIASES.values())):
         return image.strip()
-    try:
-        return sandbox_images.resolve_trusted(image).image
-    except sandbox_images.ImageNotAllowed as exc:
-        raise _image_choice_error(exc, gpu=False) from None
+    return _resolve_custom_image(image, gpu=False, any_public=any_public)
 
 
-def _allowed_gpu_image(image: str) -> str:
+def _allowed_gpu_image(image: str, *, any_public: bool = False) -> str:
     """Resolve a GPU image choice to a pinned reference, or refuse it."""
 
     requested = image.strip().lower()
@@ -1324,16 +1355,24 @@ def _allowed_gpu_image(image: str) -> str:
         return entry.image
     if image.strip() in _exact_allowed_images("GVISOR_APP_ALLOWED_GPU_IMAGES", list(GPU_IMAGE_ALIASES.values())):
         return image.strip()
-    try:
-        return sandbox_images.resolve_trusted(image).image
-    except sandbox_images.ImageNotAllowed as exc:
-        raise _image_choice_error(exc, gpu=True) from None
+    return _resolve_custom_image(image, gpu=True, any_public=any_public)
+
+
+def _catalog_gpu_image(image: str) -> bool:
+    return any(entry.gpu and entry.image == image for entry in _image_catalog().values())
 
 
 def _cpu_request_for_image(image: str) -> str:
-    """Give render workloads a usable baseline without changing other pools."""
+    """Give render workloads a usable baseline without changing other pools.
 
-    if _allowed_image(image) == BLENDER_IMAGE:
+    Only catalog aliases and exact references are compared, so this never
+    contacts a registry; image validation happens in _allowed_image.
+    """
+
+    requested = image.strip().lower()
+    entry = _image_catalog().get(CPU_IMAGE_TAG_ALIASES.get(requested, requested))
+    resolved = entry.image if entry is not None and entry.cpu else image.strip()
+    if resolved == BLENDER_IMAGE:
         return os.getenv("GVISOR_APP_BLENDER_CPU_REQUEST", "1")
     return "500m"
 
@@ -1422,7 +1461,7 @@ def _instant_sandbox_spec(
     dynamic_database_proxy: bool = False,
 ) -> SandboxSpec:
     return SandboxSpec(
-        image=_allowed_image(image),
+        image=_allowed_image(image, any_public=_public_images_allowed(security_profile)),
         security_profile=security_profile,
         resources=ComputeResources(
             cpu=_cpu_request_for_image(image),
@@ -1457,7 +1496,7 @@ def _instant_gpu_sandbox_spec(
     if profile.type != "l4-3gb":
         raise ValueError("instant GPU sandboxes currently support only l4-3gb")
     return SandboxSpec(
-        image=_allowed_gpu_image(image),
+        image=_allowed_gpu_image(image, any_public=_public_images_allowed(security_profile)),
         security_profile=security_profile,
         gpu=GPU(
             type=profile.type,
@@ -4295,10 +4334,11 @@ explicitly included in your subscription.
     @app.tool(title="List sandbox environments", annotations=READ_ONLY, meta=read_auth, structured_output=True)
     @_offload
     def list_sandbox_environments() -> dict[str, Any]:
-        """List environment aliases and the trusted image sources accepted by sandbox creation.
+        """List environment aliases and the image sources accepted by sandbox creation.
 
         Pass an alias, or any image reference from a trusted source (for example "python:3.13-slim" or
-        "mathworks/matlab:r2026b"), as image to create_sandbox or create_gpu_sandbox.
+        "mathworks/matlab:r2026b"), as image to create_sandbox or create_gpu_sandbox. When
+        developer_public_images is true, security_profile=developer also accepts any public image.
         """
 
         _require_scope(_read_scope())
@@ -4307,14 +4347,22 @@ explicitly included in your subscription.
         return {
             "cpu": [{"image": entry.alias, "description": entry.description} for entry in catalog if entry.cpu],
             "gpu": [{"image": entry.alias, "description": entry.description} for entry in catalog if entry.gpu],
-            "custom_images_allowed": bool(sources),
+            "custom_images_allowed": bool(sources) or _developer_public_images_enabled(),
             "trusted_image_sources": sources,
+            "developer_public_images": _developer_public_images_enabled(),
             "custom_image_rules": (
                 "Any image whose repository matches a trusted source may be passed as image, with a tag or "
                 "@sha256 digest; tags are pinned to a digest when the sandbox is created. The image must be "
                 "linux/amd64, include /bin/sh, and be at most "
                 f"{sandbox_images.max_image_bytes() // 1024**3} GiB compressed. Its ENTRYPOINT is not run: "
                 "start programs with run_command. Large images take longer to start the first time."
+                + (
+                    " With security_profile=developer, any image a public registry serves anonymously over "
+                    "HTTPS is accepted under the same rules (for example ghcr.io/owner/tool:1 or "
+                    "ollama/ollama). Models and other non-container OCI artifacts are refused."
+                    if _developer_public_images_enabled()
+                    else ""
+                )
             ),
             "selection": "Pass an alias or a trusted image reference to create_sandbox or create_gpu_sandbox.",
         }
@@ -4335,7 +4383,8 @@ explicitly included in your subscription.
         """Create a CPU sandbox using an administrator-approved environment image.
 
         Call list_sandbox_environments, then set image to an advertised CPU alias. Use restricted by default, or developer to permit apt-get
-        with a limited capability set. Runtime system-package installs are ephemeral. Set memory_gib to reserve more
+        with a limited capability set; when developer_public_images is listed as true, developer also accepts
+        any public container image. Runtime system-package installs are ephemeral. Set memory_gib to reserve more
         memory; it is a fixed reservation, not a burst ceiling. startup_class=durable keeps the current encrypted
         persistent workspace. startup_class=instant uses a disposable workspace on platform-selected capacity,
         with no persistent attachment, checkpoint, automatic object save, or automatic restart after infrastructure
@@ -4431,7 +4480,7 @@ explicitly included in your subscription.
             )
         elif selected.ebs_gib == 0:
             spec = SandboxSpec(
-                image=_allowed_image(image),
+                image=_allowed_image(image, any_public=_public_images_allowed(security_profile)),
                 security_profile=security_profile,
                 resources=ComputeResources(
                     cpu=_cpu_request_for_image(image),
@@ -4459,7 +4508,7 @@ explicitly included in your subscription.
             if start:
                 _assert_storage_available(volume)
             spec = SandboxSpec(
-                image=_allowed_image(image),
+                image=_allowed_image(image, any_public=_public_images_allowed(security_profile)),
                 security_profile=security_profile,
                 resources=ComputeResources(
                     cpu=_cpu_request_for_image(image),
@@ -4571,7 +4620,7 @@ explicitly included in your subscription.
         but GPU capacity can take several minutes to schedule when autoscaling starts from
         zero. If ready is false, keep calling wait_for_sandbox until it is true, then use run_python to verify torch.cuda or run_command with
         nvidia-smi. Use security_profile=developer when apt-get must install system packages; it adds only the
-        package-manager capability set. l4-3gb requires startup_class=instant and uses disposable storage with no
+        package-manager capability set, and accepts any public image when developer_public_images is true. l4-3gb requires startup_class=instant and uses disposable storage with no
         checkpoint, automatic save, or restart after capacity loss. Lower-cost interruptible capacity is preferred
         with standard-capacity fallback.
         """
@@ -4664,7 +4713,9 @@ explicitly included in your subscription.
                         _neutral_platform().reclaim_idle_warm_capacity(spec)
                 except Exception:
                     LOGGER.warning("could not reclaim idle warm GPU capacity", exc_info=True)
-            if instant_pool:
+            # Refill only catalog images: a warm Pod of a one-off custom image
+            # would hold a whole GPU node until it idles out.
+            if instant_pool and _catalog_gpu_image(spec.image):
                 _replenish_neutral_pool(
                     _neutral_platform(),
                     replace(spec, database_proxy=_database_proxy(record, dynamic=True)),
@@ -4679,7 +4730,7 @@ explicitly included in your subscription.
         if start:
             _assert_storage_available(volume)
         spec = SandboxSpec(
-            image=_allowed_gpu_image(image),
+            image=_allowed_gpu_image(image, any_public=_public_images_allowed(security_profile)),
             security_profile=security_profile,
             gpu=GPU(
                 type=profile.type,
