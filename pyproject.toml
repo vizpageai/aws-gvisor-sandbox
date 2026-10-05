@@ -65,7 +65,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 gvisor_sandbox = ["py.typed"]
-gvisor_chatgpt_app = ["static/*.css", "static/*.js", "static/*.svg"]
+gvisor_chatgpt_app = ["static/*.css", "static/*.js", "static/*.svg", "static/fonts/*.woff2", "static/fonts/*.txt"]
 
 [tool.ruff]
 line-length = 120

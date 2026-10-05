@@ -4,6 +4,7 @@ import asyncio
 import base64
 import functools
 import hashlib
+import html
 import json
 import logging
 import mimetypes
@@ -735,8 +736,13 @@ def _dashboard_open(value: str | None, *, ttl: int | None = None) -> dict[str, A
         return None
 
 
+_FONT_ASSETS = frozenset({"inter-latin.woff2", "newsreader-latin.woff2", "newsreader-italic-latin.woff2"})
+
+
 def _dashboard_asset(name: str) -> bytes:
-    if name not in {"dashboard.css", "dashboard.js", "atl-sandbox-logo.svg"}:
+    if name not in {"dashboard.css", "dashboard.js", "atl-sandbox-logo.svg"} and name not in {
+        f"fonts/{font}" for font in _FONT_ASSETS
+    }:
         raise KeyError(name)
     return (Path(__file__).with_name("static") / name).read_bytes()
 
@@ -751,56 +757,231 @@ def _dashboard_headers(*, html_response: bool = False) -> dict[str, str]:
     }
     if html_response:
         headers["Content-Security-Policy"] = (
-            "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; "
+            "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; font-src 'self'; "
             "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
         )
     return headers
 
 
+_ASSET_VERSION = "20261005-design1"
+
+
+def _page_head(title: str, description: str = "", *, script: bool = False) -> str:
+    meta = f'<meta name="description" content="{html.escape(description)}">' if description else ""
+    js = f'<script src="/assets/dashboard.js?v={_ASSET_VERSION}" defer></script>' if script else ""
+    return (
+        '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<meta name="color-scheme" content="light dark">'
+        f"<title>{html.escape(title)}</title>{meta}"
+        '<link rel="icon" href="/assets/atl-sandbox-logo.svg" type="image/svg+xml">'
+        f'<link rel="preload" href="/assets/fonts/newsreader-latin.woff2" as="font" type="font/woff2" crossorigin>'
+        f'<link rel="stylesheet" href="/assets/dashboard.css?v={_ASSET_VERSION}">{js}</head><body>\n'
+    )
+
+
+def _site_header(*, dashboard: bool = False, bordered: bool = False) -> str:
+    if dashboard:
+        links = (
+            '<a href="/support" class="hide-sm">Support</a>'
+            '<a class="button secondary small" href="/dashboard/logout">Sign out</a>'
+        )
+    else:
+        links = (
+            '<a href="/#platform" class="hide-sm">Platform</a>'
+            '<a href="/#how-it-works" class="hide-sm">How it works</a>'
+            '<a href="/#pricing" class="hide-sm">Pricing</a>'
+            '<a href="/dashboard/login" class="text-link">Sign in</a>'
+            '<a class="button small" href="/dashboard/login">Get started</a>'
+        )
+    border = " bordered" if bordered else ""
+    return (
+        f'<header class="site-header{border}"><div class="shell nav">'
+        '<a class="brand" href="/" aria-label="ATL Sandbox home">'
+        '<img class="mark" src="/assets/atl-sandbox-logo.svg" alt="" width="28" height="28">ATL Sandbox</a>'
+        f'<nav class="navlinks" aria-label="Main">{links}</nav></div></header>\n'
+    )
+
+
+def _site_footer() -> str:
+    return (
+        '<footer class="shell footer"><span>© 2026 ATL Sandbox</span><nav aria-label="Footer">'
+        '<a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/acceptable-use">Acceptable use</a>'
+        '<a href="/support">Support</a><a href="/dashboard/login">Dashboard</a></nav></footer>\n'
+        "</body></html>"
+    )
+
+
+_ICONS = {
+    "compute": '<path d="M4 7h16M4 12h16M4 17h10"/><rect x="2.5" y="3.5" width="19" height="17" rx="3"/>',
+    "gpu": '<rect x="4" y="6" width="16" height="12" rx="2"/><path d="M8 10h3v4H8zM14 10h2M14 14h2M7 3v3M12 3v3M17 3v3M7 18v3M12 18v3M17 18v3"/>',
+    "storage": '<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>',
+    "database": '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>',
+    "publish": '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3z"/>',
+    "schedule": '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+}
+
+
+def _icon(name: str) -> str:
+    return (
+        '<span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        f'stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">{_ICONS[name]}</svg></span>'
+    )
+
+
 def _landing_html() -> str:
-    return """<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ATL Sandbox — secure compute for AI agents</title><meta name="description" content="Run AI-generated Python, Node, C++, Rust and CUDA code in isolated ATL sandboxes.">
-<link rel="stylesheet" href="/assets/dashboard.css?v=20260912-pricing1"></head><body>
-<header class="shell nav"><a class="brand" href="/"><span class="mark"></span>ATL Sandbox</a><nav class="navlinks"><a href="#platform">Platform</a><a href="#pricing">Pricing</a><a href="/terms">Terms</a><a href="/support">Support</a><a class="button secondary" href="/dashboard/login">Sign in</a></nav></header>
-<main><section class="shell hero"><div><span class="eyebrow">Secure agent compute</span><h1>Give your AI agent a <span class="gradient">real workspace.</span></h1><p class="lede">Run generated code, build applications, use GPUs, and keep the files that matter—with tenant-isolated compute, persistent workspaces, private object storage, and PostgreSQL.</p><div class="actions"><a class="button" href="/dashboard/login">Open your dashboard</a><a class="button secondary" href="#platform">Explore the platform</a></div><div class="proof"><span>Python, Node, C++, Rust</span><span>CUDA GPU profiles</span><span>Passwordless database</span></div></div>
-<div class="terminal" aria-label="Example sandbox session"><div class="terminal-bar"><i class="dot"></i><i class="dot"></i><i class="dot"></i><span class="terminal-label">agent / secure sandbox</span></div><pre><span class="comment"># ChatGPT asks ATL Sandbox to run generated code</span>
-<span class="prompt">›</span> create sandbox <span class="value">web-studio</span> --instant
-  isolation <span class="value">enabled</span>
-  compute   <span class="value">2 vCPU · 4 GiB</span>
-  database  <span class="value">connected</span>
-  status    <span class="value">ready</span>
+    features = [
+        ("compute", "Run real code", "Python, Node, C++, Rust and Blender environments, or any public container image in developer mode."),
+        ("gpu", "Attach a GPU", "NVIDIA GPUs for CUDA, model inference and Cycles rendering, from fractional slices that start in seconds to full cards."),
+        ("storage", "Keep your work", "Choose disposable speed or encrypted persistent workspaces, plus private object storage for artifacts."),
+        ("database", "A database included", "Every account gets its own PostgreSQL database, reachable only from your sandboxes."),
+        ("publish", "Share what you build", "Publish static sites and expose web apps on a public URL when you are ready to show them."),
+        ("schedule", "Automate it", "Schedule recurring jobs and one-off runs, then check results whenever you come back."),
+    ]
+    cards = "".join(
+        f'<article class="card">{_icon(icon)}<h3>{title}</h3><p>{text}</p></article>'
+        for icon, title, text in features
+    )
+    plans = [
+        ("Free", "$0", "$0.80 compute credit", "10 small CPU hours", ["1 concurrent sandbox", "1-hour maximum run", "1 GB object storage", "250 MB PostgreSQL", "Public static site"], "Start free", False),
+        ("Personal", "$10", "$7 compute credit", "87.5 small CPU hours", ["3 concurrent sandboxes", "Instant and durable compute", "GPU access and 5 schedules", "8 GB workspace and 10 GB object storage", "2 GB PostgreSQL", "12-hour maximum run"], "Choose Personal", True),
+        ("Builder", "$25", "$20 compute credit", "250 small CPU hours", ["10 concurrent sandboxes", "GPU access and 25 schedules", "25 GB workspace and 50 GB object storage", "5 GB PostgreSQL", "5 published sites", "24-hour maximum run"], "Choose Builder", False),
+        ("Advanced", "$40", "$35 compute credit", "437.5 small CPU hours", ["20 concurrent sandboxes", "Unlimited single-run duration", "Unlimited schedules", "50 GB workspace and 100 GB object storage", "20 GB PostgreSQL", "20 published sites"], "Choose Advanced", False),
+    ]
+    price_cards = "".join(
+        f'<article class="price-card{" featured" if featured else ""}">'
+        + ('<div class="popular">Most popular</div>' if featured else "")
+        + f'<div class="price-top"><span class="plan-name">{name}</span><p><strong>{price}</strong><span>/month</span></p></div>'
+        f'<div class="credit">{credit} <span>{hours}</span></div>'
+        f'<ul>{"".join(f"<li>{item}</li>" for item in items)}</ul>'
+        f'<a class="button{"" if featured else " secondary"} price-action" href="/dashboard/login">{action}</a></article>'
+        for name, price, credit, hours, items, action, featured in plans
+    )
+    return (
+        _page_head(
+            "ATL Sandbox — a real workspace for your AI agent",
+            "Give ChatGPT and Claude isolated cloud sandboxes to run code, use GPUs, keep files, and publish what they build.",
+        )
+        + _site_header()
+        + f"""<main>
+<section class="shell hero">
+<span class="kicker"><span class="dot"></span>Works with ChatGPT and Claude</span>
+<h1>Give your AI agent a <em>real</em> workspace.</h1>
+<p class="lede">ATL Sandbox gives your assistant isolated cloud computers to run code, render on GPUs, keep files, and publish what it builds — all from the conversation you are already having.</p>
+<div class="actions"><a class="button" href="/dashboard/login">Get started free</a><a class="button secondary" href="#pricing">See pricing</a></div>
+<div class="proof"><span>Isolated per account</span><span>CPU and GPU</span><span>Persistent workspaces</span><span>Prepaid, no overages</span></div>
+<div class="showcase">
+<div class="chat" aria-label="Example conversation">
+<span class="chat-label">In your assistant</span>
+<div class="bubble user">Render my Blender scene on a GPU and send me the frames.</div>
+<span class="tool-chip">create_gpu_sandbox · blender-gpu</span>
+<span class="tool-chip">run_command · render frames 1–48</span>
+<div class="bubble agent"><strong>Done.</strong> 48 frames rendered on the GPU in 3 minutes and saved to your storage.</div>
+</div>
+<div class="terminal" aria-label="Example sandbox session"><div class="terminal-bar"><i class="dot"></i><i class="dot"></i><i class="dot"></i><span class="terminal-label">sandbox · render-studio</span></div><pre><span class="comment"># what runs behind the conversation</span>
+<span class="prompt">›</span> create sandbox <span class="value">render-studio</span> --gpu l4
+  isolation  <span class="ok">enabled</span>
+  gpu        <span class="value">NVIDIA L4</span>
+  status     <span class="ok">ready in 6.7s</span>
 
-<span class="prompt">›</span> run <span class="value">npm test && npm run build</span>
-  42 tests passed
-  output saved to <span class="value">/workspace/dist</span>
+<span class="prompt">›</span> blender -b scene.blend -a
+  device     <span class="value">CUDA</span>
+  frames     <span class="value">48 / 48</span>
 
-<span class="prompt">›</span> publish artifacts
-  <span class="warn">https://sites.atl-sandbox.example/…/index.html</span></pre></div></section>
-<section id="platform" class="section"><div class="shell"><span class="eyebrow">One connected workspace</span><h2>Built for people who create with AI.</h2><div class="grid3"><article class="card"><span class="card-index">01 / COMPUTE</span><h3>Run the whole stack</h3><p>Execute Python, Node, C++, Rust, CUDA, terminals, builds, tests, and long-running agent tasks.</p></article><article class="card"><span class="card-index">02 / STORAGE</span><h3>Keep what matters</h3><p>Choose disposable speed or durable workspaces. Move artifacts through credential-free, tenant-scoped object storage.</p></article><article class="card"><span class="card-index">03 / ISOLATION</span><h3>Private by default</h3><p>Layered isolation, opaque tenant identity, scoped storage, and a database gateway form the security boundary.</p></article></div></div></section>
-<section id="pricing" class="section pricing-section"><div class="shell"><span class="eyebrow">Simple monthly plans</span><div class="pricing-heading"><h2>Start free. Add power when your projects need it.</h2><p>Compute is prepaid with no surprise overages. Small CPU usage is $0.08 per hour; GPU and larger CPU profiles consume credit at current service rates.</p></div><div class="pricing-grid">
-<article class="price-card"><div class="price-top"><span class="plan-name">Free</span><p><strong>$0</strong><span>/month</span></p></div><div class="credit">$0.80 compute credit <span>10 small CPU hours</span></div><ul><li>1 concurrent sandbox</li><li>1-hour maximum run</li><li>1 GB object storage</li><li>250 MB PostgreSQL</li><li>Public static site</li></ul><a class="button secondary price-action" href="/dashboard/login">Start free</a></article>
-<article class="price-card featured"><div class="popular">Most popular</div><div class="price-top"><span class="plan-name">Personal</span><p><strong>$10</strong><span>/month</span></p></div><div class="credit">$7 compute credit <span>87.5 small CPU hours</span></div><ul><li>3 concurrent sandboxes</li><li>Instant and durable compute</li><li>GPU access and 5 schedules</li><li>8 GB workspace and 10 GB object storage</li><li>2 GB PostgreSQL</li><li>12-hour maximum run</li></ul><a class="button price-action" href="/dashboard/login">Choose Personal</a></article>
-<article class="price-card"><div class="price-top"><span class="plan-name">Builder</span><p><strong>$25</strong><span>/month</span></p></div><div class="credit">$20 compute credit <span>250 small CPU hours</span></div><ul><li>10 concurrent sandboxes</li><li>GPU access and 25 schedules</li><li>25 GB workspace and 50 GB object storage</li><li>5 GB PostgreSQL</li><li>5 published sites</li><li>24-hour maximum run</li></ul><a class="button secondary price-action" href="/dashboard/login">Choose Builder</a></article>
-<article class="price-card"><div class="price-top"><span class="plan-name">Advanced</span><p><strong>$40</strong><span>/month</span></p></div><div class="credit">$35 compute credit <span>437.5 small CPU hours</span></div><ul><li>20 concurrent sandboxes</li><li>Unlimited single-run duration</li><li>Unlimited schedules</li><li>50 GB workspace and 100 GB object storage</li><li>20 GB PostgreSQL</li><li>20 published sites</li></ul><a class="button secondary price-action" href="/dashboard/login">Choose Advanced</a></article>
-</div><p class="pricing-note">Credits are metered in 60-second increments. Purchased $5, $10, and $25 credit packs do not expire. Advanced removes the run-duration limit; compute still stops when available credit is exhausted.</p></div></section></main>
-<footer class="shell footer"><span>© 2026 ATL Sandbox</span><div><a href="/privacy">Privacy</a><a href="/acceptable-use">Acceptable use</a><a href="/support">Support</a></div></footer></body></html>"""
+<span class="prompt">›</span> save frames/ to storage
+  <span class="ok">saved</span> renders/frames.zip</pre></div>
+</div>
+</section>
+
+<section id="platform" class="section"><div class="shell">
+<div class="section-head"><span class="eyebrow">Platform</span><h2>Everything your agent <em>needs</em>.</h2><p>One account gives your assistant compute, storage, a database and a way to share results, with limits you control.</p></div>
+<div class="grid3">{cards}</div>
+</div></section>
+
+<section id="how-it-works" class="section"><div class="shell">
+<div class="section-head"><span class="eyebrow">How it works</span><h2>From a sentence to a running sandbox.</h2><p>No servers to set up and no keys to paste. Your assistant does the work through a secure, signed-in connection.</p></div>
+<div class="steps">
+<div class="step"><h3>Connect once</h3><p>Add ATL Sandbox in ChatGPT or Claude and sign in. Your account, plan and files follow you everywhere.</p></div>
+<div class="step"><h3>Ask in plain language</h3><p>"Train this model", "build my site", "render frame 12". The assistant creates the right sandbox and runs it.</p></div>
+<div class="step"><h3>Keep what matters</h3><p>Results land in your workspace or storage. Check usage and files any time from your dashboard.</p></div>
+</div>
+</div></section>
+
+<section class="section"><div class="shell split">
+<div><span class="eyebrow">Security</span><h2 class="space-top">Isolation by default, not as an add-on.</h2><p class="lede space-top">Agents run code you did not write. ATL Sandbox is designed so that code can only touch what belongs to you.</p></div>
+<ul class="checklist">
+<li><span><strong>Kernel-level sandboxing.</strong> Every sandbox runs behind its own user-space kernel, separate from the host and from other accounts.</span></li>
+<li><span><strong>Private by account.</strong> Compute, storage and databases are scoped to your sign-in; tools cannot reach another account.</span></li>
+<li><span><strong>Encrypted storage.</strong> Persistent workspaces and object storage are encrypted at rest.</span></li>
+<li><span><strong>No secrets in the chat.</strong> Infrastructure credentials never enter the conversation or your browser.</span></li>
+</ul>
+</div></section>
+
+<section id="pricing" class="section pricing-section"><div class="shell">
+<div class="section-head"><span class="eyebrow">Pricing</span><h2>Start free. Add power when you need it.</h2><p>Compute is prepaid with no surprise overages. Small CPU usage is $0.08 per hour; GPU and larger CPU profiles use credit at current service rates.</p></div>
+<div class="pricing-grid">{price_cards}</div>
+<p class="pricing-note">Credits are metered in 60-second increments. Purchased $5, $10, and $25 credit packs do not expire. Advanced removes the run-duration limit; compute still stops when available credit is exhausted.</p>
+<div class="cta-band"><h2>Your agent is ready when you are.</h2><div class="actions"><a class="button" href="/dashboard/login">Create your free account</a><a class="button secondary" href="/support">Talk to us</a></div></div>
+</div></section>
+</main>
+"""
+        + _site_footer()
+    )
 
 
 def _dashboard_html() -> str:
-    return """<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Your sandboxes — ATL Sandbox</title><link rel="stylesheet" href="/assets/dashboard.css?v=20261005-credits1"><script src="/assets/dashboard.js?v=20261005-credits1" defer></script></head><body>
-<header class="shell nav"><a class="brand" href="/"><span class="mark"></span>ATL Sandbox</a><nav class="navlinks"><a href="/support">Support</a><a class="button secondary" href="/dashboard/logout">Sign out</a></nav></header>
-<main class="shell"><div class="dash-title"><div><span class="eyebrow">Account workspace</span><h1>Your sandboxes</h1></div><p>Inspect compute and storage assigned to your authenticated account. Infrastructure credentials and tenant identifiers never enter the browser.</p></div>
+    return (
+        _page_head("Your sandboxes — ATL Sandbox", script=True)
+        + _site_header(dashboard=True, bordered=True)
+        + """<main class="shell">
+<div class="dash-title"><div><span class="eyebrow">Dashboard</span><h1>Your sandboxes</h1></div><p>Compute, storage and billing for your signed-in account. Infrastructure credentials and account identifiers never enter the browser.</p></div>
 <section class="stats"><div class="stat"><span>Sandboxes</span><strong id="sandbox-count">—</strong></div><div class="stat"><span>Persistent volumes</span><strong id="storage-count">—</strong></div><div class="stat"><span>Current plan</span><strong id="plan-name">—</strong></div><div class="stat"><span>Credit remaining</span><strong id="credit-remaining">—</strong></div></section>
 <div class="tabs" role="tablist"><button class="tab active" data-panel="sandboxes-panel">Sandboxes</button><button class="tab" data-panel="billing-panel">Subscription</button><button class="tab" data-panel="ebs-panel">Persistent storage</button><button class="tab" data-panel="s3-panel">Object files</button></div>
-<section id="sandboxes-panel" class="panel active"><div class="toolbar"><h2>Compute</h2><span class="eyebrow">Live account view</span></div><div class="table-wrap"><table><thead><tr><th>Name</th><th>State</th><th>Storage profile</th><th>Accelerator</th></tr></thead><tbody id="sandbox-rows"><tr><td colspan="4" class="empty">Loading sandboxes…</td></tr></tbody></table></div></section>
+<section id="sandboxes-panel" class="panel active"><div class="toolbar"><div><h2>Compute</h2><p class="lede">Sandboxes created from ChatGPT, Claude, or scheduled jobs.</p></div></div><div class="table-wrap"><table><thead><tr><th>Name</th><th>State</th><th>Storage profile</th><th>Accelerator</th></tr></thead><tbody id="sandbox-rows"><tr><td colspan="4" class="empty">Loading sandboxes…</td></tr></tbody></table></div></section>
 <section id="billing-panel" class="panel"><div class="toolbar"><div><h2>Subscription and usage</h2><p class="lede">Compute stops when remaining prepaid credit reaches zero. No automatic overage charges.</p></div><button id="manage-subscription" class="button secondary" hidden>Manage subscription</button></div><div class="billing-grid"><article class="billing-card"><span class="eyebrow">Plan</span><strong id="billing-plan">—</strong><p id="billing-status">Loading subscription status…</p></article><article class="billing-card"><span class="eyebrow">Used this period</span><strong id="billing-used">—</strong><p id="billing-period">Current billing period</p></article><article class="billing-card"><span class="eyebrow">Remaining credit</span><strong id="billing-remaining">—</strong><p><span id="billing-included">—</span> included + <span id="billing-purchased">—</span> purchased</p></article></div><div class="usage-track" role="meter" aria-label="Compute credit used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="usage-fill"></span></div><p id="billing-message" class="lede"></p><div id="plan-actions"><div class="promo-entry"><label for="promotion-code">Promo code <span>(optional)</span></label><input id="promotion-code" maxlength="80" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Enter code before choosing Advanced"></div><div class="plan-actions"><button class="button secondary subscribe-plan" data-plan="personal">Personal · $10/mo</button><button class="button secondary subscribe-plan" data-plan="builder">Builder · $25/mo</button><button class="button subscribe-plan" data-plan="advanced">Advanced · $40/mo</button></div></div><div id="credit-actions"><p class="lede">Add prepaid compute credit. Credit packs do not expire.</p><div class="plan-actions"><button class="button secondary buy-credit" data-amount="5">Add $5 credit</button><button class="button secondary buy-credit" data-amount="10">Add $10 credit</button><button class="button secondary buy-credit" data-amount="25">Add $25 credit</button></div></div></section>
-<section id="ebs-panel" class="panel"><div class="toolbar"><div><h2>Persistent workspaces</h2><p class="lede">Volumes are visible only through sandboxes that currently own the attachment.</p></div></div><div class="table-wrap"><table><thead><tr><th>Storage</th><th>Size</th><th>State</th><th>Attached sandbox</th></tr></thead><tbody id="storage-rows"></tbody></table></div><div class="toolbar spaced"><h2>Read workspace text</h2><div class="controls"><select id="workspace-sandbox"><option value="">Select a sandbox</option></select><input id="workspace-path" value="README.md" aria-label="Workspace path"><button id="workspace-open" class="button">Open</button></div></div><pre id="workspace-viewer" class="viewer">Choose a running sandbox and enter a relative path inside /workspace.</pre></section>
-<section id="s3-panel" class="panel"><div class="toolbar"><div><h2>Object storage</h2><p class="lede">Browse the private object directory derived from your signed-in identity.</p></div><div class="controls"><input id="s3-prefix" placeholder="Optional prefix" aria-label="Object prefix"><button id="s3-refresh" class="button">Browse</button></div></div><div class="table-wrap"><table><thead><tr><th>Object</th><th>Size</th><th>Modified</th></tr></thead><tbody id="s3-rows"><tr><td colspan="3" class="empty">Loading objects…</td></tr></tbody></table></div><pre id="s3-viewer" class="viewer">Select a UTF-8 text object to preview up to 1 MB.</pre></section></main>
-<footer class="shell footer"><span>Tenant-isolated storage</span><div><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/support">Support</a></div></footer></body></html>"""
+<section id="ebs-panel" class="panel"><div class="toolbar"><div><h2>Persistent workspaces</h2><p class="lede">Volumes are visible only through sandboxes that currently own the attachment.</p></div></div><div class="table-wrap"><table><thead><tr><th>Storage</th><th>Size</th><th>State</th><th>Attached sandbox</th></tr></thead><tbody id="storage-rows"><tr><td colspan="4" class="empty">Loading storage…</td></tr></tbody></table></div><div class="toolbar spaced"><div><h2>Read workspace text</h2><p class="lede">Preview a text file from a running sandbox with persistent storage.</p></div><div class="controls"><select id="workspace-sandbox" aria-label="Sandbox"><option value="">Select a sandbox</option></select><input id="workspace-path" value="README.md" aria-label="Workspace path"><button id="workspace-open" class="button">Open</button></div></div><pre id="workspace-viewer" class="viewer">Choose a running sandbox and enter a relative path inside /workspace.</pre></section>
+<section id="s3-panel" class="panel"><div class="toolbar"><div><h2>Object files</h2><p class="lede">Private files saved by your sandboxes and assistant.</p></div><div class="controls"><input id="s3-prefix" placeholder="Optional prefix" aria-label="Object prefix"><button id="s3-refresh" class="button">Browse</button></div></div><div class="table-wrap"><table><thead><tr><th>Path</th><th>Size</th><th>Modified</th></tr></thead><tbody id="s3-rows"><tr><td colspan="3" class="empty">Loading files…</td></tr></tbody></table></div><pre id="s3-viewer" class="viewer">Select a UTF-8 text object to preview up to 1 MB.</pre></section>
+</main>
+"""
+        + _site_footer()
+    )
 
+
+def _document_html(title: str, updated: str, content: str, support: str) -> str:
+    """Render a policy or support page from plain paragraphs.
+
+    A paragraph that opens with a short label sentence ("What we collect.")
+    shows that label in bold.
+    """
+
+    paragraphs = []
+    for block in re.split(r"\n\s*\n", content.strip()):
+        text = " ".join(block.split())
+        label = re.match(r"^([A-Z][A-Za-z ,'-]{2,40}\.)\s+(.*)$", text)
+        if label and len(label.group(1).split()) <= 5:
+            paragraphs.append(f"<p><strong>{html.escape(label.group(1))}</strong> {html.escape(label.group(2))}</p>")
+        else:
+            paragraphs.append(f"<p>{html.escape(text)}</p>")
+    email = html.escape(support)
+    return (
+        _page_head(f"{title} — ATL Sandbox")
+        + _site_header(bordered=True)
+        + f'<main class="shell doc"><span class="eyebrow">ATL Sandbox</span><h1>{html.escape(title)}</h1>'
+        f'<p class="meta">Last updated: {html.escape(updated)}</p><div class="body">{"".join(paragraphs)}</div>'
+        f'<p class="contact">Contact: <a href="mailto:{email}">{email}</a></p></main>\n'
+        + _site_footer()
+    )
+
+
+def _notice_html(title: str, message: str) -> str:
+    return (
+        _page_head(f"{title} — ATL Sandbox")
+        + _site_header(bordered=True)
+        + f'<main class="shell notice"><h1>{html.escape(title)}</h1><p>{html.escape(message)}</p>'
+        '<div class="actions"><a class="button" href="/dashboard">Open your dashboard</a>'
+        '<a class="button secondary" href="/">Back to home</a></div></main>\n'
+        + _site_footer()
+    )
 
 def _cognito_url(path: str) -> str:
     domain = os.environ["GVISOR_APP_COGNITO_DOMAIN"].strip().removesuffix("/")
@@ -2810,11 +2991,11 @@ def create_app() -> FastMCP:
 
     def policy_response(title: str, content: str) -> Response:
         support = os.getenv("GVISOR_APP_SUPPORT_EMAIL", "support@vizpageai.com")
-        body = f"{title}\n\nLast updated: October 5, 2026\n\n{content.strip()}\n\nContact: {support}\n"
+        page = _document_html(title.removeprefix("ATL Sandbox ").strip() or title, "October 5, 2026", content, support)
         return Response(
-            body,
-            media_type="text/plain",
-            headers={"Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff"},
+            page,
+            media_type="text/html",
+            headers={**_dashboard_headers(html_response=True), "Cache-Control": "public, max-age=3600"},
         )
 
     def dashboard_sandboxes() -> list[dict[str, Any]]:
@@ -3068,6 +3249,17 @@ def create_app() -> FastMCP:
             _dashboard_asset("dashboard.js"),
             media_type="application/javascript",
             headers={"Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.custom_route("/assets/fonts/{name}", methods=["GET"], name="site-font", include_in_schema=False)
+    async def site_font(request: Request) -> Response:
+        name = request.path_params["name"]
+        if name not in _FONT_ASSETS:
+            return Response("Not found", status_code=404, media_type="text/plain")
+        return Response(
+            _dashboard_asset(f"fonts/{name}"),
+            media_type="font/woff2",
+            headers={"Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff"},
         )
 
     @app.custom_route("/assets/atl-sandbox-logo.svg", methods=["GET"], name="atl-logo", include_in_schema=False)
@@ -3551,9 +3743,13 @@ explicitly included in your subscription.
     )
     async def billing_checkout_success(_: Request) -> Response:
         return Response(
-            "Payment received. Return to ChatGPT and ask it to check your billing account; "
-            "access is enabled after the signed Stripe webhook is processed.",
-            media_type="text/plain",
+            _notice_html(
+                "Payment received",
+                "Thank you. Your plan or credit is applied as soon as the payment is confirmed, usually within a "
+                "minute. You can return to ChatGPT or Claude and keep working.",
+            ),
+            media_type="text/html",
+            headers=_dashboard_headers(html_response=True),
         )
 
     @app.custom_route(
@@ -3563,7 +3759,11 @@ explicitly included in your subscription.
         include_in_schema=False,
     )
     async def billing_checkout_cancel(_: Request) -> Response:
-        return Response("Checkout canceled. No plan or credit changes were made.", media_type="text/plain")
+        return Response(
+            _notice_html("Checkout canceled", "No plan or credit changes were made."),
+            media_type="text/html",
+            headers=_dashboard_headers(html_response=True),
+        )
 
     @app.custom_route(
         "/billing/v1/stripe/webhook",
