@@ -115,4 +115,7 @@ document.querySelectorAll(".subscribe-plan").forEach((button)=>button.addEventLi
   const promotionCode=$("#promotion-code")?.value.trim() || "";
   openBilling("/dashboard/api/billing/checkout",{plan:button.dataset.plan,promotion_code:promotionCode});
 }));
+document.querySelectorAll(".buy-credit").forEach((button)=>button.addEventListener("click",()=>{
+  openBilling("/dashboard/api/billing/credits",{amount_usd:Number(button.dataset.amount)});
+}));
 if($("#sandbox-rows")){ loadOverview(); loadS3(); }

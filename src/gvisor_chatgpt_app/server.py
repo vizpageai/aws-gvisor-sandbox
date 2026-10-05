@@ -135,6 +135,9 @@ PUBLIC_PLUGIN_EXCLUDED_TOOLS = frozenset(
         "get_codex_login_status",
         "start_codex_session",
         "create_private_object_url",
+        # Codex sign-in needs the device-login tools above, so a public Codex
+        # sandbox would be a dead end for reviewers and users.
+        "create_codex_sandbox",
     }
 )
 MAX_CODE_BYTES = 256_000
@@ -526,11 +529,14 @@ def _authorize_sandbox_creation(record: dict[str, str], alias: str, *, instant: 
     selected = _effective_plan(record)
     _billing_store().require_credit(record)
     if instant and not selected.instant:
-        raise PermissionError(f"instant sandboxes require Personal or higher; current plan is {selected.name}")
+        raise PermissionError("instant sandboxes are not included in this account; use startup_class=durable")
     if gpu and not selected.gpu:
-        raise PermissionError(f"GPU sandboxes require Personal or higher; current plan is {selected.name}")
+        raise PermissionError("GPU sandboxes are not included in this account")
     if _active_sandbox_count(exclude_alias=alias) >= selected.concurrent_sandboxes:
-        raise PermissionError(f"{selected.name} permits {selected.concurrent_sandboxes} concurrent sandbox(es)")
+        raise PermissionError(
+            f"this account can run {selected.concurrent_sandboxes} sandbox(es) at a time; "
+            "stop or delete one before creating another"
+        )
     return selected
 
 
@@ -776,13 +782,13 @@ def _landing_html() -> str:
 def _dashboard_html() -> str:
     return """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Your sandboxes — ATL Sandbox</title><link rel="stylesheet" href="/assets/dashboard.css?v=20260917-atl1"><script src="/assets/dashboard.js?v=20260917-atl1" defer></script></head><body>
+<title>Your sandboxes — ATL Sandbox</title><link rel="stylesheet" href="/assets/dashboard.css?v=20261005-credits1"><script src="/assets/dashboard.js?v=20261005-credits1" defer></script></head><body>
 <header class="shell nav"><a class="brand" href="/"><span class="mark"></span>ATL Sandbox</a><nav class="navlinks"><a href="/support">Support</a><a class="button secondary" href="/dashboard/logout">Sign out</a></nav></header>
 <main class="shell"><div class="dash-title"><div><span class="eyebrow">Account workspace</span><h1>Your sandboxes</h1></div><p>Inspect compute and storage assigned to your authenticated account. Infrastructure credentials and tenant identifiers never enter the browser.</p></div>
 <section class="stats"><div class="stat"><span>Sandboxes</span><strong id="sandbox-count">—</strong></div><div class="stat"><span>Persistent volumes</span><strong id="storage-count">—</strong></div><div class="stat"><span>Current plan</span><strong id="plan-name">—</strong></div><div class="stat"><span>Credit remaining</span><strong id="credit-remaining">—</strong></div></section>
 <div class="tabs" role="tablist"><button class="tab active" data-panel="sandboxes-panel">Sandboxes</button><button class="tab" data-panel="billing-panel">Subscription</button><button class="tab" data-panel="ebs-panel">Persistent storage</button><button class="tab" data-panel="s3-panel">Object files</button></div>
 <section id="sandboxes-panel" class="panel active"><div class="toolbar"><h2>Compute</h2><span class="eyebrow">Live account view</span></div><div class="table-wrap"><table><thead><tr><th>Name</th><th>State</th><th>Storage profile</th><th>Accelerator</th></tr></thead><tbody id="sandbox-rows"><tr><td colspan="4" class="empty">Loading sandboxes…</td></tr></tbody></table></div></section>
-<section id="billing-panel" class="panel"><div class="toolbar"><div><h2>Subscription and usage</h2><p class="lede">Compute stops when remaining prepaid credit reaches zero. No automatic overage charges.</p></div><button id="manage-subscription" class="button secondary" hidden>Manage subscription</button></div><div class="billing-grid"><article class="billing-card"><span class="eyebrow">Plan</span><strong id="billing-plan">—</strong><p id="billing-status">Loading subscription status…</p></article><article class="billing-card"><span class="eyebrow">Used this period</span><strong id="billing-used">—</strong><p id="billing-period">Current billing period</p></article><article class="billing-card"><span class="eyebrow">Remaining credit</span><strong id="billing-remaining">—</strong><p><span id="billing-included">—</span> included + <span id="billing-purchased">—</span> purchased</p></article></div><div class="usage-track" role="meter" aria-label="Compute credit used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="usage-fill"></span></div><p id="billing-message" class="lede"></p><div id="plan-actions"><div class="promo-entry"><label for="promotion-code">Promo code <span>(optional)</span></label><input id="promotion-code" maxlength="80" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Enter code before choosing Advanced"></div><div class="plan-actions"><button class="button secondary subscribe-plan" data-plan="personal">Personal · $10/mo</button><button class="button secondary subscribe-plan" data-plan="builder">Builder · $25/mo</button><button class="button subscribe-plan" data-plan="advanced">Advanced · $40/mo</button></div></div></section>
+<section id="billing-panel" class="panel"><div class="toolbar"><div><h2>Subscription and usage</h2><p class="lede">Compute stops when remaining prepaid credit reaches zero. No automatic overage charges.</p></div><button id="manage-subscription" class="button secondary" hidden>Manage subscription</button></div><div class="billing-grid"><article class="billing-card"><span class="eyebrow">Plan</span><strong id="billing-plan">—</strong><p id="billing-status">Loading subscription status…</p></article><article class="billing-card"><span class="eyebrow">Used this period</span><strong id="billing-used">—</strong><p id="billing-period">Current billing period</p></article><article class="billing-card"><span class="eyebrow">Remaining credit</span><strong id="billing-remaining">—</strong><p><span id="billing-included">—</span> included + <span id="billing-purchased">—</span> purchased</p></article></div><div class="usage-track" role="meter" aria-label="Compute credit used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="usage-fill"></span></div><p id="billing-message" class="lede"></p><div id="plan-actions"><div class="promo-entry"><label for="promotion-code">Promo code <span>(optional)</span></label><input id="promotion-code" maxlength="80" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Enter code before choosing Advanced"></div><div class="plan-actions"><button class="button secondary subscribe-plan" data-plan="personal">Personal · $10/mo</button><button class="button secondary subscribe-plan" data-plan="builder">Builder · $25/mo</button><button class="button subscribe-plan" data-plan="advanced">Advanced · $40/mo</button></div></div><div id="credit-actions"><p class="lede">Add prepaid compute credit. Credit packs do not expire.</p><div class="plan-actions"><button class="button secondary buy-credit" data-amount="5">Add $5 credit</button><button class="button secondary buy-credit" data-amount="10">Add $10 credit</button><button class="button secondary buy-credit" data-amount="25">Add $25 credit</button></div></div></section>
 <section id="ebs-panel" class="panel"><div class="toolbar"><div><h2>Persistent workspaces</h2><p class="lede">Volumes are visible only through sandboxes that currently own the attachment.</p></div></div><div class="table-wrap"><table><thead><tr><th>Storage</th><th>Size</th><th>State</th><th>Attached sandbox</th></tr></thead><tbody id="storage-rows"></tbody></table></div><div class="toolbar spaced"><h2>Read workspace text</h2><div class="controls"><select id="workspace-sandbox"><option value="">Select a sandbox</option></select><input id="workspace-path" value="README.md" aria-label="Workspace path"><button id="workspace-open" class="button">Open</button></div></div><pre id="workspace-viewer" class="viewer">Choose a running sandbox and enter a relative path inside /workspace.</pre></section>
 <section id="s3-panel" class="panel"><div class="toolbar"><div><h2>Object storage</h2><p class="lede">Browse the private object directory derived from your signed-in identity.</p></div><div class="controls"><input id="s3-prefix" placeholder="Optional prefix" aria-label="Object prefix"><button id="s3-refresh" class="button">Browse</button></div></div><div class="table-wrap"><table><thead><tr><th>Object</th><th>Size</th><th>Modified</th></tr></thead><tbody id="s3-rows"><tr><td colspan="3" class="empty">Loading objects…</td></tr></tbody></table></div><pre id="s3-viewer" class="viewer">Select a UTF-8 text object to preview up to 1 MB.</pre></section></main>
 <footer class="shell footer"><span>Tenant-isolated storage</span><div><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/support">Support</a></div></footer></body></html>"""
@@ -1305,6 +1311,12 @@ def _public_images_allowed(security_profile: str) -> bool:
     return security_profile == "developer" and _developer_public_images_enabled()
 
 
+def _listed_trusted_sources() -> list[str]:
+    """Trusted sources safe to show users: private ECR patterns name the AWS account."""
+
+    return [source for source in sandbox_images.trusted_sources() if ".dkr.ecr." not in source]
+
+
 def _image_choice_error(exc: Exception, *, gpu: bool, any_public: bool = False) -> ValueError:
     aliases = [entry.alias for entry in _image_catalog().values() if (entry.gpu if gpu else entry.cpu)]
     if any_public:
@@ -1312,7 +1324,7 @@ def _image_choice_error(exc: Exception, *, gpu: bool, any_public: bool = False) 
             f"{exc}. Use an environment alias ({', '.join(aliases)}) or a public linux/amd64 container "
             "image; call list_sandbox_environments for details."
         )
-    sources = ", ".join(sandbox_images.trusted_sources()) or "none"
+    sources = ", ".join(_listed_trusted_sources()) or "none"
     hint = (
         " Any other public image is accepted with security_profile=developer."
         if _developer_public_images_enabled()
@@ -2790,7 +2802,7 @@ def create_app() -> FastMCP:
 
     def policy_response(title: str, content: str) -> Response:
         support = os.getenv("GVISOR_APP_SUPPORT_EMAIL", "support@vizpageai.com")
-        body = f"{title}\n\nLast updated: September 10, 2026\n\n{content.strip()}\n\nContact: {support}\n"
+        body = f"{title}\n\nLast updated: October 5, 2026\n\n{content.strip()}\n\nContact: {support}\n"
         return Response(
             body,
             media_type="text/plain",
@@ -2886,6 +2898,36 @@ def create_app() -> FastMCP:
         if len(content.encode()) > MAX_TEXT_BYTES:
             raise ValueError("file exceeds 1 MB text-read limit")
         return {"sandbox": alias, "path": remote_path, "content": content}
+
+    def create_credit_session(amount_usd: int) -> dict[str, Any]:
+        record = _tenant_record()
+        customer = _stripe_customer(record)
+        stripe = stripe_client_module()
+        metadata = {
+            "service": "sandbox",
+            "kind": "compute_credit",
+            "identity_hash": record["identity_hash"],
+            "credit_cents": str(amount_usd * 100),
+        }
+        session = stripe.checkout.Session.create(
+            mode="payment",
+            customer=customer,
+            client_reference_id=record["identity_hash"],
+            line_items=[{"price": credit_price_id(amount_usd), "quantity": 1}],
+            metadata=metadata,
+            payment_intent_data={"metadata": metadata},
+            success_url=os.environ["GVISOR_APP_BILLING_SUCCESS_URL"],
+            cancel_url=os.environ["GVISOR_APP_BILLING_CANCEL_URL"],
+            idempotency_key=(
+                f"sandbox-credit-checkout-{record['identity_hash']}-{amount_usd}-{int(time.time()) // 300}"
+            ),
+        )
+        return {
+            "credit_usd": amount_usd,
+            "checkout_url": str(session["url"]),
+            "expires_at": session.get("expires_at"),
+            "credit_added_only_after_signed_webhook": True,
+        }
 
     def create_subscription_session(selected_name: str, promotion_code: str = "") -> dict[str, Any]:
         record = _tenant_record()
@@ -3322,6 +3364,32 @@ def create_app() -> FastMCP:
         )
 
     @app.custom_route(
+        "/dashboard/api/billing/credits",
+        methods=["POST"],
+        name="dashboard-billing-credits",
+        include_in_schema=False,
+    )
+    async def dashboard_billing_credits(request: Request) -> Response:
+        if not dashboard_write_is_same_origin(request):
+            return JSONResponse(
+                {"error": "same-origin JSON request required"},
+                status_code=403,
+                headers=_dashboard_headers(),
+            )
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            body = None
+        amount = body.get("amount_usd") if isinstance(body, dict) and set(body) == {"amount_usd"} else None
+        if isinstance(amount, bool) or amount not in {5, 10, 25}:
+            return JSONResponse(
+                {"error": "amount_usd must be 5, 10, or 25"},
+                status_code=400,
+                headers=_dashboard_headers(),
+            )
+        return await dashboard_call(request, lambda: create_credit_session(int(amount)))
+
+    @app.custom_route(
         "/dashboard/api/billing/portal",
         methods=["POST"],
         name="dashboard-billing-portal",
@@ -3393,19 +3461,30 @@ def create_app() -> FastMCP:
         return policy_response(
             "ATL Sandbox Privacy Policy",
             """
-We process account identifiers, subscription and usage records, sandbox configuration, logs, and content you
-choose to store so we can authenticate users, operate and secure sandboxes, meter usage, and provide support.
-Sandbox files may be stored in encrypted persistent workspaces, private object storage, account records, and
-PostgreSQL resources assigned to your account. Stripe processes payment information; ATL Sandbox does not store
-complete payment-card details.
+What we collect. When you sign in we receive your email address and an account identifier; we do not receive
+your name, contacts, location, or assistant conversation history. We also process subscription and usage
+records, sandbox configuration, the tool requests you make, logs, and content you choose to store. Our load
+balancer and security logs record each request's IP address, time, path, and user agent.
 
-We use service providers only to operate the service, comply with law, prevent abuse, and protect users. We do
-not sell personal information. Control-plane logs are retained for 14 days; access, security, and audit logs are
+Why. We use this data only to authenticate you, run and secure your sandboxes, meter usage, prevent abuse, and
+provide support. We do not use it for advertising or profiling, and we do not sell personal information.
+
+Where it is stored. Sandbox files may be stored in encrypted persistent workspaces, private object storage,
+account records, and PostgreSQL resources assigned to your account.
+
+Who receives it. Amazon Web Services hosts the service and handles sign-in. Stripe processes payments; ATL
+Sandbox does not store complete payment-card details. When you use ATL Sandbox through an AI assistant such as
+ChatGPT or Claude, the assistant sends us your tool requests and receives the results, and its own privacy
+policy governs what it does with them. Code you run in a sandbox can reach the public internet as you direct it.
+We otherwise share data only to comply with law, prevent abuse, and protect users.
+
+Retention and your choices. Control-plane logs are retained for 14 days; access, security, and audit logs are
 retained for up to 90 days; job and run history is retained for 30 days. Workspace backups expire after 7 days and
 database backups after 14 days. Account records and user-created workspace, database, and object content remain
 until the account owner deletes them or requests deletion. After deletion, residual backup copies expire within
-14 days, while billing records may be retained where law requires. You may request access, export, correction, or
-deletion using the contact below. Do not submit payment-card data, health information, government identifiers,
+14 days, while billing records may be retained where law requires. You can delete sandboxes, storage, and
+objects yourself at any time, and you may request access, export, correction, or account deletion using the
+contact below. Do not submit payment-card data, health information, government identifiers,
 passwords, API keys, authentication tokens, or other access credentials. Public website publishing intentionally
 makes selected artifacts available to anyone.
 """,
@@ -3416,7 +3495,8 @@ makes selected artifacts available to anyone.
         return policy_response(
             "ATL Sandbox Terms of Service",
             """
-You must be legally able to accept these terms and are responsible for code, data, agents, and websites run under
+You must be at least 13 years old, and if you are under 18 you need a parent's or guardian's permission. You
+must be legally able to accept these terms and are responsible for code, data, agents, and websites run under
 your account. The service is provided with resource, runtime, and usage limits and may stop workloads when limits,
 credits, or safety controls are reached. Spot-backed workloads may be interrupted and experimental checkpoint
 features do not guarantee preservation of live process or GPU state.
@@ -3889,7 +3969,10 @@ explicitly included in your subscription.
         _require_scope(_read_scope())
         if not billing_enabled():
             return {"enabled": False, "message": "billing is not enabled for this deployment"}
-        return {"enabled": True, **_billing_store().public_account(_tenant_record())}
+        account = _billing_store().public_account(_tenant_record())
+        # Plan prices are shown on the website only, never inside the assistant.
+        account["plan"] = {key: value for key, value in account["plan"].items() if key != "monthly_price_usd"}
+        return {"enabled": True, **account}
 
     @app.tool(title="Subscribe to sandbox plan", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
@@ -3905,34 +3988,7 @@ explicitly included in your subscription.
     def purchase_compute_credits(amount_usd: Literal[5, 10, 25]) -> dict[str, Any]:
         """Create a Stripe-hosted checkout URL for non-expiring prepaid compute credit."""
         _require_scope(_write_scope())
-        record = _tenant_record()
-        customer = _stripe_customer(record)
-        stripe = stripe_client_module()
-        metadata = {
-            "service": "sandbox",
-            "kind": "compute_credit",
-            "identity_hash": record["identity_hash"],
-            "credit_cents": str(amount_usd * 100),
-        }
-        session = stripe.checkout.Session.create(
-            mode="payment",
-            customer=customer,
-            client_reference_id=record["identity_hash"],
-            line_items=[{"price": credit_price_id(amount_usd), "quantity": 1}],
-            metadata=metadata,
-            payment_intent_data={"metadata": metadata},
-            success_url=os.environ["GVISOR_APP_BILLING_SUCCESS_URL"],
-            cancel_url=os.environ["GVISOR_APP_BILLING_CANCEL_URL"],
-            idempotency_key=(
-                f"sandbox-credit-checkout-{record['identity_hash']}-{amount_usd}-{int(time.time()) // 300}"
-            ),
-        )
-        return {
-            "credit_usd": amount_usd,
-            "checkout_url": str(session["url"]),
-            "expires_at": session.get("expires_at"),
-            "credit_added_only_after_signed_webhook": True,
-        }
+        return create_credit_session(amount_usd)
 
     @app.tool(title="Open billing portal", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
@@ -4346,7 +4402,7 @@ explicitly included in your subscription.
 
         _require_scope(_read_scope())
         catalog = _image_catalog().values()
-        sources = list(sandbox_images.trusted_sources())
+        sources = _listed_trusted_sources()
         return {
             "cpu": [{"image": entry.alias, "description": entry.description} for entry in catalog if entry.cpu],
             "gpu": [{"image": entry.alias, "description": entry.description} for entry in catalog if entry.gpu],
@@ -4407,9 +4463,9 @@ explicitly included in your subscription.
         if instant and _storage_alias(storage) != "default":
             raise ValueError("named persistent storage cannot be attached to an instant sandbox")
         if not instant and selected.ebs_gib == 0 and _storage_alias(storage) != "default":
-            raise PermissionError("the Free plan does not include named persistent storage")
+            raise PermissionError("named persistent storage is not included in this account")
         if not instant and selected.ebs_gib > 0 and storage_size_gib > selected.ebs_gib:
-            raise PermissionError(f"{selected.name} includes at most {selected.ebs_gib} GiB of durable workspace")
+            raise PermissionError(f"this account includes at most {selected.ebs_gib} GiB of durable workspace")
         internal_name = _sandbox_name(alias)
         neutral_eligible = instant and _neutral_pool_eligible(
             image=image,
@@ -4789,7 +4845,7 @@ explicitly included in your subscription.
             gpu=spec.gpu is not None,
         )
         if spec.ebs is not None and selected.ebs_gib == 0:
-            raise PermissionError("the current plan does not include persistent sandboxes")
+            raise PermissionError("persistent sandboxes are not included in this account")
         if (
             platform.namespace == os.getenv("GVISOR_APP_NEUTRAL_POOL_NAMESPACE", NEUTRAL_POOL_NAMESPACE_DEFAULT)
             and spec.ephemeral_workspace is not None
@@ -4909,7 +4965,8 @@ explicitly included in your subscription.
             "running_sandbox_restarts": True,
         }
 
-    @app.tool(title="Stop sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
+    # Destructive: stopping an instant sandbox discards its disposable workspace.
+    @app.tool(title="Stop sandbox", annotations=DELETE, meta=write_auth, structured_output=True)
     @_offload
     def stop_sandbox(sandbox: str) -> dict[str, Any]:
         """Stop compute. Instant workspace data is intentionally discarded."""

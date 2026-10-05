@@ -886,10 +886,12 @@ spec:
         - name: GVISOR_APP_WRITE_SCOPE
           value: https://atl.vizpageai.com/mcp/write
         - name: GVISOR_APP_MCP_PUBLICATION_MODE
-          # Expose the complete authenticated ATL toolset in ChatGPT. OAuth
-          # scopes, tenant ownership checks, and per-tool approval annotations
-          # remain enforced for sensitive billing, login, and capability calls.
-          value: "false"
+          # https://atl.vizpageai.com/mcp is the public ChatGPT app. App
+          # directory rules forbid selling plans or credit inside the app and
+          # returning secrets, so checkout, capability-token, device-login,
+          # Codex, and signed-URL tools are hidden; plans and credit packs are
+          # sold on the website dashboard.
+          value: "true"
         - name: GVISOR_APP_OPENAI_DOMAIN_VERIFICATION_TOKEN
           valueFrom:
             secretKeyRef:

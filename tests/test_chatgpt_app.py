@@ -772,10 +772,19 @@ class ChatGptAppTests(unittest.TestCase):
             "download_workspace_artifact",
             "write_object_text_artifact",
             "cancel_automation_run",
+            "stop_sandbox",
         ):
             with self.subTest(name=name):
                 self.assertFalse(by_name[name].annotations.readOnlyHint)
                 self.assertTrue(by_name[name].annotations.destructiveHint)
+        for tool in tools:
+            with self.subTest(tool=tool.name):
+                annotations = tool.annotations
+                self.assertIsNotNone(annotations)
+                for hint in (annotations.readOnlyHint, annotations.destructiveHint, annotations.openWorldHint):
+                    self.assertIsInstance(hint, bool)
+                self.assertTrue((tool.description or "").strip())
+                self.assertNotRegex(tool.description, r"(?i)\b(upgrade|purchase|buy|checkout|pricing)\b")
 
         with patch.dict(
             os.environ,
@@ -1081,6 +1090,62 @@ class ChatGptAppTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"], "promotion code is not valid for this plan")
         stripe.checkout.Session.create.assert_not_called()
+
+    def test_dashboard_sells_credit_packs_without_the_mcp_tool(self) -> None:
+        record = {
+            "identity_hash": "identity",
+            "tenant_id": "a" * 24,
+            "namespace": "tenant-" + "a" * 24,
+            "stripe_customer_id": "cus_live",
+        }
+        stripe = MagicMock()
+        stripe.checkout.Session.create.return_value = {"url": "https://checkout.stripe.com/credit", "expires_at": 1}
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example/mcp",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_DASHBOARD_SESSION_SECRET": "d" * 32,
+                    "GVISOR_APP_BILLING_ENABLED": "true",
+                    "GVISOR_APP_STRIPE_CREDIT_10_PRICE_ID": "price_credit_10",
+                    "GVISOR_APP_BILLING_SUCCESS_URL": "https://sandbox.example/billing/success",
+                    "GVISOR_APP_BILLING_CANCEL_URL": "https://sandbox.example/billing/cancel",
+                    "STRIPE_SECRET_KEY": "rk_live_secret",
+                },
+                clear=True,
+            ),
+            patch.object(server, "_tenant_record", return_value=record),
+            patch.object(server, "stripe_client_module", return_value=stripe),
+        ):
+            app = server.create_app()
+            # Publication mode (the default) hides the MCP credit tool...
+            self.assertNotIn("purchase_compute_credits", {tool.name for tool in asyncio.run(app.list_tools())})
+            sealed = server._dashboard_seal({"access_token": "secret"})
+            with TestClient(app.streamable_http_app(), base_url="https://sandbox.example") as client:
+                client.cookies.set(server._DASHBOARD_SESSION_COOKIE, sealed, path="/dashboard")
+                origin = {"Origin": "https://sandbox.example"}
+                rejected = [
+                    client.post("/dashboard/api/billing/credits", json=body, headers=origin).status_code
+                    for body in ({"amount_usd": 7}, {"amount_usd": True}, {"amount_usd": 10, "extra": 1}, {})
+                ]
+                cross_site = client.post(
+                    "/dashboard/api/billing/credits",
+                    json={"amount_usd": 10},
+                    headers={"Origin": "https://evil.example"},
+                )
+                # ...so the website is where credit is bought.
+                response = client.post("/dashboard/api/billing/credits", json={"amount_usd": 10}, headers=origin)
+
+        self.assertEqual(rejected, [400, 400, 400, 400])
+        self.assertEqual(cross_site.status_code, 403)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["checkout_url"], "https://checkout.stripe.com/credit")
+        checkout = stripe.checkout.Session.create.call_args.kwargs
+        self.assertEqual(stripe.checkout.Session.create.call_count, 1)
+        self.assertEqual(checkout["line_items"], [{"price": "price_credit_10", "quantity": 1}])
+        self.assertEqual(checkout["metadata"]["credit_cents"], "1000")
+        self.assertEqual(checkout["metadata"]["kind"], "compute_credit")
 
     def test_dashboard_s3_preview_is_bounded_to_authenticated_home_prefix(self) -> None:
         s3 = MagicMock()
@@ -2490,7 +2555,11 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.dict(
                 os.environ,
-                {"GVISOR_APP_RESOURCE_URL": "https://sandbox.example", "GVISOR_APP_DEV_TOKEN": "secret"},
+                {
+                    "GVISOR_APP_RESOURCE_URL": "https://sandbox.example",
+                    "GVISOR_APP_DEV_TOKEN": "secret",
+                    "GVISOR_APP_MCP_PUBLICATION_MODE": "false",
+                },
                 clear=True,
             ),
             patch.object(server, "get_access_token", return_value=token),

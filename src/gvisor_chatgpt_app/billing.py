@@ -187,7 +187,7 @@ class BillingStore:
             account.get("billing_purchased_microusd", 0)
         )
         if available <= 0:
-            raise PermissionError("compute credit is exhausted; purchase credit or wait for the next plan grant")
+            raise PermissionError("this account has no compute credit left, so new compute cannot start")
         return account
 
     def consume(
