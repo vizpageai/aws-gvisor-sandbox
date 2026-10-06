@@ -570,7 +570,7 @@ spec:
         - name: GVISOR_APP_OAUTH_AUDIENCE
           value: https://atl.vizpageai.com/mcp
         - name: GVISOR_APP_COGNITO_DOMAIN
-          value: https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com
+          value: https://auth.vizpageai.com
         - name: GVISOR_APP_COGNITO_CLIENT_ID
           value: 61nhpole2i44khde5l7m6sslug
         # ATL is the public OIDC issuer. The private P-256 key re-signs only

@@ -27,7 +27,7 @@ remote-MCP plugin. Submit it as **With MCP** using a **Universal** URL.
   broker; it exchanges the Cognito code and issues the tokens)
 - JWKS: `https://atl.vizpageai.com/oauth/jwks.json`
 - UserInfo endpoint:
-  `https://vizpageai-gvisor-045064753427.auth.us-east-1.amazoncognito.com/oauth2/userInfo`
+  `https://auth.vizpageai.com/oauth2/userInfo` (Cognito custom domain; sign-in pages are served from `auth.vizpageai.com`)
 - OAuth client secret: leave empty
 - Token endpoint authentication: public client / none
 - OAuth resource: `https://atl.vizpageai.com/mcp`
