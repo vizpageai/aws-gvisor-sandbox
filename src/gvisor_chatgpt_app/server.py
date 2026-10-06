@@ -763,7 +763,7 @@ def _dashboard_headers(*, html_response: bool = False) -> dict[str, str]:
     return headers
 
 
-_ASSET_VERSION = "20261005-demo1"
+_ASSET_VERSION = "20261005-icon1"
 
 
 def _page_head(title: str, description: str = "", *, script: str | None = None) -> str:
@@ -774,7 +774,7 @@ def _page_head(title: str, description: str = "", *, script: str | None = None) 
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         '<meta name="color-scheme" content="light dark">'
         f"<title>{html.escape(title)}</title>{meta}"
-        '<link rel="icon" href="/assets/atl-sandbox-logo.svg" type="image/svg+xml">'
+        f'<link rel="icon" href="/assets/atl-sandbox-logo.svg?v={_ASSET_VERSION}" type="image/svg+xml">'
         f'<link rel="preload" href="/assets/fonts/newsreader-latin.woff2" as="font" type="font/woff2" crossorigin>'
         f'<link rel="stylesheet" href="/assets/dashboard.css?v={_ASSET_VERSION}">{js}</head><body>\n'
     )
@@ -798,7 +798,7 @@ def _site_header(*, dashboard: bool = False, bordered: bool = False) -> str:
     return (
         f'<header class="site-header{border}"><div class="shell nav">'
         '<a class="brand" href="/" aria-label="ATL Sandbox home">'
-        '<img class="mark" src="/assets/atl-sandbox-logo.svg" alt="" width="28" height="28">ATL Sandbox</a>'
+        f'<img class="mark" src="/assets/atl-sandbox-logo.svg?v={_ASSET_VERSION}" alt="" width="28" height="28">ATL Sandbox</a>'
         f'<nav class="navlinks" aria-label="Main">{links}</nav></div></header>\n'
     )
 
