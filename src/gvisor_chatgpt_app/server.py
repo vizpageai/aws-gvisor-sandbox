@@ -763,7 +763,7 @@ def _dashboard_headers(*, html_response: bool = False) -> dict[str, str]:
     return headers
 
 
-_ASSET_VERSION = "20261005-icon1"
+_ASSET_VERSION = "20261006-atl1"
 
 
 def _page_head(title: str, description: str = "", *, script: str | None = None) -> str:
