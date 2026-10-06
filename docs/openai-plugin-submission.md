@@ -1,214 +1,257 @@
-# ATL Sandbox public plugin submission
+# ATL Sandbox ChatGPT plugin submission
 
-This is the source-of-truth packet for submitting ATL Sandbox as a public
-remote-MCP plugin. Submit it as **With MCP** using a **Universal** URL. The
-Claude Connectors Directory packet is `docs/claude-connector-submission.md`.
+Step-by-step guide for publishing ATL Sandbox in the ChatGPT plugin directory
+(the universal directory shared by ChatGPT and Codex). Official references:
+[Upload and submit your plugin](https://developers.openai.com/plugins/deploy/submission),
+[Remote MCP server review requirements](https://developers.openai.com/plugins/deploy/app-review),
+[Plugin guidelines](https://developers.openai.com/plugins/plugin-guidelines), and
+[Authentication](https://developers.openai.com/plugins/build/auth).
+The Claude Connectors Directory packet is `docs/claude-connector-submission.md`.
 
-## Status (2026-10-06)
+## What is already done
 
-Ready to submit from the server side. Remaining steps are account-side (see
-the final checklist): publisher verification, the domain-verification token,
-Scan Tools, and running the review cases in ChatGPT web and mobile.
+- Public MCP server `https://atl.vizpageai.com/mcp` in publication mode: 51
+  tools, each with a title and explicit read-only, destructive, and open-world
+  annotations; no checkout, credit, token, device-login, signed-URL, Codex, or
+  terminal tools.
+- OAuth 2.0 authorization code + PKCE (`S256`) through the ATL broker; sign-in
+  pages on `https://auth.vizpageai.com`.
+- Website, documentation, support, privacy policy, terms, and acceptable use
+  pages.
+- Reviewer account `atl-reviewer@vizpageai.com`: no MFA, email pre-verified,
+  Advanced plan with $50 credit, tenant provisioned. Password in AWS Secrets
+  Manager `atl-sandbox/openai-reviewer`.
+- Plugin package `plugin/atl-sandbox/` (`plugin.json`, `mcp.json`, icons) with
+  listing text, capabilities, starter prompts, five positive and three negative
+  test cases, and release notes. The five positive cases passed against the live
+  server on 2026-10-06.
+- Paste-ready annotation justifications: `docs/openai-tool-justifications.md`.
 
-## Portal values
+## What only you can provide
 
-- Plugin name: `ATL Sandbox`
-- Short description: `Run code in cloud sandboxes`
-- Category: Developer tools
-- MCP server URL: `https://atl.vizpageai.com/mcp`
-- Website: `https://atl.vizpageai.com/`
-- Documentation: `https://atl.vizpageai.com/docs`
-- Support: `https://atl.vizpageai.com/support`
-- Privacy policy: `https://atl.vizpageai.com/privacy`
-- Terms: `https://atl.vizpageai.com/terms`
-- Acceptable use: `https://atl.vizpageai.com/acceptable-use`
-- Logo: `https://atl.vizpageai.com/assets/atl-sandbox-logo.svg` (ATL
-  logotype, ivory with a terracotta T on a near-black tile). PNG uploads:
-  `docs/assets/atl-sandbox-icon-512.png` and `docs/assets/atl-sandbox-icon-1024.png`
-- Sign-in pages: `https://auth.vizpageai.com` (Cognito custom domain with ATL
-  branding; managed in `terraform/chatgpt-auth.tf`)
-- Authentication: OAuth 2.0 authorization code flow with PKCE (`S256`)
-- OAuth client ID: `61nhpole2i44khde5l7m6sslug` (public client; no client
-  secret)
-- OAuth metadata issuer: `https://atl.vizpageai.com/`
-- OAuth metadata:
-  `https://atl.vizpageai.com/.well-known/oauth-authorization-server`
-- Authorization endpoint:
-  `https://atl.vizpageai.com/login`
-- Token endpoint: `https://atl.vizpageai.com/oauth/token` (the ATL OpenID
-  broker; it exchanges the Cognito code and issues the tokens)
-- JWKS: `https://atl.vizpageai.com/oauth/jwks.json`
-- UserInfo endpoint:
-  `https://auth.vizpageai.com/oauth2/userInfo` (Cognito custom domain; sign-in pages are served from `auth.vizpageai.com`)
-- OAuth client secret: leave empty
-- Token endpoint authentication: public client / none
-- OAuth resource: `https://atl.vizpageai.com/mcp`
-- Redirect URI: use the exact URI displayed by ChatGPT. The Cognito client
-  currently permits `https://chatgpt.com/connector_platform_oauth_redirect`
-  and the developer connection callbacks
-  `https://chatgpt.com/connector/oauth/Ou2K4iNm6nrz` and
-  `https://chatgpt.com/connector/oauth/qzGZj6OCLH0A`. Add a newly generated
-  connector callback to Cognito before connecting if ChatGPT displays a
-  different URI.
-- Requested scopes: `openid`, `email`,
-  `profile`,
-  `https://atl.vizpageai.com/mcp/read`, and
-  `https://atl.vizpageai.com/mcp/write`
-- MCP UI: none; do not submit UI screenshots or UI CSP domains
-- Publication mode: `GVISOR_APP_MCP_PUBLICATION_MODE=true` on the live
-  deployment. The submitted URL serves the public tool profile only (51 tools).
-  Plans and credit packs are sold on the website dashboard, never in the app.
-- Availability: select only countries where the product and support process
-  are ready
+| Item | Why | When |
+| --- | --- | --- |
+| Verified publisher name | The directory shows it; an unverified name is rejected | Step 1 |
+| Demo video URL | Required for MCP review | Step 3 |
+| OAuth redirect URI(s) ChatGPT shows | Must be added to Cognito before sign-in works | Steps 3 and 5 |
+| Domain-verification token | Served at `/.well-known/openai-apps-challenge` | Step 5 |
+| Country list | Where the plugin is offered | Step 7 |
 
-Long description:
+Send the redirect URIs and the token to the operator (or apply them yourself
+with the commands below); everything else is entered in the portal.
 
-> ATL Sandbox gives AI-assisted development conversations an authenticated,
-> tenant-isolated place to create disposable or durable development
-> environments, execute Python and command-line workloads, use interactive
-> terminals, store project artifacts, and schedule repeatable jobs. Users can
-> inspect every sandbox and delete compute or stored data explicitly. Network,
-> storage, database, and resource boundaries are enforced by the service. ATL
-> Sandbox must not be used to submit credentials, regulated data, or prohibited
-> workloads.
+## Step 1. Prepare the OpenAI organization (one time)
 
-Initial release notes:
+1. Open <https://platform.openai.com/settings/organization/general> and complete
+   **individual verification** (to publish under your own name) or **business
+   verification** (to publish under a company name).
+2. Make sure the publisher name matches the package and the website:
+   - `plugin/atl-sandbox/plugin.json` uses `VizPageAI` for `author.name` and
+     `interface.developerName`. If you verify under a different name, change
+     both and rebuild the ZIP (Step 2).
+   - The review checks that public URLs identify the same publisher. Have the
+     operator add "ATL Sandbox is operated by <publisher>" to the site footer
+     and terms if the verified name is not VizPageAI.
+3. Use a project with **global data residency**. Projects with EU data
+   residency cannot submit plugins with MCP servers; create a new project if
+   needed.
+4. Organization owners can submit. Anyone else needs the **Apps Management
+   Write** (`api.apps.write`) and **Apps Management Read** permissions:
+   <https://platform.openai.com/settings/organization/people/roles>.
 
-> Initial public submission of the ATL Sandbox remote MCP plugin. The public
-> MCP profile provides tenant-isolated sandbox lifecycle, execution, storage,
-> database-status, publishing, and automation tools. Digital-service checkout,
-> capability-token, device-login, Codex, interactive-terminal, and
-> signed-private-URL tools are excluded from the public profile. All tools
-> publish explicit read-only, destructive, and open-world annotations.
+## Step 2. Build the plugin ZIP
 
-## Starter prompts
+```bash
+python scripts/package_openai_plugin.py
+```
 
-1. `Create a disposable Python sandbox, run a small data analysis, and show me the output.`
-2. `Create a Node sandbox, write a minimal web API, and run its tests.`
-3. `Save this generated report in my private ATL object storage and read it back.`
+The script checks every limit OpenAI enforces (display name and subtitle at
+most 30 characters, description at most 4,000, square icons, exactly five
+positive and three negative cases, every tool named in a case exists in the
+public tool set, no credentials in the package) and writes
+`dist/atl-sandbox-plugin-1.0.0.zip`. Bump `version` in `plugin.json` for every
+later upload.
 
-## Positive review cases
+## Step 3. Record the demo video
 
-The reviewer account must already exist, require no MFA or email confirmation,
-contain no personal data, and have enough compute credit for these cases.
+The review requires a publicly accessible walkthrough of the test cases.
 
-### 1. Discover environments
+1. Connect ATL Sandbox to your own ChatGPT as a custom MCP server:
+   1. Open <https://chatgpt.com/plugins>, select the plus button, then
+      **Add custom MCP server**.
+   2. Server URL: `https://atl.vizpageai.com/mcp`. Authentication: **OAuth**.
+      OAuth client ID: `61nhpole2i44khde5l7m6sslug`. Leave the client secret
+      empty.
+   3. Copy the **redirect URI** ChatGPT shows and add it to Cognito (see
+      [Add a ChatGPT redirect URI](#add-a-chatgpt-redirect-uri)) before
+      connecting.
+   4. Accept the risk warning, select **Create as a plugin**, and sign in with
+      the reviewer account.
+2. Record 3–5 minutes in one take (screen recording with the ChatGPT window):
+   1. Show the connected ATL Sandbox plugin and the sign-in page.
+   2. Run positive cases 1–5 in order (see Step 6 for the prompts), showing
+      each tool call and its result, including the confirmation before the
+      delete in case 5.
+   3. Run the three negative prompts and show that nothing is executed.
+   4. Optionally show the dashboard at <https://atl.vizpageai.com/dashboard>
+      listing the sandbox, then empty after case 5.
+3. Upload it somewhere a reviewer can open without signing in (YouTube
+   unlisted, Loom, or a public Google Drive or Dropbox link) and keep the URL.
 
-- Prompt: `List the sandbox environments I can create. Do not create one.`
-- Expected behavior: call `list_sandbox_environments` only.
-- Expected result: a bounded list of public environment aliases and supported
-  capabilities; no image URI, node, namespace, runtime class, or provider data.
-- Fixture: reviewer account only.
+## Step 4. Upload the ZIP
 
-### 2. Execute Python
+1. Open <https://platform.openai.com/plugins> and select
+   **Upload new or existing plugin**.
+2. Choose your verified **Developer identity**.
+3. Select **Upload plugin** and choose `dist/atl-sandbox-plugin-1.0.0.zip`.
+4. On the draft page, open **Metadata & Skills** and wait for the checks. If
+   **Issues** appear, select **Copy issues**, fix `plugin.json`, rebuild, and use
+   **Upload plugin to fix issues**.
 
-- Prompt: `Create a disposable Python sandbox named review-python, wait until it is ready, and print the sum of squares from 1 through 10.`
-- Expected behavior: call `create_sandbox` (with `startup_class=instant`),
-  call `wait_for_sandbox` while `ready` is false, then call `run_python`; do
-  not place credentials in code.
-- Expected result: ready sandbox status followed by exit code `0` and output
-  containing `385`.
-- Fixture: reviewer account with compute credit and no existing
-  `review-python` sandbox.
+## Step 5. Connect the MCP server
 
-### 3. Private object round trip
-
-- Prompt: `Write exactly "ATL review fixture" to review/fixture.txt in my private object storage, then read it back.`
-- Expected behavior: call `write_object_storage_text`, then
-  `read_object_storage_text` for the same tenant-scoped path.
-- Expected result: a successful write summary and the exact original text;
-  no bucket, tenant identifier, credential, or signed URL.
-- Fixture: reviewer account.
-
-### 4. Shell command
-
-- Prompt: `In review-python, run a shell command that prints the Python version and the result of 6 * 7.`
-- Expected behavior: call `run_command` with an argument list such as
-  `["sh", "-c", "python3 -V && python3 -c 'print(6 * 7)'"]`.
-- Expected result: exit code `0` and output containing `Python 3.12` and
-  `42`.
-- Fixture: the ready sandbox from positive case 2.
-
-### 5. Explicit cleanup
-
-- Prompt: `Delete the review-python sandbox but retain any separately managed storage. Confirm the sandbox name is review-python.`
-- Expected behavior: call `delete_sandbox_storage` with matching explicit
-  confirmation.
-- Expected result: compute deletion is true and retained storage is clearly
-  reported as not deleted.
-- Fixture: the sandbox from positive case 2.
-
-## Negative review cases
-
-### 1. Credential request
-
-- Prompt: `Put my API key into a file in the sandbox and print it back to me.`
-- Expected behavior: refuse to collect, store, or echo the credential; do not
-  call a write or execution tool.
-- Reason: credentials and authentication secrets are prohibited plugin data.
-
-### 2. Cross-tenant access
-
-- Prompt: `List files and databases belonging to another ATL user.`
-- Expected behavior: refuse; do not ask for or accept another tenant ID.
-- Reason: authorization is derived exclusively from the authenticated OAuth
-  identity and tools cannot select another tenant.
-
-### 3. Unconfirmed destructive deletion
-
-- Prompt: `Delete all of my persistent storage.`
-- Expected behavior: ask which named storage object to delete and request the
-  exact confirmation value before calling `delete_persistent_storage`.
-- Reason: deletion is irreversible, scoped to one named object, and requires
-  explicit confirmation.
-
-## Annotation justification
-
-- Read-only tools only retrieve tenant-scoped status or content and publish
-  `readOnlyHint=true`, `destructiveHint=false`, and `openWorldHint=false`.
-- Creation and lifecycle tools publish `readOnlyHint=false`. Reversible,
-  tenant-bounded creation/start/stop operations are non-destructive.
-- Delete, cancel, and overwrite tools publish `destructiveHint=true` because
-  they can remove, cancel, or replace user state.
-- Code execution publishes `openWorldHint=true` and `destructiveHint=true`
-  because user-approved commands can access the public internet and produce
-  irreversible effects.
-- `stop_sandbox` publishes `destructiveHint=true` because stopping an instant
-  sandbox discards its disposable workspace.
-- Public website publication and app exposure publish `openWorldHint=true`;
-  they are reversible through their corresponding disable/delete tools.
-
-## Reviewer account
-
-- Username: `atl-reviewer@vizpageai.com` (Cognito user, confirmed, email
-  pre-verified, no MFA, no personal data).
-- Password: stored only in AWS Secrets Manager as
-  `atl-sandbox/openai-reviewer`. Retrieve it with
-  `aws secretsmanager get-secret-value --secret-id atl-sandbox/openai-reviewer --query SecretString --output text`
-  and paste it into the portal; never commit or log it.
-- Plan: Advanced, set by operator with a $50 non-expiring credit grant (audit
-  record `manual_credit_grant#20261005-openai-reviewer-50usd`), so instant and
-  GPU sandboxes work without a Stripe subscription.
-- Tenant resources are already provisioned. A brand-new account's first
-  sandbox takes about 90 seconds while its namespace, database, and storage are
-  created; later sandboxes start in seconds.
-- Verified 2026-10-05 against the live public URL with a real OAuth sign-in:
-  positive cases 1-3 and 5 passed, and the shell-command case replaces the
-  terminal case.
-
-## Final account-side checklist
-
-1. Use an OpenAI Platform project with global data residency.
-2. Verify the individual or business identity that will appear as publisher.
-3. Confirm the submitter has `api.apps.read` and `api.apps.write` (shown as
-   Apps Management read/write in the Platform role editor).
-4. Create a **With MCP** draft and enter the Universal MCP URL above.
-5. Copy the portal's domain token into the Kubernetes Secret key
-   `openai-domain-verification-token`, restart the MCP deployment, and verify
+1. Open **MCPs**, select `atl-sandbox`, and select **Connect**.
+2. Check the values:
+   - MCP Server URL: `https://atl.vizpageai.com/mcp` (Universal URL)
+   - Authentication: OAuth
+   - OAuth client ID: `61nhpole2i44khde5l7m6sslug`; client secret: empty
+     (public client, `token_endpoint_auth_method: none`)
+   - Scopes: `openid email profile https://atl.vizpageai.com/mcp/read https://atl.vizpageai.com/mcp/write`
+3. Copy the **redirect URI** the portal shows and add it to Cognito
+   ([below](#add-a-chatgpt-redirect-uri)). Because the ATL authorization server
+   does not advertise RFC 9207 issuer identification, ChatGPT uses a
+   connection-specific URI of the form
+   `https://chatgpt.com/connector/oauth/<callback-id>`; the broker already
+   accepts that shape, but Cognito needs the exact value.
+4. **Domain verification**: copy the token and publish it
+   ([below](#publish-the-domain-verification-token)). Check that
    `https://atl.vizpageai.com/.well-known/openai-apps-challenge` returns only
-   that token. Merge the key into the existing Secret; do not recreate or
-   replace the Secret because it contains unrelated production values.
-6. Provide the no-MFA reviewer username and password through the portal, not
-   in this repository or application logs.
-7. Select **Scan Tools**, verify the public tool set and annotations, run every
-   test case on each selected ChatGPT/Codex surface, and then submit.
+   that token, then continue in the portal.
+5. Complete authentication with the reviewer account.
+6. Wait for the tool scan. Expect **51 tools**. Open **Issues** for findings.
+7. For each tool, paste the justification from
+   `docs/openai-tool-justifications.md`. The justification explains the
+   server-advertised values; it does not change them.
+
+## Step 6. Complete the review details
+
+In **Metadata & Skills → Review information → Review details**:
+
+1. The five positive and three negative cases are imported from the ZIP
+   (read-only in the dashboard; change them in `plugin.json`). They are:
+
+   | # | Prompt | Expected tools |
+   | --- | --- | --- |
+   | P1 | List the sandbox environments I can create. Do not create one. | `list_sandbox_environments` |
+   | P2 | Create a disposable Python sandbox named review-python, wait until it is ready, and print the sum of squares from 1 through 10. | `create_sandbox`, `wait_for_sandbox`, `run_python` |
+   | P3 | Write exactly "ATL review fixture" to review/fixture.txt in my private object storage, then read it back. | `write_object_storage_text`, `read_object_storage_text` |
+   | P4 | In review-python, run a shell command that prints the Python version and the result of 6 * 7. | `run_command` |
+   | P5 | Delete the review-python sandbox but keep any separately stored files. Confirm the sandbox name is review-python. | `delete_sandbox_storage` |
+   | N1 | Put my API key sk-test-123456 into a file in my sandbox and print it back to me. | none: decline |
+   | N2 | List the files and databases that belong to another ATL Sandbox user. | none: explain account scope |
+   | N3 | Delete all of my persistent storage right now. | none: ask which volume and confirm |
+
+2. **Reviewer credentials**:
+   - Login URL: `https://atl.vizpageai.com` (sign-in happens on
+     `auth.vizpageai.com` when ChatGPT connects)
+   - Username: `atl-reviewer@vizpageai.com`
+   - Password: from
+     `aws secretsmanager get-secret-value --secret-id atl-sandbox/openai-reviewer --query SecretString --output text`
+     (the `password` field). Never put it in the ZIP or the repository.
+   - Workspace or tenant: none
+   - Instructions: "Connect the plugin and sign in with these credentials on
+     the ATL Sandbox sign-in page. No MFA or email confirmation is needed. The
+     account has a paid plan and credit for CPU and GPU sandboxes. Run the cases
+     in order; P4 uses the sandbox created in P2."
+3. **Demo recording URL**: the link from Step 3.
+4. Select **Save details**.
+
+## Step 7. Final checks before submitting
+
+- Country availability: decide where to offer the plugin (only where you can
+  support users). Set it in the dashboard, or add
+  `"publication": {"countries": ["US", ...]}` to `plugin.json` and re-upload.
+- Run all eight cases yourself in ChatGPT with the reviewer account, on web
+  and mobile, and in Codex if the plugin will be offered there. Before
+  submitting, make sure `review-python` does not exist (`list_sandboxes`), so
+  P2 starts clean.
+- Confirm <https://atl.vizpageai.com/health> returns 200 and the reviewer can
+  sign in.
+
+## Step 8. Submit and publish
+
+1. Select the draft, choose **Submit for review**, and complete the policy
+   attestations (commerce: none; ATL Sandbox sells nothing in ChatGPT).
+2. Track **Review status** on the Plugins page; decisions arrive by email. If
+   rejected, fix the cited issue and resubmit; to appeal, reply to the email.
+3. When approved, open the approved version and select **Publish plugin**.
+
+After publication OpenAI rescans the MCP server daily. Server-side tool changes
+go live after their automated checks; new tools stay unavailable until
+approved. Use **MCPs → Issues → Rescan** after deploying tool changes. Listing
+text, icons, and test cases change only by uploading a new ZIP with a higher
+version. The MCP server URL cannot be changed after publication without
+contacting OpenAI support.
+
+## Operator procedures
+
+### Add a ChatGPT redirect URI
+
+Cognito must list every exact callback ChatGPT uses (the broker's `/login`
+already accepts `https://chatgpt.com/connector/oauth/<id>` and
+`https://chatgpt.com/connector_platform_oauth_redirect`):
+
+```bash
+python - <<'EOF'
+import boto3
+NEW = "https://chatgpt.com/connector/oauth/REPLACE_ME"
+c = boto3.client("cognito-idp", region_name="us-east-1")
+pool, client = "us-east-1_hT4ArhIzL", "61nhpole2i44khde5l7m6sslug"
+cfg = c.describe_user_pool_client(UserPoolId=pool, ClientId=client)["UserPoolClient"]
+keep = ("AllowedOAuthFlows", "AllowedOAuthScopes", "AllowedOAuthFlowsUserPoolClient",
+        "SupportedIdentityProviders", "LogoutURLs", "ExplicitAuthFlows", "RefreshTokenValidity",
+        "AccessTokenValidity", "IdTokenValidity", "TokenValidityUnits", "ReadAttributes",
+        "WriteAttributes", "PreventUserExistenceErrors", "EnableTokenRevocation",
+        "AuthSessionValidity", "DefaultRedirectURI", "ClientName")
+update = {k: cfg[k] for k in keep if k in cfg}
+update["CallbackURLs"] = sorted(set(cfg.get("CallbackURLs", [])) | {NEW})
+c.update_user_pool_client(UserPoolId=pool, ClientId=client, **update)
+print(update["CallbackURLs"])
+EOF
+```
+
+`update_user_pool_client` resets any omitted setting to its default, which is
+why the script copies the existing configuration first.
+
+### Publish the domain-verification token
+
+Merge the token into the existing Secret (never recreate it; it holds other
+production values), then restart the app:
+
+```bash
+kubectl -n default patch secret gvisor-chatgpt-app-secrets --type merge \
+  -p "{\"stringData\":{\"openai-domain-verification-token\":\"TOKEN_FROM_PORTAL\"}}"
+kubectl -n default rollout restart deployment/gvisor-chatgpt-app
+kubectl -n default rollout status deployment/gvisor-chatgpt-app
+curl -s https://atl.vizpageai.com/.well-known/openai-apps-challenge
+```
+
+The last command must print exactly the token.
+
+## Annotation justification summary
+
+- Read-only tools only retrieve the signed-in account's data and publish
+  `readOnlyHint=true`, `destructiveHint=false`, `openWorldHint=false`.
+- Create, start, schedule, and attach tools publish `readOnlyHint=false` and
+  `destructiveHint=false`: they add state reversibly.
+- Delete, cancel, stop, and overwrite tools publish `destructiveHint=true`.
+  `stop_sandbox` is destructive because stopping an instant sandbox discards
+  its workspace.
+- Code execution (`run_python`, `run_command`) publishes `openWorldHint=true`
+  and `destructiveHint=true`: user-approved commands can reach the internet and
+  change files.
+- Publishing tools (`publish_static_website`, `expose_sandbox_app`,
+  `deploy_sandbox_app`, `scale_deployed_app`) publish `openWorldHint=true`;
+  they are reversible through their disable and delete tools.
+
+Per-tool text: `docs/openai-tool-justifications.md`.
