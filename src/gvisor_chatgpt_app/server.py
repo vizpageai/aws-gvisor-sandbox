@@ -763,7 +763,7 @@ def _dashboard_headers(*, html_response: bool = False) -> dict[str, str]:
     return headers
 
 
-_ASSET_VERSION = "20261006-atl1"
+_ASSET_VERSION = "20261006-chat2"
 
 
 def _page_head(title: str, description: str = "", *, script: str | None = None) -> str:
@@ -877,28 +877,14 @@ def _landing_html() -> str:
 <button type="button" class="demo-pick" aria-pressed="false" data-demo-pick="site">Build and publish a site</button>
 <button type="button" class="demo-pick" aria-pressed="false" data-demo-pick="schedule">Schedule a daily job</button>
 </div>
-<div class="showcase" data-demo>
-<div class="chat" data-demo-chat aria-label="Example conversation" aria-live="polite">
-<span class="chat-label">In your assistant</span>
+<div class="demo-window" data-demo>
+<div class="demo-head"><span class="demo-app"><img src="/assets/atl-sandbox-logo.svg?v={_ASSET_VERSION}" alt="" width="22" height="22">ATL Sandbox <span class="demo-status">Connected</span></span><button type="button" class="demo-replay" data-demo-replay aria-label="Replay the example">Replay</button></div>
+<div class="demo-chat" data-demo-chat aria-label="Example conversation" aria-live="polite">
 <div class="bubble user">Render my Blender scene on a GPU and send me the frames.</div>
-<span class="tool-chip">create_gpu_sandbox · blender-gpu</span>
-<span class="tool-chip">run_command · blender -b scene.blend -a</span>
-<span class="tool-chip">save_workspace_file_to_object_storage</span>
-<div class="bubble agent"><strong>Done.</strong> All 48 frames rendered on the GPU and saved to your storage as renders/frames.zip.</div>
+<div class="work-steps"><div class="work-step done"><span class="step-icon"></span><span>Create GPU sandbox · blender-gpu</span></div><div class="work-step done"><span class="step-icon"></span><span>Render frames 1–48 on CUDA</span></div><div class="work-step done"><span class="step-icon"></span><span>Save frames to your storage</span></div></div>
+<div class="bubble agent"><strong>Done.</strong> All 48 frames rendered on the GPU in about three minutes and are saved in your storage.</div>
+<figure class="artifact"><figcaption class="artifact-head"><strong>renders/frames.zip</strong><span>48 frames · 1920×1080 · CUDA</span></figcaption><div class="frames"><div class="frame"><span class="ball"></span><span class="label">#01</span></div><div class="frame"><span class="ball"></span><span class="label">#16</span></div><div class="frame"><span class="ball"></span><span class="label">#32</span></div><div class="frame"><span class="ball"></span><span class="label">#48</span></div></div></figure>
 </div>
-<div class="terminal" aria-label="Example sandbox session"><div class="terminal-bar"><i class="dot"></i><i class="dot"></i><i class="dot"></i><span class="terminal-label" data-demo-label>sandbox · render-studio</span><button type="button" class="demo-replay" data-demo-replay aria-label="Replay the example">Replay</button></div><pre data-demo-terminal><span class="comment"># what runs behind the conversation</span>
-<span class="prompt">› </span>create sandbox <span class="value">render-studio</span> --gpu l4
-  isolation  <span class="ok">enabled</span>
-  gpu        <span class="value">NVIDIA L4</span>
-  status     <span class="ok">ready in 6.7s</span>
-
-<span class="prompt">› </span>blender -b scene.blend -a
-  device     <span class="value">CUDA</span>
-  frames     <span class="value">48 / 48</span>
-
-<span class="prompt">› </span>save frames.zip to storage
-  <span class="ok">saved</span> renders/frames.zip
-</pre></div>
 </div>
 </section>
 

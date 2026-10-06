@@ -1,107 +1,15 @@
 "use strict";
 
-// Interactive hero demo: replays an example conversation and the sandbox
-// session behind it. All content is static example data, rendered with
-// textContent only.
+// Interactive hero demo: replays an example conversation with ATL Sandbox and
+// ends on the artifact it produced. All content is static example data and is
+// built with DOM methods and textContent only.
 (() => {
   const root = document.querySelector("[data-demo]");
   if (!root) return;
   const chat = root.querySelector("[data-demo-chat]");
-  const term = root.querySelector("[data-demo-terminal]");
-  const label = root.querySelector("[data-demo-label]");
   const picks = [...document.querySelectorAll("[data-demo-pick]")];
-  const replay = document.querySelector("[data-demo-replay]");
+  const replay = root.querySelector("[data-demo-replay]");
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-  // Each step pairs a tool call in the chat with the log lines it produces.
-  const scenarios = {
-    render: {
-      sandbox: "render-studio",
-      prompt: "Render my Blender scene on a GPU and send me the frames.",
-      steps: [
-        { tool: "create_gpu_sandbox · blender-gpu", lines: [
-          ["prompt", "create sandbox ", ["value", "render-studio"], " --gpu l4"],
-          ["out", "isolation  ", ["ok", "enabled"]],
-          ["out", "gpu        ", ["value", "NVIDIA L4"]],
-          ["out", "status     ", ["ok", "ready in 6.7s"]],
-        ] },
-        { tool: "run_command · blender -b scene.blend -a", lines: [
-          ["prompt", "blender -b scene.blend -a"],
-          ["out", "device     ", ["value", "CUDA"]],
-          ["out", "frames     ", ["value", "48 / 48"]],
-        ] },
-        { tool: "save_workspace_file_to_object_storage", lines: [
-          ["prompt", "save frames.zip to storage"],
-          ["out", ["ok", "saved"], " renders/frames.zip"],
-        ] },
-      ],
-      reply: ["Done.", " All 48 frames rendered on the GPU and saved to your storage as renders/frames.zip."],
-    },
-    analyze: {
-      sandbox: "sales-analysis",
-      prompt: "Analyze sales.csv and tell me which region grew fastest.",
-      steps: [
-        { tool: "create_sandbox · python", lines: [
-          ["prompt", "create sandbox ", ["value", "sales-analysis"], " --instant"],
-          ["out", "status     ", ["ok", "ready in 1.3s"]],
-        ] },
-        { tool: "run_python · pandas growth by region", lines: [
-          ["prompt", "python analyze.py sales.csv"],
-          ["out", "region   q2      q3      growth"],
-          ["out", "west     412k    540k    ", ["ok", "+31%"]],
-          ["out", "north    388k    431k    ", ["value", "+11%"]],
-          ["out", "south    296k    310k    ", ["value", "+5%"]],
-        ] },
-        { tool: "save_workspace_file_to_object_storage", lines: [
-          ["prompt", "save growth.png to storage"],
-          ["out", ["ok", "saved"], " charts/growth.png"],
-        ] },
-      ],
-      reply: ["West grew fastest", ", up 31% from Q2 to Q3. I saved a chart to charts/growth.png."],
-    },
-    site: {
-      sandbox: "bakery-site",
-      prompt: "Build a simple landing page for my bakery and publish it.",
-      steps: [
-        { tool: "create_sandbox · node", lines: [
-          ["prompt", "create sandbox ", ["value", "bakery-site"], " --instant"],
-          ["out", "status     ", ["ok", "ready in 1.1s"]],
-        ] },
-        { tool: "run_command · npm run build", lines: [
-          ["prompt", "npm run build"],
-          ["out", "dist/index.html   ", ["value", "6.2 kB"]],
-          ["out", "dist/styles.css   ", ["value", "3.8 kB"]],
-          ["out", ["ok", "built"], " in 1.9s"],
-        ] },
-        { tool: "publish_static_website · bakery", lines: [
-          ["prompt", "publish dist/ as ", ["value", "bakery"]],
-          ["out", ["ok", "live"], " at your public site link"],
-        ] },
-      ],
-      reply: ["Your site is live.", " I published it to a public link you can share, and kept the source in your workspace."],
-    },
-    schedule: {
-      sandbox: "metrics-report",
-      prompt: "Every morning at 8, refresh my metrics report.",
-      steps: [
-        { tool: "create_sandbox_automation · daily 08:00", lines: [
-          ["prompt", "schedule ", ["value", "metrics-report"], " cron 0 8 * * *"],
-          ["out", "next run   ", ["value", "tomorrow 08:00"]],
-        ] },
-        { tool: "submit_sandbox_job · run once now", lines: [
-          ["prompt", "python report.py"],
-          ["out", "rows       ", ["value", "12,480"]],
-          ["out", ["ok", "saved"], " reports/daily.md"],
-        ] },
-      ],
-      reply: ["Scheduled.", " The report refreshes every day at 8:00. I ran it once now so today's copy is ready."],
-    },
-  };
-  const order = Object.keys(scenarios);
-
-  let run = 0; // bumps on every start so stale timers stop
-  let auto = true;
-  let cycleTimer = 0;
 
   const el = (tag, className, text) => {
     const node = document.createElement(tag);
@@ -109,22 +17,106 @@
     if (text !== undefined) node.textContent = text;
     return node;
   };
+  const append = (parent, ...children) => {
+    parent.append(...children);
+    return parent;
+  };
+
+  function card(title, meta) {
+    const box = el("figure", "artifact enter");
+    append(box, append(el("figcaption", "artifact-head"), el("strong", "", title), el("span", "", meta)));
+    return box;
+  }
+
+  // Artifacts ---------------------------------------------------------------
+  function framesArtifact() {
+    const box = card("renders/frames.zip", "48 frames · 1920×1080 · CUDA");
+    const grid = el("div", "frames");
+    for (const number of [1, 16, 32, 48]) {
+      const frame = el("div", "frame");
+      frame.append(el("span", "ball"), el("span", "label", `#${String(number).padStart(2, "0")}`));
+      grid.append(frame);
+    }
+    box.append(grid);
+    return box;
+  }
+
+  function chartArtifact() {
+    const box = card("charts/growth.png", "Revenue growth, Q2 → Q3");
+    const chart = el("div", "chart");
+    for (const [region, value, top] of [["West", 31, true], ["North", 11], ["East", 8], ["South", 5]]) {
+      const bar = el("span", top ? "bar top" : "bar");
+      bar.style.setProperty("--value", `${(value / 31) * 100}%`);
+      chart.append(append(el("div", "row"), el("span", "name", region), append(el("span", "track"), bar), el("span", "value", `+${value}%`)));
+    }
+    box.append(chart);
+    return box;
+  }
+
+  function siteArtifact() {
+    const box = card("bakery · published", "Static site · 3 pages");
+    const browser = el("div", "browser");
+    append(browser, append(el("div", "browser-bar"), el("i"), el("i"), el("i"), el("span", "address", "your public site link")));
+    const page = el("div", "site");
+    append(page,
+      append(el("div", "site-nav"), el("strong", "", "Golden Crust"), el("span", "", "Menu · Visit · Order")),
+      append(el("div", "site-hero"), el("h4", "", "Fresh bread, every morning."), el("span", "site-button", "See today's bakes")),
+      append(el("div", "site-tiles"), el("span", "tile sourdough", "Sourdough"), el("span", "tile croissant", "Croissants"), el("span", "tile tart", "Fruit tarts")));
+    browser.append(page);
+    box.append(browser);
+    return box;
+  }
+
+  function scheduleArtifact() {
+    const box = card("metrics-report", "Scheduled job");
+    const list = el("ul", "schedule");
+    for (const [when, what, done] of [
+      ["Just now", "reports/daily.md · 12,480 rows", true],
+      ["Tomorrow 08:00", "Next run"],
+      ["Thu 08:00", "Upcoming"],
+      ["Fri 08:00", "Upcoming"],
+    ]) {
+      list.append(append(el("li", done ? "done" : ""), el("strong", "", when), el("span", "", what)));
+    }
+    box.append(append(el("div", "schedule-head"), el("span", "pill", "Daily at 08:00"), el("span", "", "Runs in an isolated sandbox")), list);
+    return box;
+  }
+
+  const scenarios = {
+    render: {
+      prompt: "Render my Blender scene on a GPU and send me the frames.",
+      steps: ["Create GPU sandbox · blender-gpu", "Render frames 1–48 on CUDA", "Save frames to your storage"],
+      reply: ["Done.", " All 48 frames rendered on the GPU in about three minutes and are saved in your storage."],
+      artifact: framesArtifact,
+    },
+    analyze: {
+      prompt: "Analyze sales.csv and tell me which region grew fastest.",
+      steps: ["Create Python sandbox", "Run pandas analysis on sales.csv", "Save chart to your storage"],
+      reply: ["West grew fastest,", " up 31% from Q2 to Q3 — almost three times the next region."],
+      artifact: chartArtifact,
+    },
+    site: {
+      prompt: "Build a simple landing page for my bakery and publish it.",
+      steps: ["Create Node sandbox", "Build the site", "Publish static website"],
+      reply: ["Your site is live.", " Here's a preview — share the link whenever you're ready."],
+      artifact: siteArtifact,
+    },
+    schedule: {
+      prompt: "Every morning at 8, refresh my metrics report.",
+      steps: ["Create daily automation · 08:00", "Run it once now"],
+      reply: ["Scheduled.", " The report refreshes every day at 8:00, and today's copy is already done."],
+      artifact: scheduleArtifact,
+    },
+  };
+  const order = Object.keys(scenarios);
+
+  let run = 0;
+  let auto = true;
+  let cycleTimer = 0;
   const wait = (ms, id) => new Promise((resolve, reject) => {
     if (reduced) return resolve();
     setTimeout(() => (id === run ? resolve() : reject(new Error("stale"))), ms);
   });
-
-  function line(spec) {
-    const [kind, ...parts] = spec;
-    const row = document.createDocumentFragment();
-    if (kind === "prompt") row.append(el("span", "prompt", "› "));
-    else row.append("  ");
-    for (const part of parts) {
-      row.append(Array.isArray(part) ? el("span", part[0], part[1]) : part);
-    }
-    row.append("\n");
-    return row;
-  }
 
   function select(name) {
     for (const button of picks) {
@@ -139,37 +131,31 @@
     clearTimeout(cycleTimer);
     const scenario = scenarios[name];
     select(name);
-    root.classList.add("playing");
-    chat.replaceChildren(el("span", "chat-label", "In your assistant"));
-    term.replaceChildren(el("span", "comment", "# what runs behind the conversation\n"));
-    label.textContent = `sandbox · ${scenario.sandbox}`;
+    chat.replaceChildren();
     try {
       chat.append(el("div", "bubble user enter", scenario.prompt));
-      await wait(650, id);
-      for (const step of scenario.steps) {
-        const typing = el("div", "typing enter");
-        typing.append(el("i"), el("i"), el("i"));
-        chat.append(typing);
-        await wait(520, id);
-        typing.replaceWith(el("span", "tool-chip enter", step.tool));
-        for (const spec of step.lines) {
-          term.append(line(spec));
-          await wait(170, id);
-        }
-        term.append("\n");
-        await wait(280, id);
+      await wait(600, id);
+      const work = el("div", "work-steps enter");
+      chat.append(work);
+      for (const text of scenario.steps) {
+        const step = append(el("div", "work-step running"), el("span", "step-icon"), el("span", "", text));
+        work.append(step);
+        await wait(850, id);
+        step.className = "work-step done";
       }
+      await wait(300, id);
       const reply = el("div", "bubble agent enter");
       reply.append(el("strong", "", scenario.reply[0]), scenario.reply[1]);
       chat.append(reply);
+      await wait(450, id);
+      chat.append(scenario.artifact());
     } catch {
-      return; // another scenario took over
+      return; // another example took over
     }
-    root.classList.remove("playing");
     if (auto && !reduced) {
       cycleTimer = setTimeout(() => {
         if (id === run) play(order[(order.indexOf(name) + 1) % order.length]);
-      }, 5200);
+      }, 6500);
     }
   }
 
@@ -185,7 +171,6 @@
     play(current ? current.dataset.demoPick : order[0]);
   });
 
-  // Start when the demo scrolls into view; the static markup stays until then.
   const start = () => play(order[0]);
   if ("IntersectionObserver" in window && !reduced) {
     const observer = new IntersectionObserver((entries) => {
