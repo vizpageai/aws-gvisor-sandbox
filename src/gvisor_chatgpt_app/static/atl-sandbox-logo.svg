@@ -1,8 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
   <title id="title">ATL Sandbox</title>
-  <desc id="desc">An ivory ATL monogram with a terracotta accent on a near-black rounded square.</desc>
+  <desc id="desc">An isometric ivory cube with a terracotta lid on a near-black rounded square.</desc>
   <rect width="512" height="512" rx="116" fill="#141413"/>
-  <path d="M105 370 213 128h64L385 370h-70l-20-51H194l-20 51h-69Zm111-108h57l-28-75-29 75Z" fill="#faf9f5"/>
-  <path d="M331 128h70v184h-70z" fill="#d97757"/>
-  <rect x="331" y="337" width="70" height="33" rx="16.5" fill="#d97757"/>
+  <g stroke="#141413" stroke-width="14" stroke-linejoin="round">
+    <path d="M256 80 408 168 256 256 104 168Z" fill="#d97757"/>
+    <path d="M104 168 256 256V432L104 344Z" fill="#faf9f5"/>
+    <path d="M408 168 256 256V432L408 344Z" fill="#d6d0c2"/>
+  </g>
 </svg>
