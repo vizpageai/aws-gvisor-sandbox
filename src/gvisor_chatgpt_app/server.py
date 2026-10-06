@@ -763,7 +763,7 @@ def _dashboard_headers(*, html_response: bool = False) -> dict[str, str]:
     return headers
 
 
-_ASSET_VERSION = "20261006-chat2"
+_ASSET_VERSION = "20261006-docs1"
 
 
 def _page_head(title: str, description: str = "", *, script: str | None = None) -> str:
@@ -791,6 +791,7 @@ def _site_header(*, dashboard: bool = False, bordered: bool = False) -> str:
             '<a href="/#platform" class="hide-sm">Platform</a>'
             '<a href="/#how-it-works" class="hide-sm">How it works</a>'
             '<a href="/#pricing" class="hide-sm">Pricing</a>'
+            '<a href="/docs" class="hide-sm">Docs</a>'
             '<a href="/dashboard/login" class="text-link">Sign in</a>'
             '<a class="button small" href="/dashboard/login">Get started</a>'
         )
@@ -806,7 +807,8 @@ def _site_header(*, dashboard: bool = False, bordered: bool = False) -> str:
 def _site_footer() -> str:
     return (
         '<footer class="shell footer"><span>© 2026 ATL Sandbox</span><nav aria-label="Footer">'
-        '<a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/acceptable-use">Acceptable use</a>'
+        '<a href="/docs">Docs</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a>'
+        '<a href="/acceptable-use">Acceptable use</a>'
         '<a href="/support">Support</a><a href="/dashboard/login">Dashboard</a></nav></footer>\n'
         "</body></html>"
     )
@@ -964,6 +966,138 @@ def _document_html(title: str, updated: str, content: str, support: str) -> str:
         + f'<main class="shell doc"><span class="eyebrow">ATL Sandbox</span><h1>{html.escape(title)}</h1>'
         f'<p class="meta">Last updated: {html.escape(updated)}</p><div class="body">{"".join(paragraphs)}</div>'
         f'<p class="contact">Contact: <a href="mailto:{email}">{email}</a></p></main>\n'
+        + _site_footer()
+    )
+
+
+_DOCS_SECTIONS: list[tuple[str, str, str]] = [
+    (
+        "overview",
+        "What ATL Sandbox does",
+        """<p>ATL Sandbox gives ChatGPT and Claude isolated cloud computers for your account. Your assistant
+can create a sandbox, run code and shell commands in it, attach a GPU, keep files, use a private PostgreSQL
+database, publish what it builds, and schedule jobs, all from the conversation.</p>
+<p>Every sandbox runs behind its own user-space kernel and only reaches the compute, storage, and database
+that belong to your signed-in account.</p>""",
+    ),
+    (
+        "connect",
+        "Connect your assistant",
+        """<h3>ChatGPT</h3>
+<ol><li>In ChatGPT, open the apps directory and search for <strong>ATL Sandbox</strong>.</li>
+<li>Select <strong>Connect</strong>.</li>
+<li>Sign in or create an ATL account on the ATL sign-in page.</li></ol>
+<h3>Claude</h3>
+<ol><li>In Claude, open <strong>Settings → Connectors</strong> and browse the directory for
+<strong>ATL Sandbox</strong>.</li>
+<li>Select <strong>Connect</strong>.</li>
+<li>Sign in or create an ATL account on the ATL sign-in page.</li></ol>
+<p>If the listing is not available to you yet, add a custom connector with the server URL
+<code>https://atl.vizpageai.com/mcp</code>. The same account works in ChatGPT, Claude, and the
+<a href="/dashboard/login">web dashboard</a>.</p>""",
+    ),
+    (
+        "examples",
+        "Things to ask",
+        """<ul><li>“Create a Python sandbox and analyze this CSV. Which region grew fastest?”</li>
+<li>“Render my Blender scene on a GPU and save the frames to my storage.”</li>
+<li>“Build a landing page for my bakery and publish it.”</li>
+<li>“Every morning at 8, run report.py and save the result.”</li>
+<li>“Start a Node sandbox, write a small API, and run its tests.”</li></ul>
+<p>Your assistant picks the right tools, and usually asks you to confirm before it changes or deletes
+anything.</p>""",
+    ),
+    (
+        "sandboxes",
+        "Sandboxes and environments",
+        """<p>Ready-made environments: <strong>python</strong>, <strong>node</strong>, <strong>cpp</strong>
+(GCC), <strong>rust</strong>, and <strong>blender</strong> on CPU, plus <strong>cuda</strong> and
+<strong>blender-gpu</strong> with a GPU. Official Docker images such as <code>python:3.13-slim</code>
+also work. With the developer security profile, any public linux/amd64 container image that includes
+<code>/bin/sh</code> can be used.</p>
+<ul><li><strong>Instant</strong> sandboxes start in seconds on a disposable workspace. Stopping one
+discards its files.</li>
+<li><strong>Durable</strong> sandboxes keep an encrypted persistent workspace across stops and starts.</li></ul>""",
+    ),
+    (
+        "gpu",
+        "GPUs",
+        """<p>GPU sandboxes provide NVIDIA GPUs for CUDA, model inference, and Blender Cycles rendering. The
+<code>l4-3gb</code> slice starts in seconds; full GPUs can take a few minutes while capacity is added.
+Blender GPU sandboxes come preconfigured for CUDA rendering.</p>""",
+    ),
+    (
+        "storage",
+        "Files, storage, and databases",
+        """<ul><li><strong>Workspace</strong>: files inside a sandbox under <code>/workspace</code>.</li>
+<li><strong>Object storage</strong>: private files for your account that outlive any sandbox. Your
+assistant can save workspace files there and read them back.</li>
+<li><strong>PostgreSQL</strong>: every account has its own database, reachable only from your
+sandboxes.</li></ul>
+<p>You can browse sandboxes, storage, and files in the <a href="/dashboard/login">dashboard</a>.</p>""",
+    ),
+    (
+        "publish",
+        "Publishing and automations",
+        """<p>Your assistant can publish a static website from a sandbox, expose a running web app on a
+temporary public link, or deploy it as a separate app. Published content is visible to anyone with the
+link, so only publish what you mean to share.</p>
+<p>Automations run a command in one of your sandboxes on a schedule (for example daily at 08:00) or
+once as a job, and keep a run history you can check later.</p>""",
+    ),
+    (
+        "plans",
+        "Plans, credit, and limits",
+        """<p>Compute is prepaid and metered every 60 seconds. When an account's credit reaches zero, running
+compute stops; there are no overage charges. Plans and credit packs are managed in the
+<a href="/dashboard/login">dashboard</a>, and plan details are on the <a href="/#pricing">pricing
+page</a>.</p>
+<p>The Free plan includes one concurrent sandbox with a one-hour run limit. Instant sandboxes, GPUs,
+persistent workspaces, and schedules are included in paid plans.</p>""",
+    ),
+    (
+        "security",
+        "Security and privacy",
+        """<ul><li>Each sandbox is isolated from the host and from other accounts.</li>
+<li>Storage and databases are scoped to your sign-in, and persistent storage is encrypted at rest.</li>
+<li>Infrastructure credentials never enter the conversation or your browser.</li>
+<li>Do not paste passwords, API keys, or payment details into the conversation or into sandboxes.</li></ul>
+<p>Read the <a href="/privacy">Privacy Policy</a>, <a href="/terms">Terms</a>, and
+<a href="/acceptable-use">Acceptable Use Policy</a>.</p>""",
+    ),
+    (
+        "troubleshooting",
+        "Troubleshooting",
+        """<ul><li><strong>The sandbox is still starting.</strong> First starts and GPU sandboxes can take a
+little longer; your assistant checks again until it is ready.</li>
+<li><strong>“The sandbox failed to start.”</strong> A custom image must be linux/amd64 and include
+<code>/bin/sh</code>; distroless and scratch images cannot run.</li>
+<li><strong>“Not included in this account.”</strong> The feature needs a paid plan; see the
+dashboard.</li>
+<li><strong>“No compute credit left.”</strong> Add credit or wait for your plan's next monthly
+credit.</li></ul>""",
+    ),
+]
+
+
+def _docs_html(support: str) -> str:
+    toc = "".join(f'<li><a href="#{anchor}">{html.escape(title)}</a></li>' for anchor, title, _ in _DOCS_SECTIONS)
+    sections = "".join(
+        f'<section id="{anchor}" class="doc-section"><h2>{html.escape(title)}</h2>{body}</section>'
+        for anchor, title, body in _DOCS_SECTIONS
+    )
+    email = html.escape(support)
+    return (
+        _page_head(
+            "Documentation — ATL Sandbox",
+            "How to connect ATL Sandbox to ChatGPT and Claude and use sandboxes, GPUs, storage, and publishing.",
+        )
+        + _site_header(bordered=True)
+        + '<main class="shell doc docs"><span class="eyebrow">Documentation</span><h1>Using ATL Sandbox</h1>'
+        '<p class="meta">Connect ATL Sandbox to ChatGPT or Claude, then ask for what you need in plain language.</p>'
+        f'<nav class="doc-toc" aria-label="On this page"><ol>{toc}</ol></nav>{sections}'
+        f'<p class="contact">Questions or problems: <a href="mailto:{email}">{email}</a> · '
+        '<a href="/support">Support</a></p></main>\n'
         + _site_footer()
     )
 
@@ -3724,6 +3858,15 @@ API keys, authentication tokens, one-time codes, or other access credentials thr
 We may block traffic, suspend workloads, preserve evidence, and terminate accounts to prevent abuse or comply with
 law. Report suspected abuse or security vulnerabilities using the contact below.
 """,
+        )
+
+    @app.custom_route("/docs", methods=["GET"], name="docs", include_in_schema=False)
+    async def docs(_: Request) -> Response:
+        support = os.getenv("GVISOR_APP_SUPPORT_EMAIL", "support@vizpageai.com")
+        return Response(
+            _docs_html(support),
+            media_type="text/html",
+            headers={**_dashboard_headers(html_response=True), "Cache-Control": "public, max-age=3600"},
         )
 
     @app.custom_route("/support", methods=["GET"], name="support", include_in_schema=False)

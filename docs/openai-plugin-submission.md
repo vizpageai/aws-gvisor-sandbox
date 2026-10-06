@@ -1,7 +1,14 @@
 # ATL Sandbox public plugin submission
 
 This is the source-of-truth packet for submitting ATL Sandbox as a public
-remote-MCP plugin. Submit it as **With MCP** using a **Universal** URL.
+remote-MCP plugin. Submit it as **With MCP** using a **Universal** URL. The
+Claude Connectors Directory packet is `docs/claude-connector-submission.md`.
+
+## Status (2026-10-06)
+
+Ready to submit from the server side. Remaining steps are account-side (see
+the final checklist): publisher verification, the domain-verification token,
+Scan Tools, and running the review cases in ChatGPT web and mobile.
 
 ## Portal values
 
@@ -10,11 +17,16 @@ remote-MCP plugin. Submit it as **With MCP** using a **Universal** URL.
 - Category: Developer tools
 - MCP server URL: `https://atl.vizpageai.com/mcp`
 - Website: `https://atl.vizpageai.com/`
+- Documentation: `https://atl.vizpageai.com/docs`
 - Support: `https://atl.vizpageai.com/support`
 - Privacy policy: `https://atl.vizpageai.com/privacy`
 - Terms: `https://atl.vizpageai.com/terms`
 - Acceptable use: `https://atl.vizpageai.com/acceptable-use`
-- Logo: `https://atl.vizpageai.com/assets/atl-sandbox-logo.svg`
+- Logo: `https://atl.vizpageai.com/assets/atl-sandbox-logo.svg` (ATL
+  logotype, ivory with a terracotta T on a near-black tile). PNG uploads:
+  `docs/assets/atl-sandbox-icon-512.png` and `docs/assets/atl-sandbox-icon-1024.png`
+- Sign-in pages: `https://auth.vizpageai.com` (Cognito custom domain with ATL
+  branding; managed in `terraform/chatgpt-auth.tf`)
 - Authentication: OAuth 2.0 authorization code flow with PKCE (`S256`)
 - OAuth client ID: `61nhpole2i44khde5l7m6sslug` (public client; no client
   secret)

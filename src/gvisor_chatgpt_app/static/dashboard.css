@@ -481,3 +481,19 @@ td strong { color: var(--ink); font-weight: 600; }
 @media (prefers-reduced-motion: reduce) {
   .enter, .chart .bar, .work-step.running .step-icon { animation: none !important; }
 }
+
+/* Documentation --------------------------------------------------------- */
+.docs { max-width: 760px; }
+.doc-toc { margin-top: 32px; padding: 18px 22px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-elev); }
+.doc-toc ol { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 24px; margin: 0; padding-left: 20px; color: var(--muted); }
+.doc-toc a { color: var(--ink-2); }
+.doc-toc a:hover { color: var(--accent-ink); }
+.doc-section { padding-top: 48px; scroll-margin-top: 80px; color: var(--ink-2); font-size: 17px; line-height: 1.75; }
+.doc-section h2 { margin-bottom: 14px; font-size: 32px; }
+.doc-section h3 { margin: 22px 0 8px; font: 600 17px/1.4 var(--sans); }
+.doc-section p + p, .doc-section p + ul, .doc-section ul + p, .doc-section ol + p { margin-top: 14px; }
+.doc-section ul, .doc-section ol { display: grid; gap: 6px; margin: 0; padding-left: 22px; }
+.doc-section strong { color: var(--ink); font-weight: 600; }
+.doc-section a, .doc .contact a { color: var(--accent-ink); text-decoration: underline; text-underline-offset: 3px; }
+.doc-section code { padding: 1px 6px; border-radius: 6px; background: var(--bg-sunken); font: 14.5px var(--mono); }
+@media (max-width: 720px) { .doc-toc ol { grid-template-columns: minmax(0, 1fr); } }
