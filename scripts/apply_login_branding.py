@@ -1,19 +1,25 @@
 """Apply the ATL website palette to the Cognito managed login (sign-in) page.
 
-Managed login branding is not managed by Terraform. Re-run after recreating
-the user pool or to change the look; reset with UseCognitoProvidedValues=True.
+Terraform applies this through terraform_data.atl_sign_in_branding in
+terraform/chatgpt-auth.tf (AWS provider 5.x has no branding resource) and
+re-runs it when this script or the logo changes. Reset to Cognito's look with
+UseCognitoProvidedValues=True.
 
 usage: python scripts/apply_login_branding.py
+Terraform runs it from terraform/chatgpt-auth.tf, passing ATL_COGNITO_USER_POOL_ID
+and ATL_COGNITO_CLIENT_ID; the defaults are the production pool and client.
 """
 
 import copy
+import os
 import re
 from pathlib import Path
 
 import boto3
 
-POOL = "us-east-1_hT4ArhIzL"
-BRANDING = "561569a8-8af7-45d6-89d0-2b2cbce3cf14"
+POOL = os.environ.get("ATL_COGNITO_USER_POOL_ID", "us-east-1_hT4ArhIzL")
+CLIENT = os.environ.get("ATL_COGNITO_CLIENT_ID", "61nhpole2i44khde5l7m6sslug")
+REGION = os.environ.get("AWS_REGION", "us-east-1")
 LOGO = Path(__file__).resolve().parents[1] / "src/gvisor_chatgpt_app/static/atl-sandbox-logo.svg"
 
 L = dict(
@@ -51,7 +57,10 @@ D = dict(
     ok_soft="1f3a2cff",
 )
 
-client = boto3.client("cognito-idp", region_name="us-east-1")
+client = boto3.client("cognito-idp", region_name=REGION)
+BRANDING = client.describe_managed_login_branding_by_client(UserPoolId=POOL, ClientId=CLIENT)["ManagedLoginBranding"][
+    "ManagedLoginBrandingId"
+]
 # Start from Cognito's complete default settings so every required key exists.
 s = copy.deepcopy(
     client.describe_managed_login_branding(
