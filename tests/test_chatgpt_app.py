@@ -2675,7 +2675,7 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         ):
             app = server.create_app()
             result = await app.call_tool(
-                "delete_sandbox_storage",
+                "delete_sandbox_keep_storage",
                 {"sandbox": "demo", "confirm_sandbox": "demo"},
             )
 

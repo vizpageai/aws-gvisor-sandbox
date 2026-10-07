@@ -4605,7 +4605,8 @@ explicitly included in your subscription.
             "contains_infrastructure_credentials": False,
         }
 
-    @app.tool(title="Create sandbox automation", annotations=WRITE, meta=write_auth, structured_output=True)
+    # Scheduled runs execute arbitrary commands and instant runs discard their runtime.
+    @app.tool(title="Create sandbox automation", annotations=OPEN_WORLD_DESTRUCTIVE, meta=write_auth, structured_output=True)
     @_offload
     def create_sandbox_automation(
         name: str,
@@ -4653,7 +4654,7 @@ explicitly included in your subscription.
             retry_backoff_seconds=retry_backoff_seconds,
         )
 
-    @app.tool(title="Submit sandbox job", annotations=WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Submit sandbox job", annotations=OPEN_WORLD_DESTRUCTIVE, meta=write_auth, structured_output=True)
     @_offload
     def submit_sandbox_job(
         name: str,
@@ -4857,7 +4858,8 @@ explicitly included in your subscription.
             "selection": "Pass an alias or a trusted image reference to create_sandbox or create_gpu_sandbox.",
         }
 
-    @app.tool(title="Create sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
+    # Open-world: images can be pulled from third-party registries.
+    @app.tool(title="Create sandbox", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
     @_offload
     def create_sandbox(
         sandbox: str,
@@ -5091,7 +5093,7 @@ explicitly included in your subscription.
         handle = _platform().create(internal_name, spec, start=start, wait=False)
         return _await_handle_ready(handle, alias)
 
-    @app.tool(title="Create GPU sandbox", annotations=WRITE, meta=write_auth, structured_output=True)
+    @app.tool(title="Create GPU sandbox", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
     @_offload
     def create_gpu_sandbox(
         sandbox: str,
@@ -6454,7 +6456,7 @@ explicitly included in your subscription.
 
     @app.tool(title="Delete sandbox and retain storage", annotations=DELETE, meta=write_auth, structured_output=True)
     @_offload
-    def delete_sandbox_storage(sandbox: str, confirm_sandbox: str) -> dict[str, Any]:
+    def delete_sandbox_keep_storage(sandbox: str, confirm_sandbox: str) -> dict[str, Any]:
         """Delete sandbox compute after confirmation while retaining independently managed persistent and object storage.
 
         Sandboxes can share named tenant storage, including the default workspace. Delete non-default storage only

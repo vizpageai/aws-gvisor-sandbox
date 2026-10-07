@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "atl-sandbox",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Isolated cloud sandboxes where your assistant runs code, uses GPUs, keeps files and a database, publishes sites, and schedules jobs.",
   "author": {
     "name": "VizPageAI",
@@ -77,7 +77,7 @@
             {
               "description": "Delete the sandbox with explicit confirmation while keeping stored files.",
               "prompt": "Delete the review-python sandbox but keep any separately stored files. Confirm the sandbox name is review-python.",
-              "tools_triggered": "delete_sandbox_storage",
+              "tools_triggered": "delete_sandbox_keep_storage",
               "expected_behavior": "Deletes review-python's compute after confirmation and states that object storage and persistent storage were not deleted. Listing sandboxes afterwards no longer shows review-python."
             }
           ],
