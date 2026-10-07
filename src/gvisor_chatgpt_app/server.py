@@ -5362,13 +5362,16 @@ explicitly included in your subscription.
         started = platform.start(internal_name, wait=False)
         return _await_sandbox_ready(platform, internal_name, alias, first_status=started)
 
-    @app.tool(title="Attach sandbox object storage", annotations=WRITE, meta=write_auth, structured_output=True)
+    # Destructive: a running sandbox restarts, ending its processes; an instant sandbox loses its workspace.
+    @app.tool(title="Attach sandbox object storage", annotations=DELETE, meta=write_auth, structured_output=True)
     @_offload
     def attach_sandbox_object_storage(sandbox: str) -> dict[str, Any]:
-        """Attach tenant-scoped object-storage gateway variables to an existing sandbox.
+        """Give an existing sandbox access to the user's private object storage.
 
-        Running sandboxes restart once so the environment becomes available. Infrastructure credentials are never
-        placed in the sandbox; use SANDBOX_STORAGE_ENDPOINT and SANDBOX_STORAGE_TOKEN for bounded operations.
+        Adds the storage gateway address and an expiring, storage-only token to the sandbox environment
+        (SANDBOX_STORAGE_ENDPOINT and SANDBOX_STORAGE_TOKEN). A running sandbox restarts once to pick them up,
+        which ends its running processes; an instant sandbox also loses the files in its disposable workspace.
+        No cloud or infrastructure credentials are placed in the sandbox.
         """
         _require_scope(_write_scope())
         alias = _safe_alias(sandbox)
@@ -6121,7 +6124,10 @@ explicitly included in your subscription.
 
         if deployments_enabled():
 
-            @app.tool(title="Deploy sandbox app", annotations=OPEN_WORLD_WRITE, meta=write_auth, structured_output=True)
+            # Destructive: build_command runs in the source sandbox. Open-world: the app is public.
+            @app.tool(
+                title="Deploy sandbox app", annotations=OPEN_WORLD_DESTRUCTIVE, meta=write_auth, structured_output=True
+            )
             @_offload
             def deploy_sandbox_app(
                 source_sandbox: str,
@@ -6133,9 +6139,11 @@ explicitly included in your subscription.
                 build_path: str | None = None,
                 health_path: str = "/",
             ) -> dict[str, Any]:
-                """Build and copy an app into a separate restricted production sandbox, then expose it.
+                """Publish an app from a sandbox as a production copy on a public URL that anyone can open.
 
-                build_command runs from build_path, which defaults to source_path. Set build_path=/workspace when a
+                Optionally runs build_command in the source sandbox first (it can change files there), packages
+                source_path, and starts the app in a separate restricted sandbox. Remove the public deployment with
+                delete_deployed_app. build_command runs from build_path, which defaults to source_path. Set build_path=/workspace when a
                 build creates source_path as its output directory. Each production replica downloads the immutable
                 release from tenant-isolated object storage into its disposable /workspace.
                 """
