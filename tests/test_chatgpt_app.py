@@ -616,7 +616,14 @@ class ChatGptAppTests(unittest.TestCase):
                     ),
                     "missing": client.post("/oauth/register", json={"client_name": "x"}),
                     "form": client.post("/oauth/register", data={"redirect_uris": callback}),
+                    "loopback": client.post(
+                        "/oauth/register", json={"redirect_uris": ["http://localhost:3118/callback"]}
+                    ),
                 }
+                claude = client.post(
+                    "/oauth/register",
+                    json={"client_name": "Claude", "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]},
+                )
 
         self.assertEqual(metadata["registration_endpoint"], "https://atl.example/oauth/register")
         self.assertEqual(ok.status_code, 201)
@@ -633,6 +640,10 @@ class ChatGptAppTests(unittest.TestCase):
                 self.assertEqual(rejected[name].status_code, 400)
                 self.assertEqual(rejected[name].json()["error"], "invalid_client_metadata")
         self.assertEqual(rejected["missing"].json()["error"], "invalid_redirect_uri")
+        # Hosted Claude apps register with their fixed callback; Claude Code's loopback ports are refused.
+        self.assertEqual(claude.status_code, 201)
+        self.assertEqual(claude.json()["client_id"], "public-client")
+        self.assertEqual(rejected["loopback"].json()["error"], "invalid_redirect_uri")
 
     def test_atl_oauth_metadata_advertises_pkce_and_login_forwards_safely(self) -> None:
         oidc_key = ec.generate_private_key(ec.SECP256R1())
@@ -2747,7 +2758,7 @@ class SandboxReadinessTests(unittest.TestCase):
         self.assertEqual(payload["starting_for_seconds"], 12)
         self.assertEqual(payload["expected_ready_seconds"], 180)
         self.assertIn("wait_for_sandbox", payload["next_action"])
-        self.assertIn("Do not end your turn", payload["next_action"])
+        self.assertIn("call wait_for_sandbox with this sandbox again", payload["next_action"].lower())
         # Placement never reaches the tenant.
         self.assertNotIn("node_name", payload)
 

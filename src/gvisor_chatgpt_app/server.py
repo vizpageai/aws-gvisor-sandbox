@@ -1126,18 +1126,22 @@ def _oauth_metadata_issuer() -> str:
     return f"{issuer}/"
 
 
-def _allowed_chatgpt_redirect(redirect_uri: str) -> bool:
+def _allowed_client_redirect(redirect_uri: str) -> bool:
+    """OAuth redirect URIs of the assistant clients ATL serves: ChatGPT and the hosted Claude apps.
+
+    Claude Code's loopback redirects are not accepted: their ports vary per
+    session and the Cognito client can only register exact callback URLs.
+    """
+
     parsed = urllib.parse.urlsplit(redirect_uri)
-    return bool(
-        parsed.scheme == "https"
-        and parsed.hostname == "chatgpt.com"
-        and (
+    if parsed.scheme != "https" or parsed.query or parsed.fragment or parsed.port is not None:
+        return False
+    if parsed.hostname == "chatgpt.com":
+        return (
             parsed.path == "/connector_platform_oauth_redirect"
             or re.fullmatch(r"/connector/oauth/[A-Za-z0-9_-]+", parsed.path) is not None
         )
-        and not parsed.query
-        and not parsed.fragment
-    )
+    return parsed.hostname == "claude.ai" and parsed.path == "/api/mcp/auth_callback"
 
 
 @functools.lru_cache(maxsize=2)
@@ -2851,9 +2855,8 @@ _STAGE_MESSAGES = {
     ),
 }
 _KEEP_WAITING = (
-    "Still starting - this is normal and is not an error. Do not end your turn or ask the user to check "
-    "back: call wait_for_sandbox with this sandbox now, and repeat until ready is true, then continue the "
-    "user's original request."
+    "The sandbox is still starting, which is normal. Call wait_for_sandbox with this sandbox again; it returns "
+    "ready=true as soon as the sandbox can run commands, and the user's original request can continue then."
 )
 
 
@@ -3094,18 +3097,15 @@ def create_app() -> FastMCP:
     app = FastMCP(
         "ATL Sandbox",
         instructions=(
-            "Use these tools when the user asks to run generated code or retain artifacts in ATL Sandbox. "
-            "Create and start tools wait briefly and usually return a ready sandbox. If ready is false, the "
-            "sandbox is still starting, which is normal and can take up to 10 minutes for GPU: keep calling "
-            "wait_for_sandbox until ready is true, then finish the user's request in the same turn. Never end "
-            "your turn or ask the user to check back just because a sandbox is starting. Always follow "
-            "next_action in tool results. "
-            "Use sandbox automation tools for cron schedules and desired-state control; never request infrastructure access. "
-            "For Codex, create a codex sandbox, use device-code login, and interact through durable terminal tools. "
-            "When the user asks to receive a generated file, use download_workspace_artifact with either its relative "
-            "workspace path or absolute /workspace path. "
-            "Never request, read, or transmit API keys or Codex auth.json credentials. "
-            "Never delete persistent storage unless explicitly requested."
+            "ATL Sandbox runs code and keeps files in isolated cloud sandboxes that belong to the signed-in "
+            "user. Create and start tools wait briefly and usually return a ready sandbox. When ready is false "
+            "the sandbox is still starting, which is normal and can take up to 10 minutes for a GPU; "
+            "wait_for_sandbox reports progress and returns ready=true once the sandbox can run commands, and "
+            "each result's next_action describes the next step. "
+            "Automation tools handle cron schedules and desired-state control. "
+            "download_workspace_artifact returns a generated file from a relative or absolute /workspace path. "
+            "Sandboxes and files are not meant for API keys or other credentials. "
+            "Persistent storage is deleted only through delete_persistent_storage with an exact confirmation."
         ),
         token_verifier=verifier,
         auth=auth,
@@ -3512,7 +3512,7 @@ def create_app() -> FastMCP:
             or not all(isinstance(uri, str) for uri in redirect_uris)
         ):
             return rejected("invalid_redirect_uri", "redirect_uris must list one to ten redirect URIs")
-        if not all(_allowed_chatgpt_redirect(uri) for uri in redirect_uris):
+        if not all(_allowed_client_redirect(uri) for uri in redirect_uris):
             return rejected("invalid_redirect_uri", "a redirect URI is not allowed for this server")
         if metadata.get("token_endpoint_auth_method", "none") != "none":
             return rejected("invalid_client_metadata", "only public clients (token_endpoint_auth_method none) are supported")
@@ -3579,7 +3579,7 @@ def create_app() -> FastMCP:
             verifier_value = values.get("code_verifier", "")
             if (
                 not values.get("code")
-                or not _allowed_chatgpt_redirect(values.get("redirect_uri", ""))
+                or not _allowed_client_redirect(values.get("redirect_uri", ""))
                 or re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier_value) is None
             ):
                 return JSONResponse({"error": "invalid_request"}, status_code=400, headers=headers)
@@ -3608,7 +3608,7 @@ def create_app() -> FastMCP:
         client_id = os.environ["GVISOR_APP_COGNITO_CLIENT_ID"]
         resource = os.environ["GVISOR_APP_RESOURCE_URL"].rstrip("/")
         redirect_uri = params.get("redirect_uri", "")
-        allowed_redirect = _allowed_chatgpt_redirect(redirect_uri)
+        allowed_redirect = _allowed_client_redirect(redirect_uri)
         scope = params.get("scope", "")
         requested_scopes = set(scope.split())
         allowed_scopes = {"openid", "email", "profile", _read_scope(), _write_scope()}
@@ -4788,9 +4788,9 @@ explicitly included in your subscription.
     def wait_for_sandbox(sandbox: str) -> dict[str, Any]:
         """Wait up to about 40 seconds for a starting sandbox to become ready.
 
-        Call this after create or start whenever ready is false, and keep calling it until ready is true.
-        Startup can take up to 10 minutes for a GPU sandbox; that is expected, not a failure. Never end
-        your turn while a sandbox is starting - follow next_action, then continue the user's request.
+        Use this after create or start returns ready=false. While the sandbox is still starting it returns
+        ready=false with a next_action, and calling it again continues waiting. A GPU sandbox can take up to
+        10 minutes to start, which is expected rather than a failure.
         """
         _require_scope(_read_scope())
         alias = _safe_alias(sandbox)
