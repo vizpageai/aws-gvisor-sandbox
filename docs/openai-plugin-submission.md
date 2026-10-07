@@ -69,7 +69,7 @@ The script checks every limit OpenAI enforces (display name and subtitle at
 most 30 characters, description at most 4,000, square icons, exactly five
 positive and three negative cases, every tool named in a case exists in the
 public tool set, no credentials in the package) and writes
-`dist/atl-sandbox-plugin-1.0.2.zip`. Bump `version` in `plugin.json` for every
+`dist/atl-sandbox-plugin-1.0.3.zip`. Bump `version` in `plugin.json` for every
 later upload.
 
 ## Step 3. Record the demo video
@@ -103,7 +103,7 @@ The review requires a publicly accessible walkthrough of the test cases.
 1. Open <https://platform.openai.com/plugins> and select
    **Upload new or existing plugin**.
 2. Choose your verified **Developer identity**.
-3. Select **Upload plugin** and choose `dist/atl-sandbox-plugin-1.0.2.zip`.
+3. Select **Upload plugin** and choose `dist/atl-sandbox-plugin-1.0.3.zip`.
 4. On the draft page, open **Metadata & Skills** and wait for the checks. If
    **Issues** appear, select **Copy issues**, fix `plugin.json`, rebuild, and use
    **Upload plugin to fix issues**.

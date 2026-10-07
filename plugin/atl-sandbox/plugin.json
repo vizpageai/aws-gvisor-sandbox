@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "atl-sandbox",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Isolated cloud sandboxes where your assistant runs code, uses GPUs, keeps files and a database, publishes sites, and schedules jobs.",
   "author": {
     "name": "VizPageAI",
@@ -97,7 +97,8 @@
           ]
         },
         "commerce": false,
-        "commerce_description": "ATL Sandbox does not sell products or process payments in ChatGPT."
+        "commerce_description": "ATL Sandbox does not sell products or process payments in ChatGPT.",
+        "demo_recording_url": "https://youtu.be/qmp-yGbZB74"
       },
       "publication": {
         "release_notes": "Initial release of ATL Sandbox for ChatGPT: create CPU and GPU sandboxes, run Python and shell commands, keep files in workspaces and private object storage, use a private PostgreSQL database, publish static websites and web apps, and schedule jobs."
