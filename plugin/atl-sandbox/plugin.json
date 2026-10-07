@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "atl-sandbox",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Isolated cloud sandboxes where your assistant runs code, uses GPUs, keeps files and a database, publishes sites, and schedules jobs.",
   "author": {
     "name": "VizPageAI",
@@ -22,7 +22,7 @@
       "interface": {
         "displayName": "ATL Sandbox",
         "shortDescription": "Run code in cloud sandboxes",
-        "longDescription": "ATL Sandbox gives ChatGPT isolated cloud computers for your account. Ask in plain language and ChatGPT creates a sandbox, runs Python, Node.js, C/C++, Rust, or shell commands, and returns the results to the conversation.\n\nWhat you can do:\n- Run code in ready-made environments (Python, Node.js, GCC, Rust, Blender) or, with the developer profile, any public Linux container image.\n- Attach NVIDIA GPUs for CUDA, model inference, and Blender Cycles rendering.\n- Keep work in encrypted persistent workspaces and private object storage, and use a PostgreSQL database that belongs to your account.\n- Publish static websites and expose web apps on public links when you choose to share them.\n- Schedule recurring jobs and one-off runs, and check their history later.\n\nWho it is for: developers, analysts, students, and creators who want their assistant to run real code and keep the results.\n\nSecurity: every sandbox runs behind its own user-space kernel and can reach only the compute, storage, and database of the signed-in account. Infrastructure credentials never enter the conversation. Actions that change or delete data are marked so ChatGPT asks before running them.\n\nLimitations: an ATL Sandbox account is required, and its plan sets limits on concurrent sandboxes, run time, storage, GPUs, and schedules. Compute stops when the account's prepaid credit runs out. Instant sandboxes discard their files when stopped. Images must be linux/amd64 and include /bin/sh. Interactive terminals and Codex sessions are not available in this app. Do not paste passwords, API keys, or payment details into sandboxes.",
+        "longDescription": "ATL Sandbox gives ChatGPT isolated cloud computers for your account. Ask in plain language and ChatGPT creates a sandbox, runs Python, Node.js, C/C++, Rust, or shell commands, and returns the results to the conversation.\n\nWhat you can do:\n- Run code in ready-made environments (Python, Node.js, GCC, Rust, Blender) or, with the developer profile, any public Linux container image.\n- Attach NVIDIA GPUs for CUDA, model inference, and Blender Cycles rendering.\n- Keep work in encrypted persistent workspaces and private object storage, and use a PostgreSQL database that belongs to your account.\n- Publish static websites and expose web apps on public links when you choose to share them.\n- Schedule recurring jobs and one-off runs, and check their history later.\n\nWho it is for: developers, analysts, students, and creators who want their assistant to run real code and keep the results.\n\nSecurity: every sandbox runs behind its own user-space kernel and can reach only the compute, storage, and database of the signed-in account. Infrastructure credentials never enter the conversation. Actions that change or delete data are marked so ChatGPT asks before running them.\n\nLimitations: an ATL Sandbox account is required. Accounts have usage limits on concurrent sandboxes, run time, storage, GPUs, and schedules, and running compute stops when an account reaches its limit. Instant sandboxes discard their files when stopped. Images must be linux/amd64 and include /bin/sh. Interactive terminals and Codex sessions are not available in this app. Do not paste passwords, API keys, or payment details into sandboxes.",
         "developerName": "VizPageAI",
         "category": "Developer Tools",
         "capabilities": [
@@ -97,7 +97,7 @@
           ]
         },
         "commerce": false,
-        "commerce_description": "ATL Sandbox does not sell products or process payments in ChatGPT. Plans and compute credit are managed on atl.vizpageai.com."
+        "commerce_description": "ATL Sandbox does not sell products or process payments in ChatGPT."
       },
       "publication": {
         "release_notes": "Initial release of ATL Sandbox for ChatGPT: create CPU and GPU sandboxes, run Python and shell commands, keep files in workspaces and private object storage, use a private PostgreSQL database, publish static websites and web apps, and schedule jobs."
