@@ -569,6 +569,71 @@ class ChatGptAppTests(unittest.TestCase):
             self.assertEqual(response.text, token)
             self.assertEqual(response.headers["cache-control"], "no-store")
 
+    def test_dynamic_client_registration_returns_the_public_client_for_allowed_redirects(self) -> None:
+        oidc_key_pem = (
+            ec.generate_private_key(ec.SECP256R1())
+            .private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+            .decode()
+        )
+        environment = {
+            "GVISOR_APP_OIDC_SIGNING_PRIVATE_KEY": oidc_key_pem,
+            "GVISOR_APP_RESOURCE_URL": "https://atl.example/mcp",
+            "GVISOR_APP_DEV_TOKEN": "secret",
+            "GVISOR_APP_OAUTH_METADATA_ISSUER": "https://atl.example",
+            "GVISOR_APP_OAUTH_ISSUER": "https://identity.example/pool",
+            "GVISOR_APP_COGNITO_DOMAIN": "https://login.example.com",
+            "GVISOR_APP_COGNITO_CLIENT_ID": "public-client",
+            "GVISOR_APP_READ_SCOPE": "https://atl.example/mcp/read",
+            "GVISOR_APP_WRITE_SCOPE": "https://atl.example/mcp/write",
+        }
+        callback = "https://chatgpt.com/connector/oauth/qzGZj6OCLH0A"
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch.object(server, "JwtTokenVerifier", return_value=MagicMock()),
+        ):
+            app = server.create_app()
+            with TestClient(app.streamable_http_app(), base_url="https://atl.example") as client:
+                metadata = client.get("/.well-known/oauth-authorization-server").json()
+                ok = client.post(
+                    "/oauth/register",
+                    json={
+                        "client_name": "ChatGPT",
+                        "redirect_uris": [callback],
+                        "grant_types": ["authorization_code", "refresh_token"],
+                        "response_types": ["code"],
+                        "token_endpoint_auth_method": "none",
+                        "scope": "openid https://atl.example/mcp/read admin",
+                    },
+                )
+                rejected = {
+                    "redirect": client.post("/oauth/register", json={"redirect_uris": ["https://attacker.example/cb"]}),
+                    "confidential": client.post(
+                        "/oauth/register",
+                        json={"redirect_uris": [callback], "token_endpoint_auth_method": "client_secret_basic"},
+                    ),
+                    "grant": client.post(
+                        "/oauth/register", json={"redirect_uris": [callback], "grant_types": ["client_credentials"]}
+                    ),
+                    "missing": client.post("/oauth/register", json={"client_name": "x"}),
+                    "form": client.post("/oauth/register", data={"redirect_uris": callback}),
+                }
+
+        self.assertEqual(metadata["registration_endpoint"], "https://atl.example/oauth/register")
+        self.assertEqual(ok.status_code, 201)
+        registration = ok.json()
+        self.assertEqual(registration["client_id"], "public-client")
+        self.assertNotIn("client_secret", registration)
+        self.assertEqual(registration["token_endpoint_auth_method"], "none")
+        self.assertEqual(registration["redirect_uris"], [callback])
+        self.assertEqual(registration["scope"], "openid https://atl.example/mcp/read")
+        self.assertEqual(ok.headers["cache-control"], "no-store")
+        self.assertEqual(rejected["redirect"].json()["error"], "invalid_redirect_uri")
+        for name in ("confidential", "grant", "form"):
+            with self.subTest(name=name):
+                self.assertEqual(rejected[name].status_code, 400)
+                self.assertEqual(rejected[name].json()["error"], "invalid_client_metadata")
+        self.assertEqual(rejected["missing"].json()["error"], "invalid_redirect_uri")
+
     def test_atl_oauth_metadata_advertises_pkce_and_login_forwards_safely(self) -> None:
         oidc_key = ec.generate_private_key(ec.SECP256R1())
         oidc_key_pem = oidc_key.private_bytes(

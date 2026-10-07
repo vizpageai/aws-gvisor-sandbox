@@ -3436,6 +3436,7 @@ def create_app() -> FastMCP:
                 "issuer": issuer,
                 "authorization_endpoint": f"{issuer}login",
                 "token_endpoint": f"{issuer}oauth/token",
+                "registration_endpoint": f"{issuer}oauth/register",
                 "userinfo_endpoint": _cognito_url("oauth2/userInfo"),
                 "revocation_endpoint": _cognito_url("oauth2/revoke"),
                 "jwks_uri": f"{issuer}oauth/jwks.json",
@@ -3463,6 +3464,69 @@ def create_app() -> FastMCP:
             {"keys": [public_jwk]},
             headers={"Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff"},
         )
+
+    @app.custom_route("/oauth/register", methods=["POST"], name="oauth-register", include_in_schema=False)
+    async def oauth_register(request: Request) -> Response:
+        """RFC 7591 dynamic client registration for the existing public client.
+
+        ChatGPT's plugin portal and Claude register themselves instead of taking
+        a pre-configured client ID. Every registration receives the one public
+        Cognito client: nothing is stored, no secret is issued, and the
+        redirect allowlist that /login and /oauth/token enforce is checked here
+        too, so registration grants no capability beyond the existing client.
+        """
+
+        headers = {"Cache-Control": "no-store", "Pragma": "no-cache", "X-Content-Type-Options": "nosniff"}
+
+        def rejected(error: str, description: str) -> JSONResponse:
+            return JSONResponse({"error": error, "error_description": description}, status_code=400, headers=headers)
+
+        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+            return rejected("invalid_client_metadata", "registration requests must be application/json")
+        body = await request.body()
+        if len(body) > 16_384:
+            return rejected("invalid_client_metadata", "registration request is too large")
+        try:
+            metadata = json.loads(body)
+        except (UnicodeDecodeError, ValueError):
+            return rejected("invalid_client_metadata", "registration request is not valid JSON")
+        if not isinstance(metadata, dict):
+            return rejected("invalid_client_metadata", "registration request must be a JSON object")
+        redirect_uris = metadata.get("redirect_uris")
+        if (
+            not isinstance(redirect_uris, list)
+            or not 1 <= len(redirect_uris) <= 10
+            or not all(isinstance(uri, str) for uri in redirect_uris)
+        ):
+            return rejected("invalid_redirect_uri", "redirect_uris must list one to ten redirect URIs")
+        if not all(_allowed_chatgpt_redirect(uri) for uri in redirect_uris):
+            return rejected("invalid_redirect_uri", "a redirect URI is not allowed for this server")
+        if metadata.get("token_endpoint_auth_method", "none") != "none":
+            return rejected("invalid_client_metadata", "only public clients (token_endpoint_auth_method none) are supported")
+        grant_types = metadata.get("grant_types", ["authorization_code"])
+        if not isinstance(grant_types, list) or not set(grant_types) <= {"authorization_code", "refresh_token"}:
+            return rejected("invalid_client_metadata", "only authorization_code and refresh_token grants are supported")
+        response_types = metadata.get("response_types", ["code"])
+        if not isinstance(response_types, list) or set(response_types) != {"code"}:
+            return rejected("invalid_client_metadata", "only the code response type is supported")
+        registration: dict[str, Any] = {
+            "client_id": os.environ["GVISOR_APP_COGNITO_CLIENT_ID"],
+            "client_id_issued_at": int(time.time()),
+            "redirect_uris": redirect_uris,
+            "token_endpoint_auth_method": "none",
+            "grant_types": sorted(set(grant_types) | {"authorization_code"}),
+            "response_types": ["code"],
+        }
+        client_name = metadata.get("client_name")
+        if isinstance(client_name, str) and client_name.strip():
+            registration["client_name"] = client_name.strip()[:200]
+        scope = metadata.get("scope")
+        if isinstance(scope, str):
+            allowed_scopes = {"openid", "email", "profile", _read_scope(), _write_scope()}
+            granted = [item for item in scope.split() if item in allowed_scopes]
+            if granted:
+                registration["scope"] = " ".join(granted)
+        return JSONResponse(registration, status_code=201, headers=headers)
 
     @app.custom_route("/oauth/token", methods=["POST"], name="oauth-token", include_in_schema=False)
     async def oauth_token(request: Request) -> Response:
