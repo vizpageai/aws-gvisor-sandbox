@@ -3478,7 +3478,20 @@ def create_app() -> FastMCP:
 
         headers = {"Cache-Control": "no-store", "Pragma": "no-cache", "X-Content-Type-Options": "nosniff"}
 
+        metadata: Any = None
+
         def rejected(error: str, description: str) -> JSONResponse:
+            # Registration metadata holds no secrets; log the fields that decide
+            # acceptance so client incompatibilities can be diagnosed.
+            summary = (
+                {
+                    key: metadata.get(key)
+                    for key in ("redirect_uris", "token_endpoint_auth_method", "grant_types", "response_types", "scope")
+                }
+                if isinstance(metadata, dict)
+                else None
+            )
+            LOGGER.warning("Rejected OAuth client registration (%s): %s", description, json.dumps(summary)[:2000])
             return JSONResponse({"error": error, "error_description": description}, status_code=400, headers=headers)
 
         if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
