@@ -5734,7 +5734,7 @@ explicitly included in your subscription.
     def save_workspace_file_to_object_storage(
         sandbox: str, workspace_path: str, artifact_key: str
     ) -> CallToolResult:
-        """Copy a bounded non-secret file to object storage and return it to ChatGPT.
+        """Copy a bounded non-secret file to object storage and return it to the conversation.
 
         workspace_path may be relative to /workspace or an absolute /workspace path. The returned temporary,
         read-only file reference avoids requiring a second download tool call. Never copy credentials or tokens.
@@ -5781,7 +5781,7 @@ explicitly included in your subscription.
         artifact_key: str = "",
         expires_seconds: int = 900,
     ) -> CallToolResult:
-        """Return a workspace file as a downloadable ChatGPT artifact in one operation.
+        """Return a workspace file as a downloadable file in one operation.
 
         Use this when the user asks to receive a generated file. workspace_path may be relative to /workspace or an
         absolute /workspace path. The file is copied to tenant-isolated object storage and exposed through a temporary,
@@ -5898,7 +5898,7 @@ explicitly included in your subscription.
         artifact_key: str,
         expires_seconds: int = 900,
     ) -> dict[str, Any]:
-        """Return one tenant-scoped object as an MCP file reference that ChatGPT can download.
+        """Return one tenant-scoped object as an MCP file reference the conversation can download.
 
         Use this after list_object_artifacts or save_workspace_file_to_object_storage when the user asks to receive
         a generated file in the conversation. The reference grants temporary read-only access to exactly one object.
@@ -6492,6 +6492,11 @@ explicitly included in your subscription.
     if os.getenv("GVISOR_APP_MCP_PUBLICATION_MODE", "true").lower() in {"1", "true", "yes"}:
         for tool_name in PUBLIC_PLUGIN_EXCLUDED_TOOLS:
             app.remove_tool(tool_name)
+
+    # Claude's directory reads the listing name from annotations.title, not the tool-level title.
+    for tool in app._tool_manager.list_tools():
+        if tool.title and tool.annotations is not None and not tool.annotations.title:
+            tool.annotations = tool.annotations.model_copy(update={"title": tool.title})
 
     _bootstrap_neutral_pool()
     _start_neutral_pool_reconciler()

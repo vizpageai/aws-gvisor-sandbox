@@ -857,6 +857,7 @@ class ChatGptAppTests(unittest.TestCase):
                 self.assertIsNotNone(annotations)
                 for hint in (annotations.readOnlyHint, annotations.destructiveHint, annotations.openWorldHint):
                     self.assertIsInstance(hint, bool)
+                self.assertEqual(annotations.title, tool.title)
                 self.assertTrue((tool.description or "").strip())
                 self.assertNotRegex(tool.description, r"(?i)\b(upgrade|purchase|buy|checkout|pricing)\b")
 

@@ -552,7 +552,7 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:ce0921065124276683dbdbc4fbee624c930ac8d6b5b91a447a7f4a8e0ba89625
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:6ee3b188297199bb99035c638770e4452f6205d823caa90eb2f66a9792488df7
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
@@ -855,7 +855,7 @@ spec:
         - name: GVISOR_APP_CHECKPOINT_RESTORE
           value: "true"
         - name: GVISOR_APP_CHECKPOINT_HELPER_IMAGE
-          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:ce0921065124276683dbdbc4fbee624c930ac8d6b5b91a447a7f4a8e0ba89625
+          value: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:6ee3b188297199bb99035c638770e4452f6205d823caa90eb2f66a9792488df7
         - name: GVISOR_APP_MAX_INSTANT_WORKSPACE_GIB
           value: "20"
         # Common disposable CPU profiles claim one-time-use, tenant-neutral
