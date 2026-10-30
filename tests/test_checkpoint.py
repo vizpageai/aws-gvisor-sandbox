@@ -16,9 +16,12 @@ from kubernetes import client
 
 from gvisor_checkpoint import helper
 from gvisor_checkpoint.controller import (
+    ACTIVE_NODE_ANNOTATION,
     CHECKPOINT_RESERVATION_TAINT,
     LATEST_PREFIX,
     RECOVERY_REQUEST_ANNOTATION,
+    SPOT_TAINT_KEY,
+    WEDGED_RUNTIME_REASON,
     CheckpointController,
     ControllerConfig,
     _parse_helper_result,
@@ -1050,12 +1053,27 @@ class CheckpointControllerTests(unittest.TestCase):
 
         # Guard still holds: no second recovery request is created.
         controller.custom.create_namespaced_custom_object.assert_not_called()
+        # The sandbox is unpinned and cold started on its workspace, not
+        # stopped: stopping left it down with no error until someone noticed.
         controller.apps.patch_namespaced_deployment.assert_called_once_with(
-            "demo", "tenant-a", {"spec": {"template": {"spec": {"nodeName": None, "affinity": None}}}}
+            "demo",
+            "tenant-a",
+            {
+                "metadata": {
+                    "annotations": {
+                        "sandbox.gvisor.dev/active-node": None,
+                        RECOVERY_REQUEST_ANNOTATION: None,
+                    }
+                },
+                "spec": {
+                    "template": {
+                        "metadata": {"annotations": {"dev.gvisor.internal.restore.host-image-path": None}},
+                        "spec": {"nodeName": None, "affinity": None},
+                    }
+                },
+            },
         )
-        controller.apps.patch_namespaced_deployment_scale.assert_called_once_with(
-            "demo", "tenant-a", {"spec": {"replicas": 0}}
-        )
+        controller.apps.patch_namespaced_deployment_scale.assert_not_called()
 
     def test_restore_rejects_node_whose_installed_runtime_differs(self) -> None:
         # A node that bootstrapped without the patched runsc still carries the
@@ -1311,6 +1329,46 @@ class CheckpointControllerTests(unittest.TestCase):
         controller._recover_missing_nodes()
 
         controller.custom.create_namespaced_custom_object.assert_not_called()
+        # It is cold started unpinned rather than stopped with no error.
+        controller.apps.patch_namespaced_deployment_scale.assert_not_called()
+        released = controller.apps.patch_namespaced_deployment.call_args.args[2]
+        self.assertIsNone(released["spec"]["template"]["spec"]["nodeName"])
+        self.assertIsNone(released["metadata"]["annotations"][RECOVERY_REQUEST_ANNOTATION])
+
+    def test_missing_node_does_not_rewind_a_sandbox_already_running_elsewhere(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.apps = MagicMock()
+        controller.core = MagicMock()
+        controller.custom = MagicMock()
+        missing = Exception("gone")
+        missing.status = 404  # type: ignore[attr-defined]
+        controller.core.read_node.side_effect = missing
+        controller.apps.list_deployment_for_all_namespaces.return_value.items = [
+            SimpleNamespace(
+                metadata=SimpleNamespace(
+                    name="demo",
+                    namespace="tenant-a",
+                    annotations={
+                        ACTIVE_NODE_ANNOTATION: "node-gone",
+                        f"{LATEST_PREFIX}s3Key": "checkpoints/demo.tar",
+                    },
+                ),
+                spec=SimpleNamespace(replicas=1, template=SimpleNamespace(spec=SimpleNamespace(node_name=None))),
+            )
+        ]
+        running = SimpleNamespace(
+            metadata=SimpleNamespace(deletion_timestamp=None),
+            spec=SimpleNamespace(node_name="node-live"),
+        )
+        controller.core.list_namespaced_pod.return_value.items = [running]
+        controller._pod_ready_for_checkpoint = MagicMock(return_value=True)
+        controller._set_active_node = MagicMock()
+
+        controller._recover_missing_nodes()
+
+        controller.custom.create_namespaced_custom_object.assert_not_called()
+        controller.apps.patch_namespaced_deployment_scale.assert_not_called()
+        controller._set_active_node.assert_called_once_with("tenant-a", "demo", "node-live")
 
     def test_cross_az_helper_excludes_source_zone(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
@@ -1577,23 +1635,16 @@ class CheckpointControllerTests(unittest.TestCase):
         """A Pod whose restore panicked took minutes to terminate; the last-resort
         path timed out waiting and left the template on the broken restore."""
 
-        controller = CheckpointController.__new__(CheckpointController)
-        controller.settings = SimpleNamespace(restore_timeout_seconds=600)
-        controller.apps = MagicMock()
-        controller.core = MagicMock()
+        controller = self._cold_restart_controller()
         stuck = SimpleNamespace(metadata=SimpleNamespace(name="sandbox-pod-stuck"))
-        controller.core.list_namespaced_pod.return_value.items = [stuck]
+        controller.core.list_namespaced_pod.side_effect = [
+            SimpleNamespace(items=[stuck]),
+            SimpleNamespace(items=[]),
+        ]
         order: list[str] = []
         controller.core.delete_namespaced_pod.side_effect = lambda *a, **k: order.append("force-delete")
         controller._wait_pod_gone = MagicMock(side_effect=lambda *a: order.append("wait-gone"))
         controller.apps.patch_namespaced_deployment.side_effect = lambda *a, **k: order.append("clear-restore")
-        controller._managed_deployment = MagicMock(
-            return_value=SimpleNamespace(spec=SimpleNamespace(template=SimpleNamespace(spec=SimpleNamespace(volumes=[1]))))
-        )
-        controller._wait_pod_ready = MagicMock(
-            return_value=SimpleNamespace(spec=SimpleNamespace(node_name="n"), metadata=SimpleNamespace(name="p"))
-        )
-        controller._finalize_pending_workspace_migration = MagicMock()
 
         result = controller._cold_restart(
             {"metadata": {"namespace": "tenant-a"}, "spec": {"sandbox": "demo"}}, "restore panicked"
@@ -1602,6 +1653,114 @@ class CheckpointControllerTests(unittest.TestCase):
         self.assertEqual(order, ["force-delete", "wait-gone", "clear-restore"])
         controller.core.delete_namespaced_pod.assert_called_once_with("sandbox-pod-stuck", "tenant-a", grace_period_seconds=0)
         self.assertEqual(result["recoveryMode"], "cold-restart")
+
+    @staticmethod
+    def _cold_restart_controller() -> CheckpointController:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(restore_timeout_seconds=600)
+        controller.apps = MagicMock()
+        controller.core = MagicMock()
+        controller.core.list_namespaced_pod.return_value.items = []
+        controller._heartbeat = MagicMock()
+        controller._wait_pod_gone = MagicMock()
+        controller._managed_deployment = MagicMock(
+            return_value=SimpleNamespace(spec=SimpleNamespace(template=SimpleNamespace(spec=SimpleNamespace(volumes=[1]))))
+        )
+        controller._wait_pod_ready = MagicMock(
+            return_value=SimpleNamespace(spec=SimpleNamespace(node_name="node-new"), metadata=SimpleNamespace(name="p"))
+        )
+        controller._finalize_pending_workspace_migration = MagicMock()
+        controller._set_active_node = MagicMock()
+        controller._quarantine_wedged_node = MagicMock()
+        return controller
+
+    def test_cold_restart_drops_the_old_node_pin(self) -> None:
+        """A cold-restarted sandbox kept active-node on its old node; when that
+        node was deleted, node-loss recovery stopped the healthy sandbox and
+        tried to restore a checkpoint older than its workspace."""
+
+        controller = self._cold_restart_controller()
+
+        controller._cold_restart({"metadata": {"namespace": "tenant-a"}, "spec": {"sandbox": "demo"}}, "EOF")
+
+        patch_body = controller.apps.patch_namespaced_deployment.call_args.args[2]
+        self.assertEqual(
+            patch_body["metadata"]["annotations"],
+            {ACTIVE_NODE_ANNOTATION: None, RECOVERY_REQUEST_ANNOTATION: None},
+        )
+        controller._set_active_node.assert_called_once_with("tenant-a", "demo", "node-new")
+
+    def test_cold_restart_retires_the_node_of_a_pod_that_will_not_terminate(self) -> None:
+        """The incident Pod stayed Terminating for 18 hours and kept the
+        ReadWriteOncePod workspace; waiting for the replacement was pointless."""
+
+        controller = self._cold_restart_controller()
+        stuck = SimpleNamespace(metadata=SimpleNamespace(name="sandbox-pod-stuck"))
+        controller.core.list_namespaced_pod.return_value.items = [stuck]
+        controller._wait_pod_gone.side_effect = TimeoutError("still there")
+
+        with patch("gvisor_checkpoint.controller.time.monotonic", side_effect=[0, 0, 61]):
+            result = controller._cold_restart(
+                {"metadata": {"namespace": "tenant-a"}, "spec": {"sandbox": "demo"}}, "EOF"
+            )
+
+        controller._quarantine_wedged_node.assert_called_once_with(stuck)
+        controller._wait_pod_ready.assert_not_called()
+        controller.apps.patch_namespaced_deployment_scale.assert_called_with(
+            "demo", "tenant-a", {"spec": {"replicas": 1}}
+        )
+        self.assertTrue(result["workspaceReleasePending"])
+
+    @staticmethod
+    def _wedged_pod(age_seconds: int) -> SimpleNamespace:
+        from datetime import datetime, timedelta, timezone
+
+        return SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="sandbox-pod",
+                namespace="tenant-a",
+                uid="pod-uid",
+                deletion_timestamp=datetime.now(timezone.utc) - timedelta(seconds=age_seconds),
+            ),
+            spec=SimpleNamespace(node_name="node-a"),
+        )
+
+    def test_pod_stuck_terminating_retires_its_node(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(wedged_pod_seconds=300)
+        controller.core = MagicMock()
+        controller.core.list_pod_for_all_namespaces.return_value.items = [self._wedged_pod(301)]
+        controller.core.read_node.return_value = SimpleNamespace(
+            metadata=SimpleNamespace(name="node-a", deletion_timestamp=None),
+            spec=SimpleNamespace(taints=[], provider_id="aws:///us-east-1a/i-0c2a5ac5119ab22a2"),
+        )
+        controller._enqueue_interrupted_node = MagicMock()
+
+        controller._retire_wedged_nodes()
+
+        controller._enqueue_interrupted_node.assert_called_once_with(
+            "i-0c2a5ac5119ab22a2", "wedged-pod-uid", WEDGED_RUNTIME_REASON
+        )
+
+    def test_recently_deleted_pod_or_already_retiring_node_is_left_alone(self) -> None:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.settings = SimpleNamespace(wedged_pod_seconds=300)
+        controller.core = MagicMock()
+        controller._enqueue_interrupted_node = MagicMock()
+
+        controller.core.list_pod_for_all_namespaces.return_value.items = [self._wedged_pod(120)]
+        controller._retire_wedged_nodes()
+        controller.core.read_node.assert_not_called()
+
+        controller.core.list_pod_for_all_namespaces.return_value.items = [self._wedged_pod(900)]
+        controller.core.read_node.return_value = SimpleNamespace(
+            metadata=SimpleNamespace(name="node-a", deletion_timestamp=None),
+            spec=SimpleNamespace(
+                taints=[SimpleNamespace(key=SPOT_TAINT_KEY)], provider_id="aws:///us-east-1a/i-0abc"
+            ),
+        )
+        controller._retire_wedged_nodes()
+        controller._enqueue_interrupted_node.assert_not_called()
 
     def test_spot_recovery_capacity_type_is_configurable(self) -> None:
         from gvisor_checkpoint.controller import _spot_recovery_capacity_type
@@ -1951,6 +2110,7 @@ class CheckpointControllerTests(unittest.TestCase):
         controller._recover_missing_nodes = MagicMock()
         controller._track_active_nodes = MagicMock()
         controller._retire_interrupted_nodes = MagicMock()
+        controller._retire_wedged_nodes = MagicMock()
         controller._gc_checkpoint_requests = MagicMock()
         controller._set_status = MagicMock()
         controller._checkpoint_metadata_for_request = MagicMock(return_value=None)
@@ -2116,6 +2276,23 @@ class CheckpointControllerTests(unittest.TestCase):
         controller._managed_deployment = MagicMock(side_effect=PermissionError("not managed"))
 
         self.assertFalse(controller._durable_checkpoint_available("tenant-a", "demo"))
+
+    def test_failed_node_loss_restore_cold_restarts_instead_of_stopping(self) -> None:
+        """The incident checkpoint referenced a git temp pack the workspace no
+        longer had, so its restore could never succeed; the sandbox stayed down."""
+
+        controller = self._failing_controller(
+            {"sandbox": "demo", "operation": "restore", "reason": "source-node-lost"}
+        )
+        controller._restore = MagicMock(
+            side_effect=RuntimeError('failed to walk "mathlib/.git/objects/pack/tmp_pack_0UUxox"')
+        )
+        controller.reconcile_once()
+
+        controller._cold_restart.assert_called_once()
+        phase, message = controller._set_status.call_args.args[1:3]
+        self.assertEqual(phase, "Completed")
+        self.assertIn("restarted safely", message)
 
     def test_failed_restore_is_not_treated_as_a_frozen_checkpoint(self) -> None:
         controller = self._failing_controller({"sandbox": "demo", "operation": "restore"})

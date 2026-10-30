@@ -261,6 +261,20 @@ terminates the backing instance. This prevents stale taints from consuming all
 otherwise-warm capacity and forcing every later sandbox through a cold node
 launch. `CHECKPOINT_SPOT_RETIRE_GRACE_SECONDS` provides a short handoff window.
 
+The same path retires a node whose runtime has wedged. When a sandbox Pod
+stays Terminating for `CHECKPOINT_WEDGED_POD_SECONDS` (default 300) past its
+grace period - a runsc sandbox that crashed mid-checkpoint once held its
+ReadWriteOncePod workspace this way for 18 hours - the controller taints the
+node with the interruption taint, checkpoints the other sandboxes off it, and
+deletes the Node, so the replacement Pod gets its volume within the NodePool's
+`terminationGracePeriod`.
+
+Automatic recovery never leaves a sandbox stopped. A cold restart drops the
+old node pin so node-loss recovery cannot rewind the new Pod, and a
+`source-node-lost` restore that fails (for example because the workspace
+changed after the checkpoint and an open file is gone) falls back to a cold
+start on the current workspace. Running processes are lost; files are kept.
+
 For latency-sensitive CPU creation, `gvisor_warm_pool_replicas` maintains a
 low-priority cache workload with immutable sandbox images already present. The
 warm pod can be preempted by normal sandboxes, and CPU sandbox scheduling only

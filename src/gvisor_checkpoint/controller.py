@@ -61,6 +61,9 @@ TERMINAL_PHASES = {"Completed", "Failed"}
 SPOT_INTERRUPTION_REASON = "EC2 Spot Instance Interruption Warning"
 SPOT_REBALANCE_REASON = "EC2 Instance Rebalance Recommendation"
 SPOT_REASONS = {SPOT_INTERRUPTION_REASON, SPOT_REBALANCE_REASON}
+# Not an EC2 signal: the controller raises it itself when a node's runtime can
+# no longer tear a sandbox down, and retires the node through the same path.
+WEDGED_RUNTIME_REASON = "Sandbox runtime unresponsive"
 LOGGER = logging.getLogger("gvisor-checkpoint-controller")
 HEARTBEAT_PATH = "/tmp/gvisor-checkpoint-controller.heartbeat"
 PROCESS_SUPERVISOR_ANNOTATION = "sandbox.platform/process-supervisor"
@@ -179,6 +182,9 @@ class ControllerConfig:
     same_az_gpu_timeout_seconds: int = 600
     helper_progress_grace_seconds: int = 900
     spot_retire_grace_seconds: int = 30
+    # How long a sandbox Pod may stay Terminating past its grace period before
+    # its node is treated as wedged and retired.
+    wedged_pod_seconds: int = 300
     request_retention_seconds: int = 86400
     runtime_migrations: tuple[tuple[str, str], ...] = ()
 
@@ -244,6 +250,7 @@ class ControllerConfig:
             spot_retire_grace_seconds=int(
                 os.getenv("CHECKPOINT_SPOT_RETIRE_GRACE_SECONDS", "30")
             ),
+            wedged_pod_seconds=int(os.getenv("CHECKPOINT_WEDGED_POD_SECONDS", "300")),
             request_retention_seconds=int(os.getenv("CHECKPOINT_REQUEST_RETENTION_SECONDS", "86400")),
             runtime_migrations=migrations,
         )
@@ -502,6 +509,23 @@ class CheckpointController:
                         continue
                     except Exception as restart_exc:
                         exc = RuntimeError(f"checkpoint failed: {exc}; cold restart failed: {restart_exc}")
+                elif reason == "source-node-lost":
+                    # Nobody asked for this restore, so failing it must not
+                    # leave the sandbox stopped. The newest process checkpoint
+                    # is older than the workspace, which kept changing after it
+                    # was taken; runsc refuses one whose open files are gone (a
+                    # git temp pack, in the incident that stopped a sandbox for
+                    # 18 hours). Start it fresh on the current workspace.
+                    try:
+                        result = self._cold_restart(request, str(exc))
+                        self._set_status(request, "Completed", "Restore failed; sandbox restarted safely", result)
+                        LOGGER.warning(
+                            "node-loss restore failed; cold restart completed",
+                            extra={"namespace": request["metadata"]["namespace"], "sandbox": request["spec"]["sandbox"]},
+                        )
+                        continue
+                    except Exception as restart_exc:
+                        exc = RuntimeError(f"restore failed: {exc}; cold restart failed: {restart_exc}")
                 elif request.get("spec", {}).get("operation") == "checkpoint":
                     # An interrupted checkpoint can leave the sandbox's
                     # container paused, and nothing resumes it: the Pod still
@@ -523,6 +547,7 @@ class CheckpointController:
         self._schedule_periodic_checkpoints()
         self._recover_missing_nodes()
         self._track_active_nodes()
+        self._retire_wedged_nodes()
         self._retire_interrupted_nodes()
         self._gc_checkpoint_requests()
 
@@ -719,6 +744,64 @@ class CheckpointController:
                 },
             )
             self.core.delete_node(node.metadata.name)
+
+    def _retire_wedged_nodes(self) -> None:
+        """Retire nodes whose runtime can no longer tear a sandbox down.
+
+        A runsc sandbox that crashed mid-checkpoint left its Pod Terminating for
+        18 hours: the kubelet's StopPodSandbox kept timing out, the Pod kept its
+        ReadWriteOncePod workspace volume, and the replacement Pod waited in
+        ContainerCreating behind it. Nothing on the node recovers from that, so
+        hand the node to the Spot-interruption lifecycle: the taint keeps new
+        work off, the other sandboxes there are checkpointed away, and
+        ``_retire_interrupted_nodes`` deletes the Node, whose Karpenter
+        finalizer terminates the instance within the NodePool's
+        terminationGracePeriod and so releases the volume.
+        """
+
+        now = datetime.now(timezone.utc)
+        pods = self.core.list_pod_for_all_namespaces(
+            label_selector=f"{MANAGED_LABEL}=true,{KIND_LABEL}=sandbox"
+        ).items
+        for pod in pods:
+            deleted_at = pod.metadata.deletion_timestamp
+            if deleted_at is None or not pod.spec.node_name:
+                continue
+            # The deletion timestamp already includes the grace period.
+            if (now - deleted_at).total_seconds() < self.settings.wedged_pod_seconds:
+                continue
+            try:
+                self._quarantine_wedged_node(pod)
+            except Exception:
+                LOGGER.exception(
+                    "could not retire the node of a stuck sandbox pod",
+                    extra={"node": pod.spec.node_name, "pod": pod.metadata.name},
+                )
+
+    def _quarantine_wedged_node(self, pod: Any) -> None:
+        try:
+            node = self.core.read_node(pod.spec.node_name)
+        except Exception as exc:
+            if getattr(exc, "status", None) == 404:
+                # Pod garbage collection removes Pods of a deleted node.
+                return
+            raise
+        if node.metadata.deletion_timestamp is not None or any(
+            taint.key == SPOT_TAINT_KEY for taint in node.spec.taints or []
+        ):
+            return
+        instance_id = (node.spec.provider_id or "").rsplit("/", 1)[-1]
+        if not re.fullmatch(r"i-[0-9a-f]+", instance_id):
+            LOGGER.error(
+                "sandbox pod is stuck terminating on a node with no EC2 instance id",
+                extra={"node": node.metadata.name, "pod": pod.metadata.name},
+            )
+            return
+        LOGGER.error(
+            "sandbox pod is stuck terminating; retiring its node",
+            extra={"node": node.metadata.name, "namespace": pod.metadata.namespace, "pod": pod.metadata.name},
+        )
+        self._enqueue_interrupted_node(instance_id, f"wedged-{pod.metadata.uid}", WEDGED_RUNTIME_REASON)
 
     def _drain_karpenter_disruptions(self) -> None:
         """Proactively migrate sandboxes off nodes Karpenter is voluntarily
@@ -2686,29 +2769,57 @@ class CheckpointController:
             except Exception as delete_error:
                 if getattr(delete_error, "status", None) != 404:
                     raise
-        self._wait_pod_gone(namespace, sandbox)
+        with suppress(TimeoutError):
+            self._wait_pod_gone(namespace, sandbox)
+        # Containers reporting terminated is not enough: a runtime that cannot
+        # tear the sandbox down keeps the Pod, and its ReadWriteOncePod
+        # workspace, indefinitely, so the replacement can never start.
+        wedged = self._lingering_pods(namespace, sandbox, timeout=60)
+        # Drop the node pin too. Left pointing at the old node, it made
+        # _recover_missing_nodes stop this freshly started sandbox as soon as
+        # that node went away and rewind it to a checkpoint older than its disk.
         self.apps.patch_namespaced_deployment(
             sandbox,
             namespace,
             {
+                "metadata": {"annotations": {ACTIVE_NODE_ANNOTATION: None, RECOVERY_REQUEST_ANNOTATION: None}},
                 "spec": {
                     "template": {
                         "metadata": {"annotations": {RESTORE_ANNOTATION: None}},
                         "spec": {"nodeName": None, "affinity": None},
                     }
-                }
+                },
             },
         )
         self.apps.patch_namespaced_deployment_scale(sandbox, namespace, {"spec": {"replicas": 1}})
-        pod = self._wait_pod_ready(namespace, sandbox, self.settings.restore_timeout_seconds)
-        self._finalize_pending_workspace_migration(self._managed_deployment(namespace, sandbox))
-        return {
+        result = {
             "recoveryMode": "cold-restart",
             "checkpointError": checkpoint_error[:1024],
-            "nodeName": pod.spec.node_name,
-            "podName": pod.metadata.name,
             "persistentStoragePreserved": bool(deployment.spec.template.spec.volumes),
         }
+        if wedged:
+            # Waiting would only hold the controller until the restore timeout.
+            # Retire the node now; the replacement starts once it is gone.
+            for leftover in wedged:
+                self._quarantine_wedged_node(leftover)
+            return {**result, "workspaceReleasePending": True}
+        pod = self._wait_pod_ready(namespace, sandbox, self.settings.restore_timeout_seconds)
+        self._finalize_pending_workspace_migration(self._managed_deployment(namespace, sandbox))
+        self._set_active_node(namespace, sandbox, pod.spec.node_name)
+        return {**result, "nodeName": pod.spec.node_name, "podName": pod.metadata.name}
+
+    def _lingering_pods(self, namespace: str, sandbox: str, timeout: int) -> list[Any]:
+        """Return the sandbox Pods that still exist after ``timeout`` seconds."""
+
+        deadline = time.monotonic() + timeout
+        while True:
+            self._heartbeat()
+            pods = self.core.list_namespaced_pod(
+                namespace, label_selector=f"sandbox.platform/name={sandbox},sandbox.platform/kind=sandbox"
+            ).items
+            if not pods or time.monotonic() >= deadline:
+                return list(pods)
+            time.sleep(2)
 
     def _delete_previous_checkpoint(
         self,
@@ -2868,22 +2979,53 @@ class CheckpointController:
             self.core.delete_namespaced_pod(name, self.settings.helper_namespace, grace_period_seconds=0)
 
     def _release_lost_node_pin(self, deployment: Any) -> None:
-        """Stop a sandbox still pinned to a node that no longer exists."""
+        """Cold start a sandbox whose automatic recovery already failed.
+
+        Stopping it instead left the sandbox down, with no error, until someone
+        noticed. A cold start on the current workspace is one unpinned Pod, so
+        it cannot loop: the cleared node annotation keeps _recover_missing_nodes
+        away until _track_active_nodes records where the new Pod runs.
+        """
 
         self.apps.patch_namespaced_deployment(
             deployment.metadata.name,
             deployment.metadata.namespace,
-            {"spec": {"template": {"spec": {"nodeName": None, "affinity": None}}}},
-        )
-        self.apps.patch_namespaced_deployment_scale(
-            deployment.metadata.name,
-            deployment.metadata.namespace,
-            {"spec": {"replicas": 0}},
+            {
+                "metadata": {"annotations": {ACTIVE_NODE_ANNOTATION: None, RECOVERY_REQUEST_ANNOTATION: None}},
+                "spec": {
+                    "template": {
+                        "metadata": {"annotations": {RESTORE_ANNOTATION: None}},
+                        "spec": {"nodeName": None, "affinity": None},
+                    }
+                },
+            },
         )
         LOGGER.warning(
-            "released sandbox pinned to a deleted node; awaiting explicit retry",
+            "automatic recovery failed for a sandbox on a deleted node; cold starting it",
             extra={"namespace": deployment.metadata.namespace, "sandbox": deployment.metadata.name},
         )
+
+    def _running_elsewhere(self, deployment: Any, lost_node: str) -> bool:
+        """True, after recording it, when the sandbox already runs on a live node.
+
+        A Ready Pod is newer than any checkpoint, so restoring would rewind it.
+        """
+
+        namespace = deployment.metadata.namespace
+        sandbox = deployment.metadata.name
+        pods = self.core.list_namespaced_pod(
+            namespace, label_selector=f"sandbox.platform/name={sandbox},sandbox.platform/kind=sandbox"
+        ).items
+        for pod in pods:
+            if (
+                pod.metadata.deletion_timestamp is None
+                and pod.spec.node_name
+                and pod.spec.node_name != lost_node
+                and self._pod_ready_for_checkpoint(pod)
+            ):
+                self._set_active_node(namespace, sandbox, pod.spec.node_name)
+                return True
+        return False
 
     def _recover_missing_nodes(self) -> None:
         deployments = self.apps.list_deployment_for_all_namespaces(label_selector=f"{MANAGED_LABEL}=true,{KIND_LABEL}=sandbox").items
@@ -2907,6 +3049,8 @@ class CheckpointController:
                     # release it here; otherwise the ReplicaSet recreates a pod
                     # against a deleted node forever and never schedules.
                     self._release_lost_node_pin(deployment)
+                    continue
+                if self._running_elsewhere(deployment, node):
                     continue
                 recovery_token = hashlib.sha256(
                     f"{node}:{annotations[f'{LATEST_PREFIX}s3Key']}".encode()
