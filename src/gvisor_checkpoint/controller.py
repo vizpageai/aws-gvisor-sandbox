@@ -64,6 +64,13 @@ SPOT_REASONS = {SPOT_INTERRUPTION_REASON, SPOT_REBALANCE_REASON}
 # Not an EC2 signal: the controller raises it itself when a node's runtime can
 # no longer tear a sandbox down, and retires the node through the same path.
 WEDGED_RUNTIME_REASON = "Sandbox runtime unresponsive"
+# Kubernetes non-graceful node shutdown: on a node with this taint, Pods are
+# force-deleted and volumes detached at once instead of after the six-minute
+# force-detach timeout. Only safe once the machine is known to be gone.
+OUT_OF_SERVICE_TAINT = "node.kubernetes.io/out-of-service"
+# A stopped instance keeps its EBS attachments and may come back, so only
+# states that end the instance count as lost.
+LOST_INSTANCE_STATES = frozenset({"shutting-down", "terminated"})
 LOGGER = logging.getLogger("gvisor-checkpoint-controller")
 HEARTBEAT_PATH = "/tmp/gvisor-checkpoint-controller.heartbeat"
 PROCESS_SUPERVISOR_ANNOTATION = "sandbox.platform/process-supervisor"
@@ -439,6 +446,7 @@ class CheckpointController:
             LOGGER.warning("could not reconcile sandbox disruption guards", exc_info=True)
         self._drain_interruption_events()
         self._drain_karpenter_disruptions()
+        self._fence_lost_nodes()
         requests = self.custom.list_cluster_custom_object(GROUP, VERSION, PLURAL).get("items", [])
         for request in requests:
             phase = request.get("status", {}).get("phase", "Pending")
@@ -1140,6 +1148,13 @@ class CheckpointController:
                 request, "sandbox pod is not Running and Ready"
             )
         source_node = self.core.read_node(pod.spec.node_name)
+        if self._node_lost(pod.spec.node_name):
+            # Karpenter reports a terminated instance before the Node goes
+            # NotReady. Exec to its kubelet would only fail after the stop-intent
+            # wait; fail now so recovery starts from the newest checkpoint.
+            raise RuntimeError(
+                f"source node {pod.spec.node_name} was terminated; its live state cannot be saved"
+            )
         node_labels = source_node.metadata.labels or {}
         stop_after = request["spec"].get("stopAfterCheckpoint", True)
         gpu = self._pod_uses_gpu(pod)
@@ -2812,13 +2827,17 @@ class CheckpointController:
         """Return the sandbox Pods that still exist after ``timeout`` seconds."""
 
         deadline = time.monotonic() + timeout
+        verdicts: dict[str, bool] = {}
         while True:
             self._heartbeat()
             pods = self.core.list_namespaced_pod(
                 namespace, label_selector=f"sandbox.platform/name={sandbox},sandbox.platform/kind=sandbox"
             ).items
+            # A Pod on a terminated machine is not a wedged runtime: fencing
+            # releases it, and there is no node left to retire.
+            pods = self._drop_pods_on_lost_nodes(list(pods), verdicts)
             if not pods or time.monotonic() >= deadline:
-                return list(pods)
+                return pods
             time.sleep(2)
 
     def _delete_previous_checkpoint(
@@ -2883,13 +2902,120 @@ class CheckpointController:
         # so returning early loses kubelet admission (``OutOfmemory``) with no
         # scheduler retry. Wait for the capacity itself to come back.
         deadline = time.monotonic() + timeout
+        verdicts: dict[str, bool] = {}
         while time.monotonic() < deadline:
             self._heartbeat()
             pods = self.core.list_namespaced_pod(namespace, label_selector=f"sandbox.platform/name={sandbox}").items
-            if not [pod for pod in pods if not self._pod_capacity_released(pod)]:
+            pending = [pod for pod in pods if not self._pod_capacity_released(pod)]
+            # A Pod on a terminated machine never reports stopped: no kubelet is
+            # left to say so. Waiting it out sent a node-loss recovery to a cold
+            # restart although a restorable checkpoint existed.
+            if not self._drop_pods_on_lost_nodes(pending, verdicts):
                 return
             time.sleep(1)
         raise TimeoutError("sandbox pod did not stop before checkpoint upload")
+
+    def _node_lost(self, node_name: str) -> bool:
+        """True only when the node's machine is confirmed gone.
+
+        NotReady alone is not enough: a partitioned node may still be running
+        the sandbox against its workspace, and fencing it would let two runtimes
+        share one volume. EC2 is the authority on whether the instance exists.
+        Any doubt, including an error asking, counts as not lost.
+        """
+
+        try:
+            try:
+                node = self.core.read_node(node_name)
+            except Exception as exc:
+                if getattr(exc, "status", None) == 404:
+                    return True
+                raise
+            instance_id = (node.spec.provider_id or "").rsplit("/", 1)[-1]
+            if not re.fullmatch(r"i-[0-9a-f]+", instance_id):
+                return False
+            try:
+                reservations = self.ec2.describe_instances(InstanceIds=[instance_id])["Reservations"]
+            except Exception as exc:
+                if getattr(exc, "response", {}).get("Error", {}).get("Code") == "InvalidInstanceID.NotFound":
+                    return True
+                raise
+            states = [item["State"]["Name"] for group in reservations for item in group["Instances"]]
+            return bool(states) and all(state in LOST_INSTANCE_STATES for state in states)
+        except Exception:
+            LOGGER.warning("could not confirm whether a node is lost", exc_info=True, extra={"node": node_name})
+            return False
+
+    def _fence_lost_node(self, node_name: str) -> None:
+        """Mark a node whose machine is gone out of service.
+
+        Without it the attach/detach controller keeps the workspace volume on
+        the dead node for its six-minute force-detach timeout, so the
+        replacement Pod waits in ContainerCreating even after recovery has
+        found it a new node.
+        """
+
+        try:
+            node = self.core.read_node(node_name)
+        except Exception as exc:
+            if getattr(exc, "status", None) == 404:
+                return
+            raise
+        taints = [self.api_client.sanitize_for_serialization(item) for item in (node.spec.taints or [])]
+        if any(item.get("key") == OUT_OF_SERVICE_TAINT for item in taints):
+            return
+        taints.append({"key": OUT_OF_SERVICE_TAINT, "value": "nodeshutdown", "effect": "NoExecute"})
+        self.core.patch_node(node_name, {"spec": {"taints": taints}})
+        LOGGER.warning("fenced a terminated node out of service", extra={"node": node_name})
+
+    def _drop_pods_on_lost_nodes(self, pods: list[Any], verdicts: dict[str, bool]) -> list[Any]:
+        """Fence and force-delete Pods whose machine is gone; return the others."""
+
+        remaining = []
+        for pod in pods:
+            node_name = getattr(getattr(pod, "spec", None), "node_name", None)
+            if node_name and node_name not in verdicts:
+                verdicts[node_name] = self._node_lost(node_name)
+                if verdicts[node_name]:
+                    try:
+                        self._fence_lost_node(node_name)
+                    except Exception:
+                        LOGGER.warning("could not fence a lost node", exc_info=True, extra={"node": node_name})
+            if node_name and verdicts[node_name]:
+                with suppress(Exception):
+                    self.core.delete_namespaced_pod(
+                        pod.metadata.name, pod.metadata.namespace, grace_period_seconds=0
+                    )
+                continue
+            remaining.append(pod)
+        return remaining
+
+    def _fence_lost_nodes(self) -> None:
+        """Fence Karpenter nodes that went NotReady because their instance ended.
+
+        Covers node loss with no request in flight, so the volume is free by the
+        time node-loss recovery restores the sandbox elsewhere. EC2 is asked
+        only about NotReady nodes.
+        """
+
+        try:
+            nodes = self.core.list_node().items
+        except Exception:
+            LOGGER.warning("could not list nodes to fence lost ones", exc_info=True)
+            return
+        for node in nodes:
+            if not (node.metadata.labels or {}).get("karpenter.sh/nodepool"):
+                continue
+            if any(taint.key == OUT_OF_SERVICE_TAINT for taint in node.spec.taints or []):
+                continue
+            ready = next((item for item in (node.status.conditions or []) if item.type == "Ready"), None)
+            if ready is None or ready.status == "True":
+                continue
+            if self._node_lost(node.metadata.name):
+                try:
+                    self._fence_lost_node(node.metadata.name)
+                except Exception:
+                    LOGGER.warning("could not fence a lost node", exc_info=True, extra={"node": node.metadata.name})
 
     def _snapshot_workspace(
         self,

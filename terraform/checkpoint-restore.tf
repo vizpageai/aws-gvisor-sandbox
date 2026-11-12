@@ -250,6 +250,14 @@ data "aws_iam_policy_document" "checkpoint_controller" {
     ]
     resources = ["*"]
   }
+  statement {
+    # Confirms a NotReady node's instance has ended before fencing it with
+    # node.kubernetes.io/out-of-service; read-only, no resource-level scoping.
+    sid       = "ConfirmLostNodes"
+    effect    = "Allow"
+    actions   = ["ec2:DescribeInstances"]
+    resources = ["*"]
+  }
 }
 
 resource "aws_iam_role_policy" "checkpoint_controller" {

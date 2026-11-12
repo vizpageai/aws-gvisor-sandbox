@@ -19,6 +19,7 @@ from gvisor_checkpoint.controller import (
     ACTIVE_NODE_ANNOTATION,
     CHECKPOINT_RESERVATION_TAINT,
     LATEST_PREFIX,
+    OUT_OF_SERVICE_TAINT,
     RECOVERY_REQUEST_ANNOTATION,
     SPOT_TAINT_KEY,
     WEDGED_RUNTIME_REASON,
@@ -1742,6 +1743,116 @@ class CheckpointControllerTests(unittest.TestCase):
             "i-0c2a5ac5119ab22a2", "wedged-pod-uid", WEDGED_RUNTIME_REASON
         )
 
+    @staticmethod
+    def _lost_node_controller(state: str | None, *, error_code: str | None = None) -> CheckpointController:
+        controller = CheckpointController.__new__(CheckpointController)
+        controller.core = MagicMock()
+        controller.api_client = client.ApiClient()
+        controller.ec2 = MagicMock()
+        controller.core.read_node.return_value = SimpleNamespace(
+            metadata=SimpleNamespace(name="node-a"),
+            spec=SimpleNamespace(provider_id="aws:///us-east-1b/i-0abc123", taints=None),
+        )
+        if error_code:
+            error = Exception(error_code)
+            error.response = {"Error": {"Code": error_code}}  # type: ignore[attr-defined]
+            controller.ec2.describe_instances.side_effect = error
+        else:
+            controller.ec2.describe_instances.return_value = {
+                "Reservations": [{"Instances": [{"State": {"Name": state}}]}]
+            }
+        return controller
+
+    def test_only_an_ended_instance_counts_as_a_lost_node(self) -> None:
+        """A NotReady node can be partitioned with its sandbox still writing;
+        fencing it would let two runtimes share one ReadWriteOncePod volume."""
+
+        for state, expected in (
+            ("terminated", True),
+            ("shutting-down", True),
+            ("running", False),
+            ("stopped", False),
+            ("pending", False),
+        ):
+            with self.subTest(state):
+                self.assertIs(self._lost_node_controller(state)._node_lost("node-a"), expected)
+        self.assertTrue(
+            self._lost_node_controller(None, error_code="InvalidInstanceID.NotFound")._node_lost("node-a")
+        )
+        # Any doubt keeps the node: a permissions error must not fence it.
+        self.assertFalse(
+            self._lost_node_controller(None, error_code="UnauthorizedOperation")._node_lost("node-a")
+        )
+        missing = self._lost_node_controller("running")
+        gone = Exception("gone")
+        gone.status = 404  # type: ignore[attr-defined]
+        missing.core.read_node.side_effect = gone
+        self.assertTrue(missing._node_lost("node-a"))
+
+    def test_fencing_adds_the_out_of_service_taint_once(self) -> None:
+        controller = self._lost_node_controller("terminated")
+        controller.core.read_node.return_value.spec.taints = [
+            client.V1Taint(key="karpenter.sh/disrupted", effect="NoSchedule")
+        ]
+
+        controller._fence_lost_node("node-a")
+
+        taints = controller.core.patch_node.call_args.args[1]["spec"]["taints"]
+        self.assertEqual(taints[0]["key"], "karpenter.sh/disrupted")
+        self.assertEqual(taints[-1], {"key": OUT_OF_SERVICE_TAINT, "value": "nodeshutdown", "effect": "NoExecute"})
+
+        controller.core.patch_node.reset_mock()
+        controller.core.read_node.return_value.spec.taints = [
+            client.V1Taint(key=OUT_OF_SERVICE_TAINT, value="nodeshutdown", effect="NoExecute")
+        ]
+        controller._fence_lost_node("node-a")
+        controller.core.patch_node.assert_not_called()
+
+    def test_stopping_a_sandbox_on_a_terminated_node_does_not_wait_it_out(self) -> None:
+        """The pod's kubelet died with the instance, so waiting for it to report
+        stopped timed out and sent recovery to a cold restart."""
+
+        controller = self._lost_node_controller("terminated")
+        controller._heartbeat = MagicMock()
+        stuck = SimpleNamespace(
+            metadata=SimpleNamespace(name="sandbox-pod", namespace="tenant-a", deletion_timestamp="x"),
+            spec=SimpleNamespace(node_name="node-a"),
+            status=SimpleNamespace(phase="Running", container_statuses=None, init_container_statuses=None),
+        )
+        controller.core.list_namespaced_pod.return_value.items = [stuck]
+
+        controller._wait_pod_gone("tenant-a", "demo", timeout=5)
+
+        controller.core.patch_node.assert_called_once()
+        controller.core.delete_namespaced_pod.assert_called_once_with(
+            "sandbox-pod", "tenant-a", grace_period_seconds=0
+        )
+        controller.ec2.describe_instances.assert_called_once()
+
+    def test_periodic_fencing_asks_ec2_only_about_not_ready_karpenter_nodes(self) -> None:
+        controller = self._lost_node_controller("terminated")
+
+        def node(name: str, ready: str, karpenter: bool = True) -> SimpleNamespace:
+            return SimpleNamespace(
+                metadata=SimpleNamespace(
+                    name=name, labels={"karpenter.sh/nodepool": "gvisor-cpu"} if karpenter else {}
+                ),
+                spec=SimpleNamespace(taints=None),
+                status=SimpleNamespace(conditions=[SimpleNamespace(type="Ready", status=ready)]),
+            )
+
+        controller.core.list_node.return_value.items = [
+            node("healthy", "True"),
+            node("fargate", "Unknown", karpenter=False),
+            node("node-a", "Unknown"),
+        ]
+
+        controller._fence_lost_nodes()
+
+        controller.ec2.describe_instances.assert_called_once()
+        controller.core.patch_node.assert_called_once()
+        self.assertEqual(controller.core.patch_node.call_args.args[0], "node-a")
+
     def test_recently_deleted_pod_or_already_retiring_node_is_left_alone(self) -> None:
         controller = CheckpointController.__new__(CheckpointController)
         controller.settings = SimpleNamespace(wedged_pod_seconds=300)
@@ -2111,6 +2222,7 @@ class CheckpointControllerTests(unittest.TestCase):
         controller._track_active_nodes = MagicMock()
         controller._retire_interrupted_nodes = MagicMock()
         controller._retire_wedged_nodes = MagicMock()
+        controller._fence_lost_nodes = MagicMock()
         controller._gc_checkpoint_requests = MagicMock()
         controller._set_status = MagicMock()
         controller._checkpoint_metadata_for_request = MagicMock(return_value=None)
