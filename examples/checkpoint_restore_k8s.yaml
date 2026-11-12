@@ -141,7 +141,7 @@ spec:
       serviceAccountName: gvisor-checkpoint-controller
       containers:
       - name: controller
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:42acfea57ae9bc5ad2953d09c460eafb03afcb5bd1b95b2020f11803cbbd43b9
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:88e32b331a358901dc9ef5d64953dab8df6bf8b9744b0102edd3917e16216bee
         command: [gvisor-checkpoint-controller]
         env:
         - name: CHECKPOINT_S3_BUCKET
