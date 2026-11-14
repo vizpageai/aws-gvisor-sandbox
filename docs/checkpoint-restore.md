@@ -199,6 +199,55 @@ copies do not move a running Karpenter node or EKS cluster; regional recovery
 requires a separately provisioned compatible cluster and restoring a PVC from
 the copied snapshot before process restore.
 
+### End-to-end recovery check
+
+`scripts/verify_recovery.py` runs the recovery paths against the live cluster.
+It drives the real MCP tools inside the app Pod as one tenant (pass that
+tenant's OAuth `--subject` and `--issuer`). Billing is off for these calls, so
+the run needs no compute credit and is not metered. The script creates a
+durable sandbox on its own 2 GiB storage and starts a ticker in it. The ticker
+appends `pid seq time` to `/workspace/tick.log` twice a second. After each
+scenario the script checks:
+
+- the same PID is still writing;
+- how long the ticker was frozen;
+- that the sandbox moved to another node, except for stop-start.
+
+| Scenario | Fault | Pass condition |
+|---|---|---|
+| `stop-start` | `stop_sandbox`, then `start_sandbox` | same PID, counter continues |
+| `migrate` | source node cordoned, then a `spot-karpenter-disrupted` stop+resume request | new node, same PID |
+| `spot` | AWS FIS `send-spot-instance-interruptions` on the sandbox's Spot node | rebalance or warning moves it to a new node with the same PID |
+| `terminate` | a live checkpoint, then `ec2 terminate-instances` with no warning | durable restore on a new node with the same PID; memory and workspace rewind to that checkpoint |
+
+```bash
+python scripts/verify_recovery.py --subject <sub> --issuer <issuer-url> \
+  --scenarios stop-start,migrate,spot,terminate --allow-ec2-faults \
+  --checkpoint-bucket <checkpoint-bucket>
+```
+
+`spot` and `terminate` need `--allow-ec2-faults`. They refuse a node that
+hosts any other sandbox. `spot` creates a temporary FIS role and template and
+deletes them afterwards. At the end the script deletes the sandbox, its
+storage, its checkpoint requests, its checkpoint EBS snapshots, and (with
+`--checkpoint-bucket`) its S3 checkpoints. Pass `--keep` to inspect them
+instead.
+
+Reference run on 2026-11-12:
+
+| Scenario | Downtime | Longest freeze |
+|---|---|---|
+| stop-start | 38s stop + 37s start | 93s (stopped in between) |
+| migrate | 56s | 33s |
+| spot | about 14s to react | 27s |
+| terminate | 3m41s | memory rewound to the checkpoint |
+
+When an instance ends abruptly its kubelet dies with it. The controller
+confirms the end state with EC2 `DescribeInstances` (never from NotReady
+alone) and adds the `node.kubernetes.io/out-of-service` taint, so the Pod is
+force-deleted and its volume detaches immediately. Without the taint the
+volume waits out the six-minute force-detach timeout.
+
 ## Instant sandbox boundary
 
 Sandboxes labeled `gvisor-sandbox/startup-class=instant` are intentionally
