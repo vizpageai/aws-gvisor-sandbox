@@ -202,7 +202,8 @@ the copied snapshot before process restore.
 ### End-to-end recovery check
 
 `scripts/verify_recovery.py` runs the recovery paths against the live cluster.
-It drives the real MCP tools inside the app Pod as one tenant (pass that
+It drives the real MCP tools as one tenant from a temporary clone of the app
+Pod, never a serving replica (pass that
 tenant's OAuth `--subject` and `--issuer`). Billing is off for these calls, so
 the run needs no compute credit and is not metered. The script creates a
 durable sandbox on its own 2 GiB storage and starts a ticker in it. The ticker

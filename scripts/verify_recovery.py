@@ -1,8 +1,9 @@
 """End-to-end check that durable sandboxes survive stop/start, migration,
 Spot interruption, and abrupt node loss with their running process intact.
 
-The flow drives the real MCP tools inside the running app Pod as one tenant,
-with billing disabled so the run needs no compute credit and is not metered.
+The flow drives the real MCP tools as one tenant from a temporary clone of the
+app Pod (never a serving replica), with billing disabled so the run needs no
+compute credit and is not metered.
 A ticker process in the sandbox appends "pid seq unix-time" to the workspace
 twice a second; each scenario then checks that the same PID is still writing,
 how long it was frozen, and which node it now runs on.
@@ -100,6 +101,7 @@ class Run:
     deployment: str = ""
     results: list[Result] = field(default_factory=list)
     cordoned: set[str] = field(default_factory=set)
+    harness_pod: str = ""
 
     # -- plumbing -----------------------------------------------------------
 
@@ -114,9 +116,40 @@ class Run:
     def kjson(self, *argv: str) -> Any:
         return json.loads(self.kubectl(*argv, "-o", "json"))
 
+    def start_harness_pod(self) -> None:
+        """Clone the app's Pod template into a standalone Pod for tool calls.
+
+        Running the harness inside a serving replica doubles its memory (a
+        second ``create_app()``) and OOM-kills it at its 512Mi limit. The clone
+        keeps the app's image, env, and service account but carries no Service
+        labels, probes, or Deployment ownership.
+        """
+
+        template = self.kjson("get", "deploy", "-n", self.args.app_namespace, self.args.app_deployment)
+        spec = template["spec"]["template"]["spec"]
+        container = next(c for c in spec["containers"] if c["name"] == "mcp")
+        for key in ("livenessProbe", "readinessProbe", "startupProbe", "ports"):
+            container.pop(key, None)
+        container["command"] = ["/venv/bin/python", "-c", "import time; time.sleep(14400)"]
+        container.pop("args", None)
+        container["resources"] = {"requests": {"cpu": "250m", "memory": "512Mi"}, "limits": {"memory": "2Gi"}}
+        spec["containers"] = [container]
+        spec["restartPolicy"] = "Never"
+        self.harness_pod = f"{self.name}-harness"
+        pod = {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": self.harness_pod, "namespace": self.args.app_namespace,
+                         "labels": {"purpose": "verify-recovery"}},
+            "spec": spec,
+        }
+        self.kubectl("apply", "-f", "-", stdin=json.dumps(pod))
+        self.kubectl("wait", "-n", self.args.app_namespace, "--for=condition=Ready",
+                     f"pod/{self.harness_pod}", "--timeout=300s")
+
     def tool(self, name: str, args: dict[str, Any]) -> Any:
         out = self.kubectl(
-            "exec", "-i", "-n", self.args.app_namespace, f"deploy/{self.args.app_deployment}",
+            "exec", "-i", "-n", self.args.app_namespace, self.harness_pod,
             "-c", "mcp", "--", "/venv/bin/python", "-",
             self.args.subject, self.args.issuer, name, json.dumps(args),
             stdin=HARNESS,
@@ -219,6 +252,7 @@ class Run:
     # -- lifecycle ----------------------------------------------------------
 
     def setup(self) -> None:
+        self.start_harness_pod()
         print(f"creating sandbox {self.name}", flush=True)
         self.tool("--storage", {"storage": self.name, "size_gib": 2})
         self.tool("create_sandbox", {
@@ -329,6 +363,7 @@ class Run:
         for node in list(self.cordoned):
             self.kubectl("uncordon", node, check=False)
         if self.args.keep or not self.deployment:
+            self.delete_harness_pod()
             return
         print(f"deleting sandbox {self.name}", flush=True)
         self.tool("delete_sandbox", {"sandbox": self.name})
@@ -349,6 +384,12 @@ class Run:
         if self.args.checkpoint_bucket:
             bucket = boto3.resource("s3", region_name=self.args.region).Bucket(self.args.checkpoint_bucket)
             bucket.objects.filter(Prefix=f"checkpoints/{self.namespace}/{self.deployment}/").delete()
+        self.delete_harness_pod()
+
+    def delete_harness_pod(self) -> None:
+        if self.harness_pod:
+            self.kubectl("delete", "pod", "-n", self.args.app_namespace, self.harness_pod,
+                         "--ignore-not-found", "--wait=false", check=False)
 
 
 class FisInterruption:
@@ -432,7 +473,10 @@ def main() -> None:
                 if run.ready_node() is None:
                     break
     finally:
-        run.cleanup()
+        try:
+            run.cleanup()
+        finally:
+            run.delete_harness_pod()
 
     print("\nscenario      result  seconds  detail")
     for item in run.results:
