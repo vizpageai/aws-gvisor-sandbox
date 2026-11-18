@@ -1,5 +1,5 @@
-ARG BUILDER_IMAGE=cgr.dev/chainguard/python@sha256:dc0368ac6a4792f563e7f523d207f6c5ed17e3d7ed16e7424ac01d47772b096b
-ARG RUNTIME_IMAGE=cgr.dev/chainguard/python@sha256:011e73b4e30e0fe9407a42b82a920b4fa13ebc0bf029a48b714f950df254ca20
+ARG BUILDER_IMAGE=cgr.dev/chainguard/python@sha256:8958df827fe8c29dc26627fd9f05eee3947bfcb31b57ecf06e1bc04a23c1c941
+ARG RUNTIME_IMAGE=cgr.dev/chainguard/python@sha256:120fda99d16c799bca7117afcf34d592831f015455105f4026dfef370c2faaf7
 
 FROM ${BUILDER_IMAGE} AS builder
 
