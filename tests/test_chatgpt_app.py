@@ -943,7 +943,15 @@ class ChatGptAppTests(unittest.TestCase):
                 missing_font = client.get("/assets/fonts/..%2Fdashboard.js")
                 privacy = client.get("/privacy")
                 field = client.get("/assets/field.js")
+                photos = [client.get(f"/assets/photos/use-{key}.webp")
+                          for key in ("apps", "models", "research", "studio", "science", "agents")]
+                missing_photo = client.get("/assets/photos/..%2Fdashboard.css")
 
+        for photo in photos:
+            self.assertEqual(photo.status_code, 200)
+            self.assertEqual(photo.headers["content-type"], "image/webp")
+            self.assertEqual(photo.content[8:12], b"WEBP")
+        self.assertEqual(missing_photo.status_code, 404)
         self.assertEqual(home.status_code, 200)
         self.assertIn("Give your AI agent", home.text)
         self.assertIn('id="pricing"', home.text)
@@ -1506,6 +1514,8 @@ class ChatGptAppTests(unittest.TestCase):
         self.assertEqual(page.count('role="tabpanel"'), 6)
         self.assertEqual(page.count('aria-selected="true"'), 1)
         self.assertIn('src="/assets/field.js?v=', page)
+        self.assertEqual(page.count("data-turn-photo"), 6)
+        self.assertEqual(page.count('class="turn-credit"'), 6)
         self.assertNotIn("style=", page)
         self.assertNotIn("<script>", page)
 

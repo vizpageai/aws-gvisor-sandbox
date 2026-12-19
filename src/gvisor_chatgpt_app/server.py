@@ -737,12 +737,18 @@ def _dashboard_open(value: str | None, *, ttl: int | None = None) -> dict[str, A
 
 
 _FONT_ASSETS = frozenset({"inter-latin.woff2", "newsreader-latin.woff2", "newsreader-italic-latin.woff2"})
+# Landing-page use-case backgrounds (Unsplash License photos, credited on the page).
+_PHOTO_ASSETS = frozenset(
+    f"use-{key}.webp" for key in ("apps", "models", "research", "studio", "science", "agents")
+)
 
 
 def _dashboard_asset(name: str) -> bytes:
-    if name not in {"dashboard.css", "dashboard.js", "site.js", "field.js", "atl-sandbox-logo.svg"} and name not in {
-        f"fonts/{font}" for font in _FONT_ASSETS
-    }:
+    if (
+        name not in {"dashboard.css", "dashboard.js", "site.js", "field.js", "atl-sandbox-logo.svg"}
+        and name not in {f"fonts/{font}" for font in _FONT_ASSETS}
+        and name not in {f"photos/{photo}" for photo in _PHOTO_ASSETS}
+    ):
         raise KeyError(name)
     return (Path(__file__).with_name("static") / name).read_bytes()
 
@@ -763,7 +769,7 @@ def _dashboard_headers(*, html_response: bool = False) -> dict[str, str]:
     return headers
 
 
-_ASSET_VERSION = "20261219-vizpage1"
+_ASSET_VERSION = "20261219-vizpage2"
 
 
 def _page_head(title: str, description: str = "", *, script: str | tuple[str, ...] | None = None) -> str:
@@ -967,6 +973,18 @@ def _landing_html() -> str:
              ("ok", "Run 42 succeeded · 3m 12s"), ("go", "Next run tomorrow 08:00")],
         ),
     ]
+    photo_credits = {
+        "apps": "Fotis Fotopoulos",
+        "models": "Domaintechnik",
+        "research": "Chidera Faustina Okeke",
+        "studio": "Kumpan Electric",
+        "science": "Evgeni Tcherkasski",
+        "agents": "Simon Kadula",
+    }
+    turn_photos = "".join(
+        f'<div class="turn-photo p-{key}{" is-active" if i == 0 else ""}" data-turn-photo></div>'
+        for i, (key, *_rest) in enumerate(use_cases)
+    )
     turn_tabs = "".join(
         f'<button type="button" role="tab" class="turn-tab" id="turn-tab-{key}" aria-controls="turn-panel-{key}" '
         f'aria-selected="{"true" if i == 0 else "false"}" tabindex="{0 if i == 0 else -1}">{html.escape(name)}</button>'
@@ -992,6 +1010,7 @@ def _landing_html() -> str:
         f'<div class="console" aria-label="Example run"><div class="console-head"><i></i><i></i><i></i>'
         f'<span>ATL Sandbox · {html.escape(job)}</span></div>'
         f'<ol>{"".join(console_line(kind, text) for kind, text in lines)}</ol></div>'
+        f'<p class="turn-credit">Photo: {html.escape(photo_credits[key])} / Unsplash</p>'
         "</div>"
         for i, (key, _name, _phrase, headline, desc, prompts, chips, job, lines) in enumerate(use_cases)
     )
@@ -1016,6 +1035,7 @@ def _landing_html() -> str:
 
 <section id="use-cases" class="shell" aria-labelledby="turn-title">
 <div class="turn" data-turn data-tone="0">
+<div class="turn-photos" aria-hidden="true">{turn_photos}</div>
 <canvas class="field" data-seed="23" aria-hidden="true"></canvas>
 <div class="turn-in">
 <p class="label">One connector. Six kinds of work.</p>
@@ -3560,6 +3580,17 @@ def create_app() -> FastMCP:
             _dashboard_asset(f"fonts/{name}"),
             media_type="font/woff2",
             headers={"Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.custom_route("/assets/photos/{name}", methods=["GET"], name="site-photo", include_in_schema=False)
+    async def site_photo(request: Request) -> Response:
+        name = request.path_params["name"]
+        if name not in _PHOTO_ASSETS:
+            return Response("Not found", status_code=404, media_type="text/plain")
+        return Response(
+            _dashboard_asset(f"photos/{name}"),
+            media_type="image/webp",
+            headers={"Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff"},
         )
 
     @app.custom_route("/assets/atl-sandbox-logo.svg", methods=["GET"], name="atl-logo", include_in_schema=False)

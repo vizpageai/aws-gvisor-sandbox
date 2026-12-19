@@ -194,6 +194,7 @@
   const tabs = [...root.querySelectorAll('[role="tab"]')];
   const panels = tabs.map((tab) => document.getElementById(tab.getAttribute("aria-controls")));
   const words = [...root.querySelectorAll("[data-turn-word]")];
+  const photos = [...root.querySelectorAll("[data-turn-photo]")];
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   let current = 0;
 
@@ -211,6 +212,7 @@
       word.classList.toggle("is-active", i === current);
       word.classList.toggle("was", i === previous && previous !== current);
     });
+    photos.forEach((photo, i) => photo.classList.toggle("is-active", i === current));
     root.dataset.tone = String(current);
     if (focus) tabs[current].focus();
   }
@@ -242,6 +244,18 @@
   });
 
   show(0);
+  // Load the background photos only once the banner is close to the viewport.
+  if ("IntersectionObserver" in window) {
+    const near = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        near.disconnect();
+        root.classList.add("photos");
+      }
+    }, { rootMargin: "600px 0px" });
+    near.observe(root);
+  } else {
+    root.classList.add("photos");
+  }
   if (reduced) return;
   root.classList.add("auto");
   const pause = () => root.classList.add("paused");
