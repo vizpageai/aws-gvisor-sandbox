@@ -552,7 +552,7 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:7f679b2cfaca1affe7cc7f0fc3f3a173a4459a72d8cc5ad0c115220a51886401
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:99fe5b8c0b197d873eb8e5a286aa876abe3a21eff61acb6090f41e2ab40f5d1b
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
