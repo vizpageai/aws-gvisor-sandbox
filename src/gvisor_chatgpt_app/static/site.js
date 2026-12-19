@@ -184,3 +184,78 @@
     start();
   }
 })();
+
+// "Turn your ChatGPT / Claude into …" banner: tabs that advance on their own
+// until the visitor picks one. The red bar under the active tab is a CSS
+// animation; when it ends, the next tab is shown.
+(() => {
+  const root = document.querySelector("[data-turn]");
+  if (!root) return;
+  const tabs = [...root.querySelectorAll('[role="tab"]')];
+  const panels = tabs.map((tab) => document.getElementById(tab.getAttribute("aria-controls")));
+  const words = [...root.querySelectorAll("[data-turn-word]")];
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let current = 0;
+
+  function show(index, { focus = false } = {}) {
+    const previous = current;
+    current = (index + tabs.length) % tabs.length;
+    tabs.forEach((tab, i) => {
+      const active = i === current;
+      tab.setAttribute("aria-selected", String(active));
+      tab.tabIndex = active ? 0 : -1;
+      panels[i].hidden = !active;
+      panels[i].classList.toggle("enter-lines", active && !reduced);
+    });
+    words.forEach((word, i) => {
+      word.classList.toggle("is-active", i === current);
+      word.classList.toggle("was", i === previous && previous !== current);
+    });
+    root.dataset.tone = String(current);
+    if (focus) tabs[current].focus();
+  }
+
+  function stopAuto() {
+    root.classList.remove("auto");
+  }
+
+  tabs.forEach((tab, i) => {
+    tab.addEventListener("click", () => {
+      stopAuto();
+      show(i);
+    });
+    tab.addEventListener("keydown", (event) => {
+      const moves = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
+      if (event.key in moves) {
+        event.preventDefault();
+        stopAuto();
+        show(current + moves[event.key], { focus: true });
+      } else if (event.key === "Home" || event.key === "End") {
+        event.preventDefault();
+        stopAuto();
+        show(event.key === "Home" ? 0 : tabs.length - 1, { focus: true });
+      }
+    });
+    tab.addEventListener("animationend", (event) => {
+      if (event.animationName === "turnfill" && root.classList.contains("auto")) show(current + 1);
+    });
+  });
+
+  show(0);
+  if (reduced) return;
+  root.classList.add("auto");
+  const pause = () => root.classList.add("paused");
+  const resume = () => {
+    if (!root.matches(":hover") && !root.contains(document.activeElement)) root.classList.remove("paused");
+  };
+  root.addEventListener("mouseenter", pause);
+  root.addEventListener("mouseleave", resume);
+  root.addEventListener("focusin", pause);
+  root.addEventListener("focusout", () => setTimeout(resume, 0));
+  if ("IntersectionObserver" in window) {
+    new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) resume();
+      else pause();
+    }, { threshold: 0.2 }).observe(root);
+  }
+})();

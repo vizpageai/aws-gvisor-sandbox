@@ -942,6 +942,7 @@ class ChatGptAppTests(unittest.TestCase):
                 font = client.get("/assets/fonts/inter-latin.woff2")
                 missing_font = client.get("/assets/fonts/..%2Fdashboard.js")
                 privacy = client.get("/privacy")
+                field = client.get("/assets/field.js")
 
         self.assertEqual(home.status_code, 200)
         self.assertIn("Give your AI agent", home.text)
@@ -955,6 +956,8 @@ class ChatGptAppTests(unittest.TestCase):
         self.assertIn("Manage subscription", server._dashboard_html())
         self.assertIn("default-src 'none'", home.headers["content-security-policy"])
         self.assertIn("font-src 'self'", home.headers["content-security-policy"])
+        self.assertEqual(field.status_code, 200)
+        self.assertIn("javascript", field.headers["content-type"])
         self.assertEqual(font.status_code, 200)
         self.assertEqual(font.headers["content-type"], "font/woff2")
         self.assertEqual(font.content[:4], b"wOF2")
@@ -1492,6 +1495,19 @@ class ChatGptAppTests(unittest.TestCase):
         self.assertNotIn("runtime_class_name", payload)
         self.assertNotIn("image", payload)
         self.assertNotIn("gvisor", str(payload).lower())
+
+    def test_landing_turns_assistant_into_six_use_cases(self) -> None:
+        page = server._landing_html()
+
+        self.assertIn("Turn your ChatGPT / Claude into", page)
+        for name in ("App Builder", "AI Model Server", "Research Lab", "Design &amp; 3D Studio",
+                     "Scientific Computing Lab", "AI Agent Factory"):
+            self.assertIn(f">{name}</button>", page)
+        self.assertEqual(page.count('role="tabpanel"'), 6)
+        self.assertEqual(page.count('aria-selected="true"'), 1)
+        self.assertIn('src="/assets/field.js?v=', page)
+        self.assertNotIn("style=", page)
+        self.assertNotIn("<script>", page)
 
     def test_public_pages_use_atl_brand_without_infrastructure_provider_names(self) -> None:
         pages = server._landing_html() + server._dashboard_html()

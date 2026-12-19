@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
   <title id="title">ATL Sandbox</title>
-  <desc id="desc">The letters ATL in heavy ivory and terracotta type on a near-black rounded square.</desc>
-  <rect width="512" height="512" rx="116" fill="#141413"/>
-  <g transform="matrix(0.10791 0 0 -0.10791 60.88 336.39)"><path d="M47.4 0.0 544.4 1490.0H1016.7L1529.0 0.0H1132.9L925.6 651.4Q876.0 814.0 829.6 997.3Q783.1 1180.6 736.4 1378.2H815.0Q770.1 1180.1 728.0 996.3Q685.8 812.6 638.5 651.4L439.4 0.0ZM384.8 317.2V586.6H1191.6V317.2Z" fill="#faf9f5"/><path d="M1307.1 1201.9V1490.0H2560.8V1201.9H2110.5V0.0H1757.8V1201.9Z" fill="#d97757"/><path d="M2593.2 0.0V1490.0H2945.8V288.1H3568.9V0.0Z" fill="#faf9f5"/></g>
+  <desc id="desc">The letters ATL in heavy ivory and VizPageAI red type on a near-black rounded square.</desc>
+  <rect width="512" height="512" rx="116" fill="#0b0c10"/>
+  <g transform="matrix(0.10791 0 0 -0.10791 60.88 336.39)"><path d="M47.4 0.0 544.4 1490.0H1016.7L1529.0 0.0H1132.9L925.6 651.4Q876.0 814.0 829.6 997.3Q783.1 1180.6 736.4 1378.2H815.0Q770.1 1180.1 728.0 996.3Q685.8 812.6 638.5 651.4L439.4 0.0ZM384.8 317.2V586.6H1191.6V317.2Z" fill="#faf9f5"/><path d="M1307.1 1201.9V1490.0H2560.8V1201.9H2110.5V0.0H1757.8V1201.9Z" fill="#F43D32"/><path d="M2593.2 0.0V1490.0H2945.8V288.1H3568.9V0.0Z" fill="#faf9f5"/></g>
 </svg>
