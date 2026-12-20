@@ -690,6 +690,8 @@ spec:
           value: arn:aws:kms:us-east-1:045064753427:key/ca262680-9ab4-421f-8dc3-8ebc3c9093d0
         - name: GVISOR_APP_DATABASE_SECRET_PREFIX
           value: gvisor-eks/tenants
+        - name: GVISOR_APP_DATABASE_CREDENTIAL_STORE
+          value: ssm
         - name: GVISOR_APP_DATABASE_VPC_CIDR
           value: 10.42.0.0/16
         - name: GVISOR_APP_DATABASE_GATEWAY_ENABLED

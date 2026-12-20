@@ -5,6 +5,8 @@ import os
 import unittest
 from unittest.mock import MagicMock, patch
 
+from botocore.exceptions import ClientError
+
 from gvisor_chatgpt_app import database
 
 
@@ -113,6 +115,7 @@ class TenantDatabaseTests(unittest.TestCase):
                     "GVISOR_APP_DATABASE_ENABLED": "true",
                     "GVISOR_APP_DATABASE_HOST": "database.internal",
                     "GVISOR_APP_DATABASE_ADMIN_SECRET_ARN": "admin-secret-arn",
+                    "GVISOR_APP_DATABASE_CREDENTIAL_STORE": "secretsmanager",
                 },
                 clear=True,
             ),
@@ -133,6 +136,180 @@ class TenantDatabaseTests(unittest.TestCase):
         self.assertGreater(admin_cursor.execute.call_count, 8)
         self.assertEqual(tenant_cursor.execute.call_count, 2)
         restricted_cursor.execute.assert_called_once_with("SELECT current_database(), current_user")
+
+    def _connections(self, tenant_name: str):
+        admin_cursor = MagicMock()
+        admin_cursor.fetchone.side_effect = [None, None]
+        connections = []
+        for cursor in (admin_cursor, MagicMock(), MagicMock()):
+            connection = MagicMock()
+            connection.__enter__.return_value = connection
+            connection.cursor.return_value.__enter__.return_value = cursor
+            connections.append(connection)
+        connections[2].cursor.return_value.__enter__.return_value.fetchone.return_value = (tenant_name, tenant_name)
+        return connections
+
+    def _env(self, **extra: str) -> dict[str, str]:
+        return {
+            "GVISOR_APP_DATABASE_ENABLED": "true",
+            "GVISOR_APP_DATABASE_HOST": "database.internal",
+            "GVISOR_APP_DATABASE_ADMIN_SECRET_ARN": "admin-secret-arn",
+            "GVISOR_APP_DATABASE_SECRET_PREFIX": "gvisor-eks/tenants",
+            "GVISOR_APP_DATABASE_SECRET_KMS_KEY_ID": "tenant-key",
+            **extra,
+        }
+
+    def test_credential_store_defaults_to_parameter_store_and_rejects_unknown(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(database.credential_store(), "ssm")
+        with (
+            patch.dict(os.environ, {"GVISOR_APP_DATABASE_CREDENTIAL_STORE": "vault"}, clear=True),
+            self.assertRaises(ValueError),
+        ):
+            database.credential_store()
+
+    def test_new_tenant_credential_is_a_free_securestring_parameter(self) -> None:
+        tenant_id = "a" * 24
+        tenant_name = f"tenant_{tenant_id}"
+        name = f"/gvisor-eks/tenants/{tenant_id}/postgres"
+        arn = f"arn:aws:ssm:us-east-1:123456789012:parameter{name}"
+        secrets_client = MagicMock()
+        secrets_client.exceptions = MagicMock()
+        stored: dict[str, str] = {}
+
+        def get_secret(*, SecretId):
+            if SecretId == "admin-secret-arn":
+                return {"SecretString": json.dumps({"username": "gvisor_admin", "password": "admin-password"})}
+            raise ClientError({"Error": {"Code": "ResourceNotFoundException"}}, "GetSecretValue")
+
+        def get_parameter(*, Name, WithDecryption):
+            self.assertTrue(WithDecryption)
+            if Name not in stored:
+                raise ClientError({"Error": {"Code": "ParameterNotFound"}}, "GetParameter")
+            return {"Parameter": {"ARN": arn, "Value": stored[Name]}}
+
+        def put_parameter(**kwargs):
+            stored[kwargs["Name"]] = kwargs["Value"]
+
+        secrets_client.get_secret_value.side_effect = get_secret
+        ssm = MagicMock()
+        ssm.get_parameter.side_effect = get_parameter
+        ssm.put_parameter.side_effect = put_parameter
+        with (
+            patch.dict(os.environ, self._env(), clear=True),
+            patch("psycopg.connect", side_effect=self._connections(tenant_name)),
+        ):
+            result = database.provision_tenant_database(tenant_id, secrets_client=secrets_client, ssm_client=ssm)
+
+        put = ssm.put_parameter.call_args.kwargs
+        self.assertEqual(put["Name"], name)
+        self.assertEqual(put["Type"], "SecureString")
+        self.assertEqual(put["Tier"], "Standard")
+        self.assertEqual(put["KeyId"], "tenant-key")
+        self.assertNotIn("Overwrite", put)
+        self.assertEqual(json.loads(put["Value"])["tenant_id"], tenant_id)
+        self.assertEqual(result.secret_arn, arn)
+        secrets_client.create_secret.assert_not_called()
+
+    def test_legacy_tenant_keeps_its_password_when_moved_to_parameter_store(self) -> None:
+        tenant_id = "a" * 24
+        tenant_name = f"tenant_{tenant_id}"
+        legacy = {"tenant_id": tenant_id, "dbname": tenant_name, "username": tenant_name, "password": "old-password"}
+        secrets_client = MagicMock()
+
+        def get_secret(*, SecretId):
+            if SecretId == "admin-secret-arn":
+                return {"SecretString": json.dumps({"username": "gvisor_admin", "password": "admin-password"})}
+            self.assertEqual(SecretId, f"gvisor-eks/tenants/{tenant_id}/postgres")
+            return {"SecretString": json.dumps(legacy)}
+
+        stored: dict[str, str] = {}
+
+        def get_parameter(*, Name, WithDecryption):
+            if Name not in stored:
+                raise ClientError({"Error": {"Code": "ParameterNotFound"}}, "GetParameter")
+            return {"Parameter": {"ARN": "arn:aws:ssm:us-east-1:1:parameter" + Name, "Value": stored[Name]}}
+
+        secrets_client.get_secret_value.side_effect = get_secret
+        ssm = MagicMock()
+        ssm.get_parameter.side_effect = get_parameter
+        ssm.put_parameter.side_effect = lambda **kwargs: stored.__setitem__(kwargs["Name"], kwargs["Value"])
+        connections = self._connections(tenant_name)
+        with (
+            patch.dict(os.environ, self._env(), clear=True),
+            patch("psycopg.connect", side_effect=connections) as connect,
+        ):
+            database.provision_tenant_database(tenant_id, secrets_client=secrets_client, ssm_client=ssm)
+
+        self.assertEqual(json.loads(ssm.put_parameter.call_args.kwargs["Value"])["password"], "old-password")
+        self.assertEqual(connect.call_args_list[2].kwargs["password"], "old-password")
+
+    def test_load_reads_parameter_reference(self) -> None:
+        tenant_id = "a" * 24
+        arn = f"arn:aws:ssm:us-east-1:1:parameter/gvisor-eks/tenants/{tenant_id}/postgres"
+        ssm = MagicMock()
+        ssm.get_parameter.return_value = {
+            "Parameter": {
+                "ARN": arn,
+                "Value": json.dumps(
+                    {"tenant_id": tenant_id, "dbname": f"tenant_{tenant_id}", "password": "p@ss"}
+                ),
+            }
+        }
+        secrets_client = MagicMock()
+        with patch.dict(os.environ, self._env(), clear=True):
+            result = database.load_tenant_database(tenant_id, arn, secrets_client=secrets_client, ssm_client=ssm)
+
+        ssm.get_parameter.assert_called_once_with(Name=arn, WithDecryption=True)
+        secrets_client.get_secret_value.assert_not_called()
+        self.assertEqual(result.secret_arn, arn)
+        self.assertIn("p%40ss", result.url)
+
+    def test_load_falls_back_to_parameter_after_legacy_secret_is_deleted(self) -> None:
+        tenant_id = "a" * 24
+        arn = f"arn:aws:ssm:us-east-1:1:parameter/gvisor-eks/tenants/{tenant_id}/postgres"
+        secrets_client = MagicMock()
+        secrets_client.get_secret_value.side_effect = ClientError(
+            {"Error": {"Code": "InvalidRequestException", "Message": "marked for deletion"}}, "GetSecretValue"
+        )
+        ssm = MagicMock()
+        ssm.get_parameter.return_value = {
+            "Parameter": {
+                "ARN": arn,
+                "Value": json.dumps({"tenant_id": tenant_id, "dbname": f"tenant_{tenant_id}", "password": "p"}),
+            }
+        }
+        with patch.dict(os.environ, self._env(), clear=True):
+            result = database.load_tenant_database(
+                tenant_id, "arn:aws:secretsmanager:old", secrets_client=secrets_client, ssm_client=ssm
+            )
+
+        ssm.get_parameter.assert_called_once_with(
+            Name=f"/gvisor-eks/tenants/{tenant_id}/postgres", WithDecryption=True
+        )
+        self.assertEqual(result.secret_arn, arn)
+
+    def test_load_does_not_hide_other_secret_errors(self) -> None:
+        secrets_client = MagicMock()
+        secrets_client.get_secret_value.side_effect = ClientError(
+            {"Error": {"Code": "ThrottlingException"}}, "GetSecretValue"
+        )
+        ssm = MagicMock()
+        with patch.dict(os.environ, self._env(), clear=True), self.assertRaises(ClientError):
+            database.load_tenant_database("a" * 24, "legacy", secrets_client=secrets_client, ssm_client=ssm)
+        ssm.get_parameter.assert_not_called()
+
+    def test_parameter_with_another_tenants_credential_is_rejected(self) -> None:
+        arn = "arn:aws:ssm:us-east-1:1:parameter/gvisor-eks/tenants/aaaa/postgres"
+        ssm = MagicMock()
+        ssm.get_parameter.return_value = {
+            "Parameter": {
+                "ARN": arn,
+                "Value": json.dumps({"tenant_id": "b" * 24, "dbname": f"tenant_{'b' * 24}", "password": "p"}),
+            }
+        }
+        with patch.dict(os.environ, self._env(), clear=True), self.assertRaises(RuntimeError):
+            database.load_tenant_database("a" * 24, arn, ssm_client=ssm)
 
     def test_shared_gateway_auth_is_least_privilege_and_tenant_scoped(self) -> None:
         tenant_id = "a" * 24

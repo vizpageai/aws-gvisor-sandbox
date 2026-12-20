@@ -182,6 +182,22 @@ data "aws_iam_policy_document" "chatgpt_tenant_database" {
     ]
   }
 
+  # Current store for tenant credentials: free Standard SecureString
+  # parameters, encrypted with the same key. The Secrets Manager statement
+  # above remains for tenants recorded before the move.
+  statement {
+    sid    = "ManageTenantDatabaseParameters"
+    effect = "Allow"
+    actions = [
+      "ssm:AddTagsToResource",
+      "ssm:GetParameter",
+      "ssm:PutParameter",
+    ]
+    resources = [
+      "arn:${data.aws_partition.current.partition}:ssm:${var.region}:${data.aws_caller_identity.current.account_id}:parameter/${local.tenant_database_secret_prefix}/*"
+    ]
+  }
+
   statement {
     sid    = "UseTenantDatabaseKey"
     effect = "Allow"

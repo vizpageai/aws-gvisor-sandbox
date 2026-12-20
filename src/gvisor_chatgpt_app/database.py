@@ -48,9 +48,115 @@ def database_identifiers(tenant_id: str) -> tuple[str, str]:
     return f"tenant_{suffix}", f"tenant_{suffix}"
 
 
+def credential_store() -> str:
+    """Where new tenant credentials are kept: Parameter Store (default) or Secrets Manager.
+
+    One Secrets Manager secret per tenant costs $0.40 a month, which grows with
+    every free sign-up. Standard SecureString parameters are free, encrypted
+    with the same customer-managed KMS key, and scoped by the same IAM prefix.
+    """
+
+    store = os.getenv("GVISOR_APP_DATABASE_CREDENTIAL_STORE", "ssm").strip().lower()
+    if store not in {"ssm", "secretsmanager"}:
+        raise ValueError("GVISOR_APP_DATABASE_CREDENTIAL_STORE must be ssm or secretsmanager")
+    return store
+
+
 def _secret_name(tenant_id: str) -> str:
     prefix = os.getenv("GVISOR_APP_DATABASE_SECRET_PREFIX", "gvisor/tenants").strip("/")
     return f"{prefix}/{tenant_id}/postgres"
+
+
+def _parameter_name(tenant_id: str) -> str:
+    return "/" + _secret_name(tenant_id)
+
+
+def _is_parameter_reference(reference: str) -> bool:
+    return reference.startswith("arn:") and ":ssm:" in reference and ":parameter/" in reference
+
+
+def _aws_client(service: str) -> Any:
+    import boto3
+
+    return boto3.client(service, region_name=os.getenv("AWS_REGION", "us-east-1"))
+
+
+def _error_code(exc: ClientError) -> str:
+    return str(exc.response.get("Error", {}).get("Code", ""))
+
+
+def _load_json_parameter(client: Any, name: str) -> tuple[str, dict[str, Any]]:
+    response = client.get_parameter(Name=name, WithDecryption=True)
+    parameter = response["Parameter"]
+    value = json.loads(parameter["Value"])
+    if not isinstance(value, dict):
+        raise RuntimeError("database credential parameter must contain a JSON object")
+    return str(parameter["ARN"]), value
+
+
+def _legacy_tenant_secret(client: Any | None, tenant_id: str) -> dict[str, Any] | None:
+    """Return a tenant's pre-Parameter Store credential, if one is still readable."""
+
+    if client is None:
+        return None
+    try:
+        return _load_json_secret(client, _secret_name(tenant_id))
+    except ClientError as exc:
+        if _error_code(exc) in {"ResourceNotFoundException", "InvalidRequestException", "AccessDeniedException"}:
+            return None
+        raise
+
+
+def _tenant_parameter(
+    client: Any,
+    tenant_id: str,
+    database_name: str,
+    role_name: str,
+    *,
+    legacy_secrets_client: Any | None = None,
+) -> tuple[str, dict[str, Any]]:
+    name = _parameter_name(tenant_id)
+    try:
+        return _load_json_parameter(client, name)
+    except ClientError as exc:
+        if _error_code(exc) != "ParameterNotFound":
+            raise
+
+    # Keep the password of a tenant provisioned before the move, so its
+    # existing role, gateway entry and running sandboxes keep working.
+    payload = _legacy_tenant_secret(legacy_secrets_client, tenant_id)
+    if payload is not None:
+        if payload.get("tenant_id") != tenant_id or payload.get("dbname") != database_name:
+            raise RuntimeError("legacy tenant database secret does not match the tenant")
+    else:
+        payload = {
+            "username": role_name,
+            "password": secrets.token_urlsafe(36),
+            "dbname": database_name,
+            "tenant_id": tenant_id,
+            "version": 1,
+        }
+    arguments: dict[str, Any] = {
+        "Name": name,
+        "Description": f"Restricted PostgreSQL credential for tenant {tenant_id}",
+        "Value": json.dumps(payload, separators=(",", ":")),
+        "Type": "SecureString",
+        "Tier": "Standard",
+        "Tags": [
+            {"Key": "sandbox.gvisor.dev/tenant", "Value": tenant_id},
+            {"Key": "sandbox.gvisor.dev/purpose", "Value": "tenant-postgres"},
+        ],
+    }
+    kms_key_id = os.getenv("GVISOR_APP_DATABASE_SECRET_KMS_KEY_ID")
+    if kms_key_id:
+        arguments["KeyId"] = kms_key_id
+    try:
+        client.put_parameter(**arguments)
+    except ClientError as exc:
+        if _error_code(exc) != "ParameterAlreadyExists":
+            raise
+    # Read back: returns the ARN, and the winner's value if another replica raced us.
+    return _load_json_parameter(client, name)
 
 
 def _gateway_secret_name() -> str:
@@ -323,18 +429,31 @@ def _connection_url(host: str, port: int, database_name: str, username: str, pas
     )
 
 
-def provision_tenant_database(tenant_id: str, *, secrets_client: Any | None = None) -> TenantDatabase:
+def provision_tenant_database(
+    tenant_id: str,
+    *,
+    secrets_client: Any | None = None,
+    ssm_client: Any | None = None,
+) -> TenantDatabase:
     """Idempotently create one restricted PostgreSQL database and credential for a tenant."""
 
     if not database_enabled():
         raise RuntimeError("tenant PostgreSQL is disabled")
-    import boto3
     import psycopg
     from psycopg import sql
 
     database_name, role_name = database_identifiers(tenant_id)
-    client = secrets_client or boto3.client("secretsmanager", region_name=os.getenv("AWS_REGION", "us-east-1"))
-    secret_arn, tenant_secret = _tenant_secret(client, tenant_id, database_name, role_name)
+    client = secrets_client or _aws_client("secretsmanager")
+    if credential_store() == "ssm":
+        secret_arn, tenant_secret = _tenant_parameter(
+            ssm_client or _aws_client("ssm"),
+            tenant_id,
+            database_name,
+            role_name,
+            legacy_secrets_client=client,
+        )
+    else:
+        secret_arn, tenant_secret = _tenant_secret(client, tenant_id, database_name, role_name)
     admin_secret = _load_json_secret(client, os.environ["GVISOR_APP_DATABASE_ADMIN_SECRET_ARN"])
     host = os.environ["GVISOR_APP_DATABASE_HOST"]
     port = int(os.getenv("GVISOR_APP_DATABASE_PORT", "5432"))
@@ -434,14 +553,31 @@ def provision_tenant_database(tenant_id: str, *, secrets_client: Any | None = No
     return TenantDatabase(tenant_id, database_name, role_name, secret_arn, url)
 
 
-def load_tenant_database(tenant_id: str, secret_arn: str, *, secrets_client: Any | None = None) -> TenantDatabase:
-    """Load an already-provisioned tenant credential without using the database administrator."""
+def load_tenant_database(
+    tenant_id: str,
+    secret_arn: str,
+    *,
+    secrets_client: Any | None = None,
+    ssm_client: Any | None = None,
+) -> TenantDatabase:
+    """Load an already-provisioned tenant credential without using the database administrator.
 
-    import boto3
+    ``secret_arn`` is the stored credential reference: a Parameter Store ARN for
+    current tenants, or a Secrets Manager ARN or name for tenants recorded
+    before the move. A legacy reference whose secret has since been migrated
+    and deleted falls back to the tenant's parameter.
+    """
 
     database_name, role_name = database_identifiers(tenant_id)
-    client = secrets_client or boto3.client("secretsmanager", region_name=os.getenv("AWS_REGION", "us-east-1"))
-    payload = _load_json_secret(client, secret_arn)
+    if _is_parameter_reference(secret_arn):
+        secret_arn, payload = _load_json_parameter(ssm_client or _aws_client("ssm"), secret_arn)
+    else:
+        try:
+            payload = _load_json_secret(secrets_client or _aws_client("secretsmanager"), secret_arn)
+        except ClientError as exc:
+            if _error_code(exc) not in {"ResourceNotFoundException", "InvalidRequestException"}:
+                raise
+            secret_arn, payload = _load_json_parameter(ssm_client or _aws_client("ssm"), _parameter_name(tenant_id))
     if payload.get("tenant_id") != tenant_id or payload.get("dbname") != database_name:
         raise RuntimeError("tenant database secret does not match the authenticated tenant")
     host = os.environ["GVISOR_APP_DATABASE_HOST"]
