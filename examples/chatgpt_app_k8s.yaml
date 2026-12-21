@@ -737,9 +737,9 @@ spec:
         - name: GVISOR_APP_ADVANCED_TENANT_MAX_STORAGE
           value: 500Gi
         - name: GVISOR_APP_ADVANCED_TENANT_CPU_REQUEST_QUOTA
-          value: "40"
+          value: "136"
         - name: GVISOR_APP_ADVANCED_TENANT_CPU_LIMIT_QUOTA
-          value: "80"
+          value: "136"
         - name: GVISOR_APP_ADVANCED_TENANT_MEMORY_REQUEST_QUOTA
           value: 160Gi
         - name: GVISOR_APP_ADVANCED_TENANT_MEMORY_LIMIT_QUOTA

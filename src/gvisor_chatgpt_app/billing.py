@@ -485,6 +485,16 @@ class BillingStore:
         raise RuntimeError("subscription credit allocation changed too frequently; retry webhook")
 
 
+def max_sandbox_cpu(plan: Plan) -> int:
+    """Largest vCPU reservation one CPU sandbox may request on this plan."""
+
+    default = "64" if plan.name == "advanced" else "16"
+    value = int(os.getenv(f"GVISOR_APP_{plan.name.upper()}_MAX_SANDBOX_CPU", default))
+    if not 1 <= value <= 64:
+        raise ValueError("maximum sandbox vCPU must be between 1 and 64")
+    return value
+
+
 def hourly_rate_microusd(*, cpu: int = 1, memory_gib: int = 2, gpu_type: str | None = None) -> int:
     if gpu_type:
         defaults = {

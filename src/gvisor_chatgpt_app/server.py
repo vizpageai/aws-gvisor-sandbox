@@ -7,6 +7,7 @@ import hashlib
 import html
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -75,6 +76,7 @@ from .billing import (
     billing_enabled,
     credit_price_id,
     hourly_rate_microusd,
+    max_sandbox_cpu,
     process_stripe_event,
     stripe_client_module,
     subscription_price_id,
@@ -200,7 +202,7 @@ GPU_IMAGE_DESCRIPTIONS = {
     ),
 }
 DEFAULT_CODEX_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:ca7ee2bcd059fbeac67d706502611a1a1754f5668973b2b2e0f6e3a04bb1350f"
-TENANT_RESOURCES_VERSION = "20260919.2"
+TENANT_RESOURCES_VERSION = "20261221.1"
 NEUTRAL_POOL_NAMESPACE_DEFAULT = "gvisor-instant-pool"
 LEGACY_PROVIDER_ENVIRONMENT = (
     "AWS_REGION",
@@ -1871,6 +1873,31 @@ def _catalog_gpu_image(image: str) -> bool:
     return any(entry.gpu and entry.image == image for entry in _image_catalog().values())
 
 
+SandboxCPU = Literal[1, 2, 4, 8, 16, 32, 64]
+
+
+def _sandbox_cpu_request(selected: Plan, image: str, cpu: int | None) -> str:
+    """Return the CPU reservation for a new CPU sandbox, enforcing the plan's ceiling."""
+
+    if cpu is None:
+        return _cpu_request_for_image(image)
+    if cpu not in (1, 2, 4, 8, 16, 32, 64):
+        raise ValueError("cpu must be 1, 2, 4, 8, 16, 32 or 64")
+    limit = max_sandbox_cpu(selected)
+    if cpu > limit:
+        hint = "" if selected.name == "advanced" else "; the Advanced plan allows up to 64"
+        raise PermissionError(f"this account allows at most {limit} vCPU per sandbox{hint}")
+    return str(cpu)
+
+
+def _billable_cpu(cpu_request: str) -> int:
+    """Whole vCPUs billed for a CPU reservation such as "500m" or "16"."""
+
+    value = cpu_request.strip()
+    cores = int(value[:-1]) / 1000 if value.endswith("m") else float(value)
+    return max(1, math.ceil(cores))
+
+
 def _cpu_request_for_image(image: str) -> str:
     """Give render workloads a usable baseline without changing other pools.
 
@@ -1968,12 +1995,13 @@ def _instant_sandbox_spec(
     memory_gib: Literal[2, 4, 8, 16],
     workspace_size_gib: int,
     dynamic_database_proxy: bool = False,
+    cpu: str | None = None,
 ) -> SandboxSpec:
     return SandboxSpec(
         image=_allowed_image(image, any_public=_public_images_allowed(security_profile)),
         security_profile=security_profile,
         resources=ComputeResources(
-            cpu=_cpu_request_for_image(image),
+            cpu=cpu or _cpu_request_for_image(image),
             memory=f"{memory_gib}Gi",
             ephemeral_storage=f"{workspace_size_gib + 1}Gi",
         ),
@@ -2599,10 +2627,12 @@ def _tenant_resource_quota(selected: Plan) -> dict[str, str]:
     """Return plan-aware safety limits; these are ceilings, not reservations."""
 
     defaults = {
-        "free": ("2", "1", "8Gi", "2", "4", "8Gi", "16Gi"),
-        "personal": ("5", "5", "100Gi", "8", "16", "32Gi", "64Gi"),
-        "builder": ("15", "10", "250Gi", "24", "48", "96Gi", "192Gi"),
-        "advanced": ("25", "20", "500Gi", "40", "80", "160Gi", "320Gi"),
+        # CPU ceilings leave room for the plan's largest sandbox (16 vCPU, or
+        # 64 on Advanced) plus sidecars and a few small sandboxes.
+        "free": ("2", "1", "8Gi", "18", "18", "8Gi", "16Gi"),
+        "personal": ("5", "5", "100Gi", "36", "36", "32Gi", "64Gi"),
+        "builder": ("15", "10", "250Gi", "52", "52", "96Gi", "192Gi"),
+        "advanced": ("25", "20", "500Gi", "136", "136", "160Gi", "320Gi"),
     }
     pods, volumes, storage, cpu_requests, cpu_limits, memory_requests, memory_limits = defaults[selected.name]
     prefix = f"GVISOR_APP_{selected.name.upper()}_TENANT_"
@@ -5065,8 +5095,13 @@ explicitly included in your subscription.
         startup_class: Literal["durable", "instant"] = "durable",
         workspace_size_gib: int = 4,
         start: bool = True,
+        cpu: SandboxCPU | None = None,
     ) -> dict[str, Any]:
         """Create a CPU sandbox using an administrator-approved environment image.
+
+        Leave cpu unset for a small sandbox (half a vCPU, or one for Blender). Set cpu to reserve 1, 2, 4, 8 or
+        16 vCPU for compute-heavy work; the Advanced plan also allows 32 or 64. Larger sandboxes are billed per
+        vCPU-hour, may take a few minutes to start while capacity is added, and never use the warm pool.
 
         Call list_sandbox_environments, then set image to an advertised CPU alias. Use restricted by default, or developer to permit apt-get
         with a limited capability set; when developer_public_images is listed as true, developer also accepts
@@ -5086,7 +5121,8 @@ explicitly included in your subscription.
         instant = startup_class == "instant"
         record = _tenant_record()
         selected = _authorize_sandbox_creation(record, alias, instant=instant, gpu=False)
-        rate = hourly_rate_microusd(memory_gib=memory_gib)
+        cpu_request = _sandbox_cpu_request(selected, image, cpu)
+        rate = hourly_rate_microusd(cpu=_billable_cpu(cpu_request), memory_gib=memory_gib)
         if instant and _storage_alias(storage) != "default":
             raise ValueError("named persistent storage cannot be attached to an instant sandbox")
         if not instant and selected.ebs_gib == 0 and _storage_alias(storage) != "default":
@@ -5094,7 +5130,7 @@ explicitly included in your subscription.
         if not instant and selected.ebs_gib > 0 and storage_size_gib > selected.ebs_gib:
             raise PermissionError(f"this account includes at most {selected.ebs_gib} GiB of durable workspace")
         internal_name = _sandbox_name(alias)
-        neutral_eligible = instant and _neutral_pool_eligible(
+        neutral_eligible = instant and cpu is None and _neutral_pool_eligible(
             image=image,
             security_profile=security_profile,
             memory_gib=memory_gib,
@@ -5114,6 +5150,7 @@ explicitly included in your subscription.
                 memory_gib=memory_gib,
                 workspace_size_gib=workspace_size_gib,
                 dynamic_database_proxy=neutral_eligible,
+                cpu=cpu_request,
             )
             spec = replace(
                 spec,
@@ -5158,6 +5195,7 @@ explicitly included in your subscription.
                 security_profile=security_profile,
                 memory_gib=memory_gib,
                 workspace_size_gib=workspace_size_gib,
+                cpu=cpu_request,
             )
             spec = replace(
                 spec,
@@ -5169,7 +5207,7 @@ explicitly included in your subscription.
                 image=_allowed_image(image, any_public=_public_images_allowed(security_profile)),
                 security_profile=security_profile,
                 resources=ComputeResources(
-                    cpu=_cpu_request_for_image(image),
+                    cpu=cpu_request,
                     memory=f"{memory_gib}Gi",
                     ephemeral_storage="4Gi",
                 ),
@@ -5197,7 +5235,7 @@ explicitly included in your subscription.
                 image=_allowed_image(image, any_public=_public_images_allowed(security_profile)),
                 security_profile=security_profile,
                 resources=ComputeResources(
-                    cpu=_cpu_request_for_image(image),
+                    cpu=cpu_request,
                     memory=f"{memory_gib}Gi",
                     ephemeral_storage="4Gi",
                 ),
@@ -6466,7 +6504,12 @@ explicitly included in your subscription.
                     node_selector=dict(source_spec.node_selector),
                     labels={
                         **_sandbox_labels(),
-                        **_billing_labels(selected, hourly_rate_microusd(memory_gib=memory_gib)),
+                        **_billing_labels(
+                            selected,
+                            hourly_rate_microusd(
+                                cpu=_billable_cpu(source_spec.resources.cpu), memory_gib=memory_gib
+                            ),
+                        ),
                         "gvisor-sandbox/startup-class": "application",
                         "gvisor-sandbox/storage": "ephemeral",
                         "gvisor-sandbox/public-app": public_id,

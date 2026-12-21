@@ -326,6 +326,35 @@ class ChatGptAppTests(unittest.TestCase):
         ensure_storage.assert_not_called()
         load_config.assert_not_called()
 
+    def test_sandbox_cpu_ceiling_is_16_except_advanced(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            for name in ("free", "personal", "builder"):
+                self.assertEqual(server.max_sandbox_cpu(server.PLANS[name]), 16)
+                self.assertEqual(server._sandbox_cpu_request(server.PLANS[name], "python", 16), "16")
+                with self.assertRaisesRegex(PermissionError, "Advanced plan allows up to 64"):
+                    server._sandbox_cpu_request(server.PLANS[name], "python", 32)
+            self.assertEqual(server.max_sandbox_cpu(server.PLANS["advanced"]), 64)
+            self.assertEqual(server._sandbox_cpu_request(server.PLANS["advanced"], "python", 64), "64")
+            self.assertEqual(server._sandbox_cpu_request(server.PLANS["advanced"], "python", None), "500m")
+            with self.assertRaises(ValueError):
+                server._sandbox_cpu_request(server.PLANS["advanced"], "python", 3)
+
+    def test_billable_cpu_rounds_reservations_up_to_whole_vcpus(self) -> None:
+        self.assertEqual(server._billable_cpu("500m"), 1)
+        self.assertEqual(server._billable_cpu("1"), 1)
+        self.assertEqual(server._billable_cpu("16"), 16)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(server.hourly_rate_microusd(cpu=16, memory_gib=2), 16 * 80_000)
+            self.assertEqual(server.hourly_rate_microusd(cpu=1, memory_gib=16), 8 * 80_000)
+
+    def test_tenant_cpu_quota_admits_the_largest_sandbox_with_sidecars(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            for name, plan in server.PLANS.items():
+                quota = server._tenant_resource_quota(plan)
+                largest = server.max_sandbox_cpu(plan) + 1
+                self.assertGreaterEqual(float(quota["requests.cpu"]), largest, name)
+                self.assertGreaterEqual(float(quota["limits.cpu"]), largest, name)
+
     def test_advanced_tenant_quota_matches_plan_concurrency(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
             quota = server._tenant_resource_quota(server.PLANS["advanced"])
@@ -1891,6 +1920,79 @@ class ChatGptAppAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/home", env["SANDBOX_STORAGE_ENDPOINT"])
         self.assertIn("/objects", env["SANDBOX_ARTIFACT_STORAGE_ENDPOINT"])
         self.assertIn("SANDBOX_STORAGE_TOKEN", env)
+
+    def _cpu_token(self) -> AccessToken:
+        return AccessToken(
+            token="secret",
+            client_id="chatgpt",
+            scopes=["sandbox:read", "sandbox:write"],
+            subject="user-123",
+            claims={"iss": "https://identity.example"},
+        )
+
+    async def _create_with(self, arguments: dict, plan: str) -> MagicMock:
+        platform = MagicMock()
+        platform.claim_disposable.return_value = None
+        platform.create.return_value.status.return_value = self._status()
+        with (
+            patch.dict(
+                os.environ,
+                {"GVISOR_APP_RESOURCE_URL": "https://sandbox.example", "GVISOR_APP_DEV_TOKEN": "secret"},
+                clear=True,
+            ),
+            patch.object(server, "get_access_token", return_value=self._cpu_token()),
+            patch.object(server, "_platform", return_value=platform),
+            patch.object(server, "_authorize_sandbox_creation", return_value=server.PLANS[plan]),
+            patch.object(server, "_ensure_tenant_resources", return_value={}),
+            patch.object(server, "_ensure_user_storage", return_value=EBSBlockStorage(pvc_name="storage-default")),
+            patch.object(server, "_assert_storage_available"),
+            patch.object(server, "billing_enabled", return_value=True),
+            patch.object(server, "_tenant_resources_are_current", return_value=False),
+        ):
+            app = server.create_app()
+            await app.call_tool("create_sandbox", arguments)
+        return platform
+
+    async def test_create_sandbox_reserves_and_bills_requested_cpu(self) -> None:
+        platform = await self._create_with({"sandbox": "hpc", "cpu": 16}, "personal")
+        spec = platform.create.call_args.args[1]
+        self.assertEqual(spec.resources.cpu, "16")
+        self.assertEqual(spec.labels["gvisor-sandbox/rate-microusd-hour"], str(16 * 80_000))
+
+    async def test_advanced_plan_can_create_a_64_vcpu_sandbox(self) -> None:
+        platform = await self._create_with({"sandbox": "big", "cpu": 64, "memory_gib": 16}, "advanced")
+        self.assertEqual(platform.create.call_args.args[1].resources.cpu, "64")
+
+    async def test_cpu_above_plan_ceiling_is_refused_before_anything_is_created(self) -> None:
+        with self.assertRaisesRegex(Exception, "at most 16 vCPU"):
+            await self._create_with({"sandbox": "big", "cpu": 64}, "builder")
+
+    async def test_instant_sandbox_with_cpu_bypasses_the_small_warm_pool(self) -> None:
+        with patch.object(server, "_neutral_pool_eligible", return_value=True) as eligible:
+            platform = await self._create_with(
+                {"sandbox": "fast", "startup_class": "instant", "cpu": 8}, "advanced"
+            )
+        eligible.assert_not_called()
+        self.assertEqual(platform.create.call_args.args[1].resources.cpu, "8")
+
+    async def test_default_sandbox_keeps_half_a_vcpu(self) -> None:
+        platform = await self._create_with({"sandbox": "small"}, "personal")
+        spec = platform.create.call_args.args[1]
+        self.assertEqual(spec.resources.cpu, "500m")
+        self.assertEqual(spec.labels["gvisor-sandbox/rate-microusd-hour"], str(80_000))
+
+    async def test_create_sandbox_schema_offers_cpu_choices(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"GVISOR_APP_RESOURCE_URL": "https://sandbox.example", "GVISOR_APP_DEV_TOKEN": "secret"},
+            clear=True,
+        ):
+            app = server.create_app()
+            tools = {tool.name: tool for tool in await app.list_tools()}
+        schema = json.dumps(tools["create_sandbox"].inputSchema)
+        self.assertIn('"cpu"', schema)
+        for value in (1, 2, 4, 8, 16, 32, 64):
+            self.assertIn(str(value), schema)
 
     async def test_instant_sandbox_skips_ebs_and_is_disposable(self) -> None:
         platform = MagicMock()
