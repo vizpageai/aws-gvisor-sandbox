@@ -2668,7 +2668,7 @@ def _tenant_resource_quota(selected: Plan) -> dict[str, str]:
         "free": ("2", "1", "8Gi", "18", "18", "8Gi", "16Gi"),
         "personal": ("5", "5", "100Gi", "36", "36", "32Gi", "64Gi"),
         "builder": ("15", "10", "250Gi", "52", "52", "96Gi", "192Gi"),
-        "advanced": ("25", "20", "500Gi", "136", "136", "160Gi", "320Gi"),
+        "advanced": ("25", "20", "500Gi", "79", "79", "160Gi", "320Gi"),
     }
     pods, volumes, storage, cpu_requests, cpu_limits, memory_requests, memory_limits = defaults[selected.name]
     prefix = f"GVISOR_APP_{selected.name.upper()}_TENANT_"

@@ -354,6 +354,9 @@ class ChatGptAppTests(unittest.TestCase):
                 largest = server.max_sandbox_cpu(plan) + 1
                 self.assertGreaterEqual(float(quota["requests.cpu"]), largest, name)
                 self.assertGreaterEqual(float(quota["limits.cpu"]), largest, name)
+                # No account may hold 80 vCPU or more at once.
+                self.assertLess(float(quota["requests.cpu"]), 80, name)
+                self.assertLess(float(quota["limits.cpu"]), 80, name)
 
     def test_advanced_tenant_quota_matches_plan_concurrency(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
