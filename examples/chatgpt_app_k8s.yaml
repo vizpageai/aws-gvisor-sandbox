@@ -744,7 +744,7 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:012c041a71bc0b72fe7c96cf211003367505b580bdabaf6e0851c810e3216713
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:c54eac688b028bd2dbf0bd459f9dc059873b204c55d1e7ff4223eedf04f9599b
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
@@ -798,6 +798,23 @@ spec:
           value: price_1UF1ohKB9B2zNTSNRgveup2M
         - name: GVISOR_APP_STRIPE_ADVANCED_PRICE_ID
           value: price_1UF1oiKB9B2zNTSNv48U7ES8
+        # Annual plans (10x the monthly price) live on their own products so
+        # launch coupons scoped to one interval cannot apply to the other.
+        - name: GVISOR_APP_STRIPE_PERSONAL_YEARLY_PRICE_ID
+          value: price_1UpYdwKB9B2zNTSNXNuiPwm2
+        - name: GVISOR_APP_STRIPE_BUILDER_YEARLY_PRICE_ID
+          value: price_1UpYdzKB9B2zNTSNH9Umrufq
+        - name: GVISOR_APP_STRIPE_ADVANCED_YEARLY_PRICE_ID
+          value: price_1UpYe2KB9B2zNTSNc3veSHZ4
+        # Launch offer for a first subscription, until the end of Jan 4 2027
+        # US Pacific (2027-01-05T08:00:00Z). The coupons expire at the same
+        # moment in Stripe and have no promotion codes.
+        - name: GVISOR_APP_LAUNCH_OFFER_ENDS_AT
+          value: "1799136000"
+        - name: GVISOR_APP_LAUNCH_OFFER_MONTHLY_COUPON_ID
+          value: atl-launch-monthly-2027
+        - name: GVISOR_APP_LAUNCH_OFFER_YEARLY_COUPON_ID
+          value: atl-launch-yearly-2027
         # Hosted Checkout intermittently fails when this 100%-off code is
         # entered after the page loads. The dashboard validates this exact
         # code and pre-applies its Stripe promotion ID when creating Checkout.
@@ -835,6 +852,11 @@ spec:
             secretKeyRef:
               name: gvisor-chatgpt-app-secrets
               key: stripe-webhook-secret
+        - name: GVISOR_APP_EMAIL_LINK_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: gvisor-chatgpt-app-secrets
+              key: email-link-secret
         # One MCP operation derives tenant IDs, namespace, S3 and EBS metadata
         # several times. Cache the authenticated registry result briefly; the
         # cache key includes the OIDC identity hash and never crosses tenants.
