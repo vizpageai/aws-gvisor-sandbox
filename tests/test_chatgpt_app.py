@@ -988,8 +988,10 @@ class ChatGptAppTests(unittest.TestCase):
         for amount in (5, 10, 25):
             self.assertIn('class="credit-pack buy-credit', dashboard)
             self.assertIn(f'data-amount="{amount}"', dashboard)
-        # The credits card sits above the usage cards so it is seen first.
-        self.assertLess(dashboard.index('id="credits"'), dashboard.index('class="billing-grid"'))
+        # The credits card lives in the billing panel, after the plan overview.
+        panel = dashboard[dashboard.index('id="billing-panel"'):dashboard.index('id="ebs-panel"')]
+        self.assertIn('id="credits"', panel)
+        self.assertLess(panel.index('class="sub-overview"'), panel.index('id="credits"'))
 
     def test_product_home_is_public_but_dashboard_data_requires_login(self) -> None:
         with patch.dict(
@@ -1028,7 +1030,7 @@ class ChatGptAppTests(unittest.TestCase):
         self.assertIn("$35 compute credit", home.text)
         self.assertIn("Unlimited single-run duration", home.text)
         self.assertIn('data-panel="billing-panel"', server._dashboard_html())
-        self.assertIn("Manage subscription", server._dashboard_html())
+        self.assertIn("Manage billing", server._dashboard_html())
         self.assertIn("default-src 'none'", home.headers["content-security-policy"])
         self.assertIn("font-src 'self'", home.headers["content-security-policy"])
         self.assertEqual(field.status_code, 200)
@@ -1253,6 +1255,86 @@ class ChatGptAppTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"], "promotion code is not valid for this plan")
         stripe.checkout.Session.create.assert_not_called()
+
+    def test_after_login_destination_only_allows_known_targets(self) -> None:
+        self.assertEqual(server._after_login_destination(None), "/dashboard")
+        self.assertEqual(server._after_login_destination("credits"), "/dashboard#credits")
+        self.assertEqual(
+            server._after_login_destination("subscribe:builder:year"),
+            "/dashboard/subscribe?plan=builder&interval=year",
+        )
+        for bad in ("subscribe:free:month", "subscribe:builder:week", "subscribe:builder", "https://evil.example", "subscribe:builder:year:x"):
+            self.assertEqual(server._after_login_destination(bad), "/dashboard", bad)
+
+    def _subscribe(self, path, *, signed_in, stripe=None, record_extra=None):
+        record = {
+            "identity_hash": "identity",
+            "tenant_id": "a" * 24,
+            "namespace": "tenant-" + "a" * 24,
+            "stripe_customer_id": "cus_live",
+            **(record_extra or {}),
+        }
+        if stripe is None:
+            stripe = MagicMock()
+            stripe.checkout.Session.create.return_value = {"url": "https://checkout.stripe.com/c/pay/cs_live_1", "expires_at": 1}
+        env = {
+            "GVISOR_APP_RESOURCE_URL": "https://sandbox.example/mcp",
+            "GVISOR_APP_DEV_TOKEN": "secret",
+            "GVISOR_APP_DASHBOARD_SESSION_SECRET": "d" * 32,
+            "GVISOR_APP_BILLING_ENABLED": "true",
+            "GVISOR_APP_STRIPE_BUILDER_PRICE_ID": "price_builder_month",
+            "GVISOR_APP_STRIPE_BUILDER_YEARLY_PRICE_ID": "price_builder_year",
+            "GVISOR_APP_BILLING_SUCCESS_URL": "https://sandbox.example/billing/success",
+            "GVISOR_APP_BILLING_CANCEL_URL": "https://sandbox.example/billing/cancel",
+            "STRIPE_SECRET_KEY": "rk_live_secret",
+        }
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(server, "_tenant_record", return_value=record),
+            patch.object(server, "stripe_client_module", return_value=stripe),
+        ):
+            app = server.create_app()
+            with TestClient(app.streamable_http_app(), base_url="https://sandbox.example") as client:
+                if signed_in:
+                    client.cookies.set(
+                        server._DASHBOARD_SESSION_COOKIE, server._dashboard_seal({"access_token": "secret"}), path="/dashboard"
+                    )
+                response = client.get(path, follow_redirects=False)
+        return response, stripe
+
+    def test_pricing_link_goes_straight_to_checkout_when_signed_in(self) -> None:
+        response, stripe = self._subscribe("/dashboard/subscribe?plan=builder&interval=year", signed_in=True)
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["location"], "https://checkout.stripe.com/c/pay/cs_live_1")
+        checkout = stripe.checkout.Session.create.call_args.kwargs
+        self.assertEqual(checkout["line_items"], [{"price": "price_builder_year", "quantity": 1}])
+
+    def test_pricing_link_remembers_the_plan_through_sign_in(self) -> None:
+        response, stripe = self._subscribe("/dashboard/subscribe?plan=builder&interval=month", signed_in=False)
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["location"], "/dashboard/login")
+        cookie = response.headers["set-cookie"]
+        self.assertIn("atl_after_login=", cookie)
+        self.assertIn("subscribe:builder:month", cookie)
+        self.assertIn("HttpOnly", cookie)
+        stripe.checkout.Session.create.assert_not_called()
+
+    def test_pricing_link_rejects_bad_plans_and_existing_subscribers(self) -> None:
+        response, stripe = self._subscribe("/dashboard/subscribe?plan=free&interval=month", signed_in=True)
+        self.assertEqual(response.headers["location"], "/#pricing")
+        stripe.checkout.Session.create.assert_not_called()
+        response, stripe = self._subscribe(
+            "/dashboard/subscribe?plan=builder", signed_in=True,
+            record_extra={"stripe_subscription_id": "sub_1", "billing_subscription_status": "active"},
+        )
+        self.assertEqual(response.headers["location"], "/dashboard?notice=subscribed#billing")
+        stripe.checkout.Session.create.assert_not_called()
+
+    def test_pricing_link_never_redirects_off_stripe(self) -> None:
+        stripe = MagicMock()
+        stripe.checkout.Session.create.return_value = {"url": "https://evil.example/pay", "expires_at": 1}
+        response, _ = self._subscribe("/dashboard/subscribe?plan=builder", signed_in=True, stripe=stripe)
+        self.assertEqual(response.headers["location"], "/dashboard?notice=checkout#billing")
 
     def _launch_checkout(self, body, *, record_extra=None, now=1_799_000_000, extra_env=None):
         record = {

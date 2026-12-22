@@ -273,3 +273,34 @@
     }, { threshold: 0.2 }).observe(root);
   }
 })();
+
+// Pricing: switch between monthly and annual prices, and point each plan's
+// button at the matching checkout. Without JavaScript, monthly is shown.
+(() => {
+  const grid = document.querySelector("[data-pricing]");
+  const group = document.querySelector("[data-interval-switch]");
+  if (!grid || !group) return;
+  const buttons = [...group.querySelectorAll("[data-interval]")];
+  const select = (interval) => {
+    grid.dataset.interval = interval;
+    for (const button of buttons) {
+      const on = button.dataset.interval === interval;
+      button.setAttribute("aria-checked", String(on));
+      button.tabIndex = on ? 0 : -1;
+    }
+    for (const link of grid.querySelectorAll("[data-plan-link]")) {
+      link.href = interval === "year" ? link.dataset.year : link.dataset.month;
+    }
+  };
+  for (const button of buttons) {
+    button.addEventListener("click", () => select(button.dataset.interval));
+    button.addEventListener("keydown", (event) => {
+      if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+      event.preventDefault();
+      const next = buttons[(buttons.indexOf(button) + 1) % buttons.length];
+      select(next.dataset.interval);
+      next.focus();
+    });
+  }
+  select(new URLSearchParams(location.search).get("billing") === "annual" ? "year" : "month");
+})();

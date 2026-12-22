@@ -33,21 +33,8 @@ function renderOverview(data) {
   const funded=used+remaining;
   const percent=funded>0 ? Math.min(100, Math.max(0, used/funded*100)) : 0;
   $("#credit-remaining").textContent=formatMoney(remaining);
-  $("#billing-plan").textContent=String(plan.name || plan || "free").replace(/^./,(value)=>value.toUpperCase());
-  const cadence=account.billing_interval==="year" ? " · billed yearly" : account.has_active_subscription ? " · billed monthly" : "";
-  $("#billing-status").textContent=`Subscription: ${account.subscription_status || "none"}${cadence}`;
-  $("#billing-used").textContent=formatMoney(used);
-  $("#billing-remaining").textContent=formatMoney(remaining);
-  $("#billing-included").textContent=formatMoney(account.included_credit_remaining_usd);
-  $("#billing-purchased").textContent=formatMoney(account.purchased_credit_remaining_usd);
-  $("#billing-period").textContent=account.credit_period ? `Billing period ${account.credit_period}` : "Current billing period";
-  $("#usage-fill").style.width=`${percent}%`;
-  $(".usage-track").setAttribute("aria-valuenow", percent.toFixed(1));
-  $("#billing-message").textContent=account.overage_enabled ? "Usage beyond credit may be billed." : "No overage billing. Running compute stops when credit is exhausted.";
-  $("#manage-subscription").hidden=!account.can_manage_subscription;
-  $("#plan-actions").hidden=Boolean(account.has_active_subscription);
   state.launchOffer=data.launch_offer || null;
-  renderPlanPrices();
+  renderBilling(account, used, remaining, percent);
   $("#credit-remaining").closest(".stat")?.classList.toggle("low", remaining<1);
   const sandboxBody=$("#sandbox-rows");
   sandboxBody.innerHTML=data.sandboxes.length ? data.sandboxes.map((item)=>{
@@ -115,38 +102,131 @@ $("#s3-refresh")?.addEventListener("click",loadS3);
 $("#s3-rows")?.addEventListener("click",(event)=>{const button=event.target.closest(".s3-open");if(button)viewS3(button.dataset.path);});
 $("#workspace-open")?.addEventListener("click",viewWorkspace);
 $("#manage-subscription")?.addEventListener("click",()=>openBilling("/dashboard/api/billing/portal"));
-function billingInterval(){
-  return document.querySelector('input[name="billing-interval"]:checked')?.value==="year" ? "year" : "month";
-}
+const PLAN_PRICES={personal:{month:10,year:100},builder:{month:25,year:250},advanced:{month:40,year:400}};
+state.interval="month";
+function billingInterval(){ return state.interval==="year" ? "year" : "month"; }
 function planMoney(value){
   const amount=Number(value);
   return Number.isInteger(amount) ? `$${amount.toLocaleString("en-US")}` : `$${amount.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2})}`;
 }
+function formatDate(seconds){
+  return new Date(seconds*1000).toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"});
+}
+function titleCase(value){ return String(value || "").replace(/^./,(letter)=>letter.toUpperCase()); }
+
+function renderBilling(account, used, remaining, percent){
+  const plan=account.plan || {};
+  const name=typeof plan==="string" ? plan : plan.name || "free";
+  const status=String(account.subscription_status || "none");
+  const paid=Boolean(account.has_active_subscription);
+  const pastDue=["past_due","unpaid","incomplete"].includes(status);
+  $("#billing-plan").textContent=titleCase(name);
+  const badge=$("#billing-badge");
+  badge.className=`pill ${paid ? "ok" : pastDue ? "warn" : "muted"}`;
+  badge.textContent=paid ? (status==="trialing" ? "Trial" : "Active") : pastDue ? "Payment due" : "";
+  badge.hidden=!paid && !pastDue;
+  const yearly=account.billing_interval==="year";
+  const parts=[];
+  if(paid){
+    parts.push(yearly ? "Billed yearly" : "Billed monthly");
+    if(account.renews_at) parts.push(`Renews ${formatDate(account.renews_at)}`);
+  } else if(pastDue){
+    parts.push("Your last payment did not go through. Update your card to keep your plan.");
+  } else {
+    parts.push(`${planMoney(plan.included_credit_usd ?? 0.8)} of compute credit every month`);
+  }
+  $("#billing-status").textContent=parts.join(" · ");
+  const perks=[
+    `${plan.concurrent_sandboxes ?? 1} concurrent sandbox${(plan.concurrent_sandboxes ?? 1)===1 ? "" : "es"}`,
+    plan.max_run_hours ? `${plan.max_run_hours}-hour maximum run` : "Unlimited run duration",
+    plan.gpu ? "GPU access" : "CPU sandboxes",
+    plan.ebs_gib ? `${plan.ebs_gib} GB workspace` : null,
+    `${plan.s3_gib ?? 1} GB object storage`,
+    plan.postgres_mib ? `${plan.postgres_mib>=1024 ? `${plan.postgres_mib/1024} GB` : `${plan.postgres_mib} MB`} PostgreSQL` : null,
+  ].filter(Boolean);
+  $("#plan-perks").innerHTML=perks.map((perk)=>`<li>${escapeHtml(perk)}</li>`).join("");
+  $("#manage-subscription").hidden=!account.can_manage_subscription;
+  $("#manage-subscription").textContent=pastDue ? "Update payment" : "Manage billing";
+  $("#upgrade-link").hidden=paid || pastDue;
+  $("#sub-foot").textContent=paid
+    ? "Change plan, update your card, see invoices, or cancel in the Stripe billing portal. Cancelling keeps your plan until the end of the paid period."
+    : "Payments are handled by Stripe. ATL never sees your card.";
+  $("#plans").hidden=paid || pastDue;
+  $("#billing-used").textContent=formatMoney(used);
+  $("#billing-remaining").textContent=formatMoney(remaining);
+  $("#billing-included").textContent=formatMoney(account.included_credit_remaining_usd);
+  $("#billing-purchased").textContent=formatMoney(account.purchased_credit_remaining_usd);
+  $("#billing-period").textContent=account.credit_period ? `Period ${account.credit_period}` : "";
+  $("#usage-fill").style.width=`${percent}%`;
+  $(".usage-track").setAttribute("aria-valuenow", percent.toFixed(1));
+  const low=remaining<=0 || (used+remaining>0 && remaining/(used+remaining)<0.2);
+  $(".usage-card").classList.toggle("low", low);
+  $("#billing-message").textContent=low
+    ? "Credit is almost gone. Add credits to keep compute running."
+    : "Plan credit is used first, then purchased credit. Purchased credit never expires.";
+  renderPlanPrices();
+}
+
 function renderPlanPrices(){
   const yearly=billingInterval()==="year";
   const offer=state.launchOffer;
-  document.querySelectorAll(".subscribe-plan").forEach((button)=>{
-    const name=button.textContent.split(" · ")[0];
-    const deal=offer?.prices?.[button.dataset.plan];
-    let label=yearly ? `${planMoney(button.dataset.year)}/yr` : `${planMoney(button.dataset.month)}/mo`;
-    if(deal) label=yearly ? `${planMoney(deal.first_year_usd)} first year` : `${planMoney(deal.monthly_usd)}/mo`;
-    button.textContent=`${name} · ${label}`;
+  document.querySelectorAll("[data-dash-interval] [data-interval]").forEach((button)=>{
+    const on=button.dataset.interval===billingInterval();
+    button.setAttribute("aria-checked",String(on)); button.tabIndex=on?0:-1;
+  });
+  $("#annual-save").textContent=offer ? "Save 40%" : "2 months free";
+  document.querySelectorAll(".plan-option").forEach((card)=>{
+    const prices=PLAN_PRICES[card.dataset.plan];
+    const deal=offer?.prices?.[card.dataset.plan];
+    const price=card.querySelector("[data-price]"), was=card.querySelector("[data-was]");
+    const per=card.querySelector("[data-per]"), sub=card.querySelector("[data-sub]");
+    if(yearly){
+      const now=deal ? deal.first_year_usd : prices.year;
+      price.textContent=planMoney(now);
+      was.textContent=planMoney(prices.month*12); was.hidden=false;
+      per.textContent=deal ? "/first year" : "/year";
+      sub.textContent=deal
+        ? `About ${planMoney(Math.round(now/12*100)/100)}/month, then ${planMoney(prices.year)}/year`
+        : `About ${planMoney(Math.round(prices.year/12*100)/100)}/month, 2 months free`;
+    } else {
+      price.textContent=planMoney(deal ? deal.monthly_usd : prices.month);
+      was.textContent=planMoney(prices.month); was.hidden=!deal;
+      per.textContent="/month";
+      sub.textContent=deal ? `For your first ${offer.monthly_discount_months} months, then ${planMoney(prices.month)}/month` : "Billed monthly, cancel any time";
+    }
   });
   const note=$("#launch-offer");
-  if(!note) return;
   note.hidden=!offer;
   if(offer){
     const ends=new Date(offer.ends_at*1000-1000).toLocaleDateString("en-US",{month:"long",day:"numeric",timeZone:"America/Los_Angeles"});
-    note.innerHTML=yearly
-      ? `<strong>Launch offer until ${escapeHtml(ends)}:</strong> first year at ${offer.yearly_saving_vs_monthly_percent}% off twelve monthly payments, then the standard annual price. Applied at checkout; a promo code replaces it.`
-      : `<strong>Launch offer until ${escapeHtml(ends)}:</strong> ${offer.monthly_percent_off}% off for your first ${offer.monthly_discount_months} months, then the standard monthly price. Applied at checkout; a promo code replaces it.`;
+    note.innerHTML=`<strong>Launch offer until ${escapeHtml(ends)}.</strong> ${offer.monthly_percent_off}% off monthly plans for ${offer.monthly_discount_months} months, or ${offer.yearly_saving_vs_monthly_percent}% off your first year. Applied automatically at checkout.`;
   }
 }
-document.querySelectorAll('input[name="billing-interval"]').forEach((input)=>input.addEventListener("change",renderPlanPrices));
+document.querySelectorAll("[data-dash-interval] [data-interval]").forEach((button,index,all)=>{
+  button.addEventListener("click",()=>{state.interval=button.dataset.interval; renderPlanPrices();});
+  button.addEventListener("keydown",(event)=>{
+    if(!["ArrowLeft","ArrowRight"].includes(event.key)) return;
+    event.preventDefault(); const next=all[(index+1)%all.length];
+    state.interval=next.dataset.interval; renderPlanPrices(); next.focus();
+  });
+});
 document.querySelectorAll(".subscribe-plan").forEach((button)=>button.addEventListener("click",()=>{
   const promotionCode=$("#promotion-code")?.value.trim() || "";
-  openBilling("/dashboard/api/billing/checkout",{plan:button.dataset.plan,promotion_code:promotionCode,billing_interval:billingInterval()});
+  const buttons=[...document.querySelectorAll(".subscribe-plan")];
+  buttons.forEach((item)=>{item.disabled=true;});
+  openBilling("/dashboard/api/billing/checkout",{plan:button.dataset.plan,promotion_code:promotionCode,billing_interval:billingInterval()},$("#checkout-message"),buttons);
 }));
+$("#upgrade-link")?.addEventListener("click",(event)=>{
+  event.preventDefault();
+  const plans=$("#plans");
+  plans.scrollIntoView({behavior:matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth",block:"start"});
+  plans.focus({preventScroll:true});
+});
+(()=>{
+  const notices={subscribed:"You already have a subscription. Change plans in Manage billing.",checkout:"Checkout could not be opened. Please choose a plan again."};
+  const notice=notices[new URLSearchParams(location.search).get("notice")];
+  if(notice){ const box=$("#billing-notice"); box.textContent=notice; box.hidden=false; history.replaceState(null,"",location.pathname+location.hash); }
+})();
 function showTab(panelId){
   document.querySelectorAll(".tab,.panel").forEach((element)=>element.classList.remove("active"));
   document.querySelector(`.tab[data-panel="${panelId}"]`)?.classList.add("active");
@@ -161,8 +241,9 @@ function openCredits(){
   card.classList.remove("flash"); void card.offsetWidth; card.classList.add("flash");
 }
 $("#add-credits-stat")?.addEventListener("click",(event)=>{event.preventDefault(); history.replaceState(null,"","#credits"); openCredits();});
-window.addEventListener("hashchange",()=>{if(location.hash==="#credits") openCredits();});
+window.addEventListener("hashchange",()=>{if(location.hash==="#credits") openCredits(); else if(location.hash==="#billing") showTab("billing-panel");});
 if(location.hash==="#credits") requestAnimationFrame(openCredits);
+if(location.hash==="#billing") showTab("billing-panel");
 document.querySelectorAll(".buy-credit").forEach((button)=>button.addEventListener("click",()=>{
   const packs=[...document.querySelectorAll(".buy-credit")];
   packs.forEach((pack)=>{pack.disabled=true;});

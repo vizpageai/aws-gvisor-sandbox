@@ -736,14 +736,96 @@ td strong { color: var(--ink); font-weight: 600; }
 .credit-hint.error { color: var(--danger); }
 @media (max-width: 860px) { .credit-custom { grid-column: 1; } }
 
-.interval-toggle{display:flex;flex-wrap:wrap;gap:8px;align-items:center;border:0;padding:0;margin:16px 0 8px}
-.interval-toggle legend{font-weight:600;margin-right:8px;float:left}
-.interval-toggle label{display:inline-flex;gap:6px;align-items:center;padding:6px 12px;border:1px solid var(--line, #d8d8d8);border-radius:999px;cursor:pointer}
-.interval-toggle label:has(input:checked){border-color:currentColor;font-weight:600}
-.interval-toggle label span{font-size:.82em;opacity:.75;font-weight:400}
-.price-offer{margin:6px 0 10px;font-size:.92em}
-.price-annual { margin: 8px 0 0; color: var(--muted); font-size: 13.5px; }
-.price-top .price-offer { margin: 8px 0 0; padding: 6px 10px; border-radius: 8px; background: var(--accent-soft); color: var(--accent-ink); font-size: 13px; line-height: 1.4; }
-.offer-band { margin: 0 0 22px; padding: 16px 22px; border: 1px solid var(--accent); border-radius: 14px; background: var(--accent-soft); }
-.offer-band p { margin: 4px 0 0; font-size: 15px; }
-.offer-band .eyebrow { color: var(--accent-ink); }
+/* Launch offer bar ------------------------------------------------------ */
+.promo-bar { background: var(--deep); color: var(--on-deep); font-size: 14px; }
+.promo-inner { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px 14px; min-height: 42px; padding-top: 8px; padding-bottom: 8px; text-align: center; }
+.promo-tag { padding: 3px 9px; border-radius: 999px; background: var(--accent); color: #fff; font: 600 11.5px/1.2 var(--sans); letter-spacing: 0.06em; text-transform: uppercase; }
+.promo-text { color: var(--on-deep); }
+.promo-link { color: #fff; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: rgba(255,255,255,.45); white-space: nowrap; }
+.promo-link:hover { text-decoration-color: #fff; }
+
+/* Billing period switch (landing and dashboard) ------------------------ */
+.pricing-controls { display: flex; flex-direction: column; align-items: center; gap: 14px; margin: -14px 0 34px; }
+.interval-switch { display: inline-flex; gap: 4px; padding: 4px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg-sunken); }
+.interval-switch button {
+  display: inline-flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 18px;
+  border: 0; border-radius: 999px; background: transparent; color: var(--muted);
+  font: 500 14.5px/1 var(--sans); cursor: pointer; transition: background-color .15s ease, color .15s ease, box-shadow .15s ease;
+}
+.interval-switch button:hover { color: var(--ink); }
+.interval-switch button[aria-checked="true"] { background: var(--bg-elev); color: var(--ink); box-shadow: 0 1px 2px rgba(14,15,18,.08), 0 0 0 1px var(--line); }
+.interval-switch button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.interval-switch .save { padding: 3px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-ink); font-size: 12px; font-weight: 600; }
+.offer-note { margin: 0; color: var(--ink-2); font-size: 14.5px; text-align: center; }
+.offer-note strong { color: var(--accent-ink); }
+
+/* Price lines ------------------------------------------------------------ */
+.price-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin: 14px 0 0; }
+.price-line strong { font: 600 44px/1 var(--sans); letter-spacing: -0.04em; }
+.price-line s { color: var(--muted); font-size: 18px; text-decoration-thickness: 1.5px; }
+.price-line span { color: var(--muted); }
+.price-sub { min-height: 2.6em; margin: 8px 0 0; color: var(--muted); font-size: 13.5px; line-height: 1.35; }
+[data-pricing][data-interval="month"] .when-year, [data-pricing][data-interval="year"] .when-month { display: none; }
+
+/* Dashboard billing ------------------------------------------------------ */
+.billing-notice { margin: 0 0 16px; padding: 12px 16px; border-radius: 12px; background: var(--accent-soft); color: var(--accent-ink); font-size: 14.5px; }
+.sub-overview { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 16px; }
+.sub-card, .usage-card { display: flex; flex-direction: column; padding: 24px 26px; border: 1px solid var(--line); border-radius: 16px; background: var(--bg); }
+.sub-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.sub-plan { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 10px 0 6px; font: 600 34px/1.05 var(--sans); letter-spacing: -0.03em; }
+.sub-meta { margin: 0; color: var(--muted); font-size: 14.5px; }
+.sub-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px; font: 600 12.5px/1 var(--sans); letter-spacing: 0; }
+.pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.pill.ok { background: var(--ok-soft); color: var(--ok); }
+.pill.warn { background: var(--danger-soft); color: var(--danger); }
+.pill.muted { background: var(--bg-sunken); color: var(--muted); }
+.pill[hidden] { display: none; }
+.perks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 20px; margin: 22px 0 0; padding: 18px 0 0; border-top: 1px solid var(--line); list-style: none; color: var(--ink-2); font-size: 14.5px; }
+.perks li { display: grid; grid-template-columns: 18px 1fr; gap: 8px; align-items: start; }
+.perks li::before { content: ""; width: 14px; height: 14px; margin-top: 3px; border-radius: 50%; background: var(--ok-soft); box-shadow: inset 0 0 0 4px var(--ok-soft), inset 0 0 0 7px var(--ok); }
+.sub-foot { margin: auto 0 0; padding-top: 18px; color: var(--muted); font-size: 13.5px; }
+.usage-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.usage-total { display: flex; align-items: baseline; gap: 8px; margin: 12px 0 0; }
+.usage-total strong { font: 600 38px/1 var(--sans); letter-spacing: -0.03em; }
+.usage-total span { color: var(--muted); font-size: 14.5px; }
+.usage-card .usage-track { margin: 18px 0 18px; height: 10px; }
+.usage-card.low .usage-total strong { color: var(--danger); }
+.usage-legend { display: grid; gap: 10px; margin: 0; }
+.usage-legend div { display: flex; justify-content: space-between; gap: 12px; font-size: 14.5px; }
+.usage-legend dt { color: var(--muted); }
+.usage-legend dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+.usage-note { margin: auto 0 0; padding-top: 16px; color: var(--muted); font-size: 13.5px; }
+.usage-card.low .usage-note { color: var(--danger); }
+
+.plan-picker { margin-top: 18px; padding: 26px; border: 1px solid var(--line); border-radius: 16px; background: var(--bg-sunken); outline: none; }
+.plan-picker[hidden] { display: none; }
+.plan-picker-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
+.plan-picker-head h3 { margin: 0; font: 600 22px/1.2 var(--sans); letter-spacing: -0.02em; }
+.plan-picker-head .lede { margin-top: 6px; font-size: 14.5px; }
+.plan-picker .offer-note { margin: 0 0 16px; padding: 11px 14px; border-radius: 12px; background: var(--accent-soft); text-align: left; }
+.plan-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.plan-option { position: relative; display: flex; flex-direction: column; padding: 22px; border: 1px solid var(--line); border-radius: 14px; background: var(--bg-elev); }
+.plan-option.featured { border-color: var(--accent); box-shadow: var(--shadow); }
+.plan-option .popular { top: -11px; left: 20px; }
+.plan-option h4 { margin: 0; font: 600 16px/1.2 var(--sans); }
+.plan-option .price-line strong { font-size: 36px; }
+.plan-credit { margin: 14px 0 0; padding: 10px 12px; border-radius: 10px; background: var(--bg-sunken); font-size: 14px; font-weight: 600; }
+.plan-option ul { display: grid; gap: 8px; margin: 14px 0 20px; padding: 0; list-style: none; color: var(--ink-2); font-size: 14px; }
+.plan-option li { display: grid; grid-template-columns: 14px 1fr; gap: 8px; }
+.plan-option li::before { content: "–"; color: var(--muted); }
+.plan-option .button { width: 100%; margin-top: auto; }
+details.promo-entry { display: block; max-width: none; margin-top: 16px; }
+details.promo-entry summary { width: fit-content; color: var(--ink-2); font-size: 14.5px; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
+.promo-row { max-width: 360px; margin: 10px 0 6px; }
+.promo-row input { width: 100%; text-transform: uppercase; }
+.plan-picker .credit-message { margin-top: 12px; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+#billing-panel .credit-card { margin-top: 18px; }
+@media (max-width: 980px) {
+  .sub-overview, .plan-options { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 560px) {
+  .perks { grid-template-columns: minmax(0, 1fr); }
+  .sub-card, .usage-card, .plan-picker { padding: 20px; }
+}

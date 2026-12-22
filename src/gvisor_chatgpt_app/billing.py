@@ -218,6 +218,7 @@ class BillingStore:
             "included_credit_remaining_usd": round(included / 1_000_000, 6),
             "purchased_credit_remaining_usd": round(purchased / 1_000_000, 6),
             "credit_period": item.get("billing_credit_period"),
+            "renews_at": int(item["billing_paid_through"]) if item.get("billing_paid_through") else None,
             "billing_interval": str(item.get("billing_interval", "month")),
             "can_manage_subscription": bool(item.get("stripe_customer_id")),
             "has_active_subscription": str(
