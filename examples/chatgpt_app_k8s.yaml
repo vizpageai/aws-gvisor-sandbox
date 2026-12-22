@@ -558,7 +558,7 @@ spec:
       containers:
       - name: router
         # Same release image as the controller.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:043129e8ce109777d7188857a96c90cc6b96f25ad97d37d6bdb49c005dbf234d
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:03d26f8a582c464e3f8ba95bc9793b2a539c9fba3aaa7d0899bf4aaceb27ad17
         command: ["gvisor-app-router"]
         ports:
         - {name: http, containerPort: 8080}
@@ -742,7 +742,7 @@ spec:
       containers:
       - name: mcp
         # Updated to the release digest after the production image is pushed.
-        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:043129e8ce109777d7188857a96c90cc6b96f25ad97d37d6bdb49c005dbf234d
+        image: 045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-chatgpt-app@sha256:03d26f8a582c464e3f8ba95bc9793b2a539c9fba3aaa7d0899bf4aaceb27ad17
         command: ["gvisor-chatgpt-app"]
         ports:
         - name: http
