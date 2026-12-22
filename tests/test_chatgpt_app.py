@@ -957,6 +957,39 @@ class ChatGptAppTests(unittest.TestCase):
         }
         self.assertEqual(expected.difference(names), set())
 
+    def test_add_credits_is_offered_on_the_landing_page_and_dashboard(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "GVISOR_APP_RESOURCE_URL": "https://sandbox.example/mcp",
+                "GVISOR_APP_DEV_TOKEN": "secret",
+                "GVISOR_APP_DASHBOARD_SESSION_SECRET": "d" * 32,
+            },
+            clear=True,
+        ):
+            app = server.create_app()
+            with TestClient(app.streamable_http_app(), base_url="https://sandbox.example") as client:
+                home = client.get("/")
+                credits = client.get("/dashboard/credits", follow_redirects=False)
+            dashboard = server._dashboard_html()
+
+        self.assertIn('class="credit-band"', home.text)
+        self.assertEqual(home.text.count('href="/dashboard/credits"'), 3)
+        # Signed-out visitors sign in first and are remembered for the credits card.
+        self.assertEqual(credits.status_code, 303)
+        self.assertEqual(credits.headers["location"], "/dashboard/login")
+        cookie = credits.headers["set-cookie"]
+        self.assertIn("atl_after_login=credits", cookie)
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("Path=/dashboard", cookie)
+        self.assertIn('id="add-credits-stat"', dashboard)
+        self.assertIn('id="credits"', dashboard)
+        for amount in (5, 10, 25):
+            self.assertIn(f'class="credit-pack buy-credit', dashboard)
+            self.assertIn(f'data-amount="{amount}"', dashboard)
+        # The credits card sits above the usage cards so it is seen first.
+        self.assertLess(dashboard.index('id="credits"'), dashboard.index('class="billing-grid"'))
+
     def test_product_home_is_public_but_dashboard_data_requires_login(self) -> None:
         with patch.dict(
             os.environ,

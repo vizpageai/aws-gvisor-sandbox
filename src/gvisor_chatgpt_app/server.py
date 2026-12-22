@@ -737,6 +737,7 @@ def _write_scope() -> str:
 
 _DASHBOARD_SESSION_COOKIE = "vizpage_sandbox_session"
 _DASHBOARD_OAUTH_COOKIE = "vizpage_sandbox_oauth"
+_DASHBOARD_AFTER_LOGIN_COOKIE = "atl_after_login"
 
 
 def _dashboard_fernet() -> Fernet:
@@ -794,7 +795,7 @@ def _dashboard_headers(*, html_response: bool = False) -> dict[str, str]:
     return headers
 
 
-_ASSET_VERSION = "20261219-vizpage2"
+_ASSET_VERSION = "20261222-credits"
 
 
 def _page_head(title: str, description: str = "", *, script: str | tuple[str, ...] | None = None) -> str:
@@ -1117,6 +1118,7 @@ def _landing_html() -> str:
 <section id="pricing" class="section pricing-section"><div class="shell">
 <div class="section-head"><span class="eyebrow">Pricing</span><h2>Start free. Add power when you need it.</h2><p>Compute is prepaid with no surprise overages. Small CPU usage is $0.08 per hour; GPU and larger CPU profiles use credit at current service rates.</p></div>
 <div class="pricing-grid">{price_cards}</div>
+<div class="credit-band"><div><span class="eyebrow">Compute credits</span><h3>Need more compute? Add credits any time.</h3><p>Top up on any plan, including Free. Packs never expire and are used after your plan&#39;s monthly credit.</p></div><div class="credit-packs"><a class="credit-pack" href="/dashboard/credits"><strong>$5</strong><span>about 62 hours of a small sandbox</span></a><a class="credit-pack featured" href="/dashboard/credits"><strong>$10</strong><span>about 125 hours of a small sandbox</span></a><a class="credit-pack" href="/dashboard/credits"><strong>$25</strong><span>about 312 hours of a small sandbox</span></a></div></div>
 <p class="pricing-note">Credits are metered in 60-second increments. Purchased $5, $10, and $25 credit packs do not expire. Advanced removes the run-duration limit; compute still stops when available credit is exhausted.</p>
 <div class="cta-band"><h2>Your agent is ready when you are.</h2><div class="actions"><a class="button accent" href="/dashboard/login">Create your free account</a><a class="button secondary" href="/support">Talk to us</a></div></div>
 </div></section>
@@ -1132,10 +1134,10 @@ def _dashboard_html() -> str:
         + _site_header(dashboard=True, bordered=True)
         + """<main class="shell">
 <div class="dash-title"><div><span class="eyebrow">Dashboard</span><h1>Your sandboxes</h1></div><p>Compute, storage and billing for your signed-in account. Infrastructure credentials and account identifiers never enter the browser.</p></div>
-<section class="stats"><div class="stat"><span>Sandboxes</span><strong id="sandbox-count">—</strong></div><div class="stat"><span>Persistent volumes</span><strong id="storage-count">—</strong></div><div class="stat"><span>Current plan</span><strong id="plan-name">—</strong></div><div class="stat"><span>Credit remaining</span><strong id="credit-remaining">—</strong></div></section>
-<div class="tabs" role="tablist"><button class="tab active" data-panel="sandboxes-panel">Sandboxes</button><button class="tab" data-panel="billing-panel">Subscription</button><button class="tab" data-panel="ebs-panel">Persistent storage</button><button class="tab" data-panel="s3-panel">Object files</button></div>
+<section class="stats"><div class="stat"><span>Sandboxes</span><strong id="sandbox-count">—</strong></div><div class="stat"><span>Persistent volumes</span><strong id="storage-count">—</strong></div><div class="stat"><span>Current plan</span><strong id="plan-name">—</strong></div><div class="stat stat-credit"><span>Credit remaining</span><strong id="credit-remaining">—</strong><a class="button accent stat-action" id="add-credits-stat" href="#credits">Add credits</a></div></section>
+<div class="tabs" role="tablist"><button class="tab active" data-panel="sandboxes-panel">Sandboxes</button><button class="tab" data-panel="billing-panel">Billing &amp; credits</button><button class="tab" data-panel="ebs-panel">Persistent storage</button><button class="tab" data-panel="s3-panel">Object files</button></div>
 <section id="sandboxes-panel" class="panel active"><div class="toolbar"><div><h2>Compute</h2><p class="lede">Sandboxes created from ChatGPT, Claude, or scheduled jobs.</p></div></div><div class="table-wrap"><table><thead><tr><th>Name</th><th>State</th><th>Storage profile</th><th>Accelerator</th></tr></thead><tbody id="sandbox-rows"><tr><td colspan="4" class="empty">Loading sandboxes…</td></tr></tbody></table></div></section>
-<section id="billing-panel" class="panel"><div class="toolbar"><div><h2>Subscription and usage</h2><p class="lede">Compute stops when remaining prepaid credit reaches zero. No automatic overage charges.</p></div><button id="manage-subscription" class="button secondary" hidden>Manage subscription</button></div><div class="billing-grid"><article class="billing-card"><span class="eyebrow">Plan</span><strong id="billing-plan">—</strong><p id="billing-status">Loading subscription status…</p></article><article class="billing-card"><span class="eyebrow">Used this period</span><strong id="billing-used">—</strong><p id="billing-period">Current billing period</p></article><article class="billing-card"><span class="eyebrow">Remaining credit</span><strong id="billing-remaining">—</strong><p><span id="billing-included">—</span> included + <span id="billing-purchased">—</span> purchased</p></article></div><div class="usage-track" role="meter" aria-label="Compute credit used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="usage-fill"></span></div><p id="billing-message" class="lede"></p><div id="plan-actions"><div class="promo-entry"><label for="promotion-code">Promo code <span>(optional)</span></label><input id="promotion-code" maxlength="80" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Enter code before choosing Advanced"></div><div class="plan-actions"><button class="button secondary subscribe-plan" data-plan="personal">Personal · $10/mo</button><button class="button secondary subscribe-plan" data-plan="builder">Builder · $25/mo</button><button class="button subscribe-plan" data-plan="advanced">Advanced · $40/mo</button></div></div><div id="credit-actions"><p class="lede">Add prepaid compute credit. Credit packs do not expire.</p><div class="plan-actions"><button class="button secondary buy-credit" data-amount="5">Add $5 credit</button><button class="button secondary buy-credit" data-amount="10">Add $10 credit</button><button class="button secondary buy-credit" data-amount="25">Add $25 credit</button></div></div></section>
+<section id="billing-panel" class="panel"><div class="toolbar"><div><h2>Billing and credits</h2><p class="lede">Compute stops when remaining prepaid credit reaches zero. No automatic overage charges.</p></div><button id="manage-subscription" class="button secondary" hidden>Manage subscription</button></div><div id="credits" class="credit-card" tabindex="-1"><div><span class="eyebrow">Add credits</span><h3>Top up compute credit</h3><p class="lede">Works on every plan, including Free. Packs never expire and are used after your plan&#39;s monthly credit. Secure checkout by Stripe.</p></div><div class="credit-packs"><button class="credit-pack buy-credit" data-amount="5"><strong>$5</strong><span>about 62 hours of a small sandbox</span></button><button class="credit-pack buy-credit featured" data-amount="10"><strong>$10</strong><span>about 125 hours of a small sandbox</span></button><button class="credit-pack buy-credit" data-amount="25"><strong>$25</strong><span>about 312 hours of a small sandbox</span></button></div><p id="credit-message" class="credit-message" role="status" aria-live="polite"></p></div><div class="billing-grid"><article class="billing-card"><span class="eyebrow">Plan</span><strong id="billing-plan">—</strong><p id="billing-status">Loading subscription status…</p></article><article class="billing-card"><span class="eyebrow">Used this period</span><strong id="billing-used">—</strong><p id="billing-period">Current billing period</p></article><article class="billing-card"><span class="eyebrow">Remaining credit</span><strong id="billing-remaining">—</strong><p><span id="billing-included">—</span> included + <span id="billing-purchased">—</span> purchased</p></article></div><div class="usage-track" role="meter" aria-label="Compute credit used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="usage-fill"></span></div><p id="billing-message" class="lede"></p><div id="plan-actions"><div class="promo-entry"><label for="promotion-code">Promo code <span>(optional)</span></label><input id="promotion-code" maxlength="80" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Enter code before choosing Advanced"></div><div class="plan-actions"><button class="button secondary subscribe-plan" data-plan="personal">Personal · $10/mo</button><button class="button secondary subscribe-plan" data-plan="builder">Builder · $25/mo</button><button class="button subscribe-plan" data-plan="advanced">Advanced · $40/mo</button></div></div></section>
 <section id="ebs-panel" class="panel"><div class="toolbar"><div><h2>Persistent workspaces</h2><p class="lede">Volumes are visible only through sandboxes that currently own the attachment.</p></div></div><div class="table-wrap"><table><thead><tr><th>Storage</th><th>Size</th><th>State</th><th>Attached sandbox</th></tr></thead><tbody id="storage-rows"><tr><td colspan="4" class="empty">Loading storage…</td></tr></tbody></table></div><div class="toolbar spaced"><div><h2>Read workspace text</h2><p class="lede">Preview a text file from a running sandbox with persistent storage.</p></div><div class="controls"><select id="workspace-sandbox" aria-label="Sandbox"><option value="">Select a sandbox</option></select><input id="workspace-path" value="README.md" aria-label="Workspace path"><button id="workspace-open" class="button">Open</button></div></div><pre id="workspace-viewer" class="viewer">Choose a running sandbox and enter a relative path inside /workspace.</pre></section>
 <section id="s3-panel" class="panel"><div class="toolbar"><div><h2>Object files</h2><p class="lede">Private files saved by your sandboxes and assistant.</p></div><div class="controls"><input id="s3-prefix" placeholder="Optional prefix" aria-label="Object prefix"><button id="s3-refresh" class="button">Browse</button></div></div><div class="table-wrap"><table><thead><tr><th>Path</th><th>Size</th><th>Modified</th></tr></thead><tbody id="s3-rows"><tr><td colspan="3" class="empty">Loading files…</td></tr></tbody></table></div><pre id="s3-viewer" class="viewer">Select a UTF-8 text object to preview up to 1 MB.</pre></section>
 </main>
@@ -3961,8 +3963,10 @@ def create_app() -> FastMCP:
         if access is None or _read_scope() not in access.scopes:
             return Response("The sign-in token is not authorized for this dashboard.", status_code=403)
         max_age = min(3600, max(60, int(token_payload.get("expires_in", 3600))))
-        response = RedirectResponse("/dashboard", status_code=303)
+        destination = "/dashboard#credits" if request.cookies.get(_DASHBOARD_AFTER_LOGIN_COOKIE) == "credits" else "/dashboard"
+        response = RedirectResponse(destination, status_code=303)
         response.delete_cookie(_DASHBOARD_OAUTH_COOKIE, path="/dashboard/callback")
+        response.delete_cookie(_DASHBOARD_AFTER_LOGIN_COOKIE, path="/dashboard")
         response.set_cookie(
             _DASHBOARD_SESSION_COOKIE,
             _dashboard_seal({"access_token": access_token}),
@@ -3982,6 +3986,23 @@ def create_app() -> FastMCP:
         )
         response = RedirectResponse(f"{_cognito_url('logout')}?{query}", status_code=302)
         response.delete_cookie(_DASHBOARD_SESSION_COOKIE, path="/dashboard")
+        return response
+
+    @app.custom_route("/dashboard/credits", methods=["GET"], name="dashboard-credits", include_in_schema=False)
+    async def dashboard_credits(request: Request) -> Response:
+        """Open the Add credits card, signing in first when needed."""
+        if await dashboard_access(request) is not None:
+            return RedirectResponse("/dashboard#credits", status_code=303)
+        response = RedirectResponse("/dashboard/login", status_code=303)
+        response.set_cookie(
+            _DASHBOARD_AFTER_LOGIN_COOKIE,
+            "credits",
+            max_age=900,
+            secure=True,
+            httponly=True,
+            samesite="lax",
+            path="/dashboard",
+        )
         return response
 
     @app.custom_route("/dashboard", methods=["GET"], name="dashboard", include_in_schema=False)

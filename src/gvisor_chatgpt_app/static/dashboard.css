@@ -687,3 +687,39 @@ td strong { color: var(--ink); font-weight: 600; }
 }
 .turn-panel { min-height: 360px; }
 @media (max-width: 860px) { .turn-panel { min-height: 0; } }
+
+/* Add credits: landing pricing band and dashboard card */
+.credit-band, .credit-card {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap: 28px; align-items: center;
+  padding: 26px 28px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-sunken);
+}
+.credit-band { margin-top: 22px; }
+.credit-card { margin: 18px 0; outline: none; }
+.credit-card.flash { animation: credit-flash 1.4s ease-out; }
+@keyframes credit-flash { from { box-shadow: 0 0 0 4px var(--accent-soft); border-color: var(--accent); } to { box-shadow: 0 0 0 0 transparent; } }
+.credit-band h3, .credit-card h3 { margin: 6px 0 6px; font: 600 22px/1.25 var(--sans); letter-spacing: -0.02em; }
+.credit-band p { color: var(--muted); font-size: 14.5px; margin: 0; }
+.credit-card .lede { margin: 0; font-size: 14.5px; }
+.credit-packs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.credit-pack {
+  display: grid; gap: 4px; padding: 16px 18px; text-align: left; font: inherit; color: var(--ink); text-decoration: none;
+  background: var(--bg-elev); border: 1px solid var(--line-strong); border-radius: 14px; cursor: pointer;
+  transition: border-color .15s, transform .15s, box-shadow .15s;
+}
+.credit-pack strong { font: 600 26px/1.1 var(--sans); letter-spacing: -0.03em; }
+.credit-pack span { color: var(--muted); font-size: 13px; }
+.credit-pack.featured { border-color: var(--accent); }
+.credit-pack:hover { border-color: var(--ink); transform: translateY(-1px); box-shadow: var(--shadow); }
+.credit-pack:focus-visible { outline: 3px solid var(--accent-soft); outline-offset: 2px; border-color: var(--accent); }
+.credit-pack:disabled { opacity: .6; cursor: progress; transform: none; }
+.stat-credit { display: grid; align-content: start; }
+.stat-action { justify-self: start; margin-top: 12px; padding: 7px 14px; font-size: 14px; }
+.stat.low { border-color: var(--accent); background: var(--accent-soft); }
+@media (max-width: 860px) {
+  .credit-band, .credit-card { grid-template-columns: 1fr; gap: 18px; padding: 22px; }
+}
+@media (max-width: 520px) { .credit-packs { grid-template-columns: 1fr; } }
+@media (prefers-reduced-motion: reduce) { .credit-card.flash { animation: none; } .credit-pack { transition: none; } .credit-pack:hover { transform: none; } }
+.credit-message { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 14px; }
+.credit-message:empty { display: none; }
+.credit-message.error { color: var(--danger); }

@@ -45,6 +45,7 @@ function renderOverview(data) {
   $("#billing-message").textContent=account.overage_enabled ? "Usage beyond credit may be billed." : "No overage billing. Running compute stops when credit is exhausted.";
   $("#manage-subscription").hidden=!account.can_manage_subscription;
   $("#plan-actions").hidden=Boolean(account.has_active_subscription);
+  $("#credit-remaining").closest(".stat")?.classList.toggle("low", remaining<1);
   const sandboxBody=$("#sandbox-rows");
   sandboxBody.innerHTML=data.sandboxes.length ? data.sandboxes.map((item)=>{
     const storageProfile=item.storage?.type === "persistent" ? "Persistent" : item.storage?.type === "disposable" ? "Disposable" : "Temporary";
@@ -57,8 +58,7 @@ function renderOverview(data) {
   select.innerHTML=`<option value="">Select a sandbox</option>`+data.sandboxes.filter((item)=>item.ready&&persistentSandboxes.has(item.sandbox)).map((item)=>`<option value="${escapeHtml(item.sandbox)}">${escapeHtml(item.sandbox)}</option>`).join("");
 }
 
-async function openBilling(path, body={}) {
-  const message=$("#billing-message");
+async function openBilling(path, body={}, message=$("#billing-message"), buttons=[]) {
   message.classList.remove("error");
   message.textContent="Opening Stripe…";
   try {
@@ -69,6 +69,7 @@ async function openBilling(path, body={}) {
   } catch(error) {
     message.textContent=error.message;
     message.classList.add("error");
+    buttons.forEach((button)=>{button.disabled=false;});
   }
 }
 
@@ -115,7 +116,25 @@ document.querySelectorAll(".subscribe-plan").forEach((button)=>button.addEventLi
   const promotionCode=$("#promotion-code")?.value.trim() || "";
   openBilling("/dashboard/api/billing/checkout",{plan:button.dataset.plan,promotion_code:promotionCode});
 }));
+function showTab(panelId){
+  document.querySelectorAll(".tab,.panel").forEach((element)=>element.classList.remove("active"));
+  document.querySelector(`.tab[data-panel="${panelId}"]`)?.classList.add("active");
+  document.getElementById(panelId)?.classList.add("active");
+}
+function openCredits(){
+  const card=$("#credits");
+  if(!card) return;
+  showTab("billing-panel");
+  card.scrollIntoView({behavior:matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth",block:"center"});
+  card.focus({preventScroll:true});
+  card.classList.remove("flash"); void card.offsetWidth; card.classList.add("flash");
+}
+$("#add-credits-stat")?.addEventListener("click",(event)=>{event.preventDefault(); history.replaceState(null,"","#credits"); openCredits();});
+window.addEventListener("hashchange",()=>{if(location.hash==="#credits") openCredits();});
+if(location.hash==="#credits") requestAnimationFrame(openCredits);
 document.querySelectorAll(".buy-credit").forEach((button)=>button.addEventListener("click",()=>{
-  openBilling("/dashboard/api/billing/credits",{amount_usd:Number(button.dataset.amount)});
+  const packs=[...document.querySelectorAll(".buy-credit")];
+  packs.forEach((pack)=>{pack.disabled=true;});
+  openBilling("/dashboard/api/billing/credits",{amount_usd:Number(button.dataset.amount)},$("#credit-message"),packs);
 }));
 if($("#sandbox-rows")){ loadOverview(); loadS3(); }
