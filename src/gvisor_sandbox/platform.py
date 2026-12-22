@@ -1664,6 +1664,10 @@ class SandboxPlatform:
         # node whose memory capacity differs from where it was taken.
         requests = {"cpu": spec.resources.cpu, "memory": spec.resources.memory}
         limits: dict[str, str] = dict(requests)
+        if spec.resources.burst_cpu:
+            limits["cpu"] = spec.resources.burst_cpu
+        if spec.resources.burst_memory:
+            limits["memory"] = spec.resources.burst_memory
         if spec.resources.ephemeral_storage:
             requests["ephemeral-storage"] = spec.resources.ephemeral_storage
             limits["ephemeral-storage"] = spec.resources.ephemeral_storage
@@ -2155,7 +2159,8 @@ class SandboxPlatform:
         # Sandboxes created before sandboxes became Guaranteed QoS persisted
         # cpu_limit and memory_limit. Those fields no longer exist, so drop any
         # key the dataclass does not define instead of failing to read an
-        # existing sandbox.
+        # existing sandbox. Burst ceilings deliberately use different names
+        # (burst_cpu, burst_memory) so those legacy values are never revived.
         stored_resources = raw.pop("resources")
         known = {field.name for field in fields(ComputeResources)}
         raw["resources"] = ComputeResources(**{key: value for key, value in stored_resources.items() if key in known})

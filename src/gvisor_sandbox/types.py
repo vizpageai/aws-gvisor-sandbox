@@ -149,6 +149,11 @@ class ComputeResources:
     cpu: str = "500m"
     memory: str = "2Gi"
     ephemeral_storage: str | None = "4Gi"
+    # Optional burst ceilings. Leaving both unset keeps requests == limits
+    # (Guaranteed). Setting them makes the pod Burstable, which is only safe
+    # for workloads that are never checkpointed, such as published app copies.
+    burst_cpu: str | None = None
+    burst_memory: str | None = None
 
 
 @dataclass(frozen=True)

@@ -949,6 +949,7 @@ class ChatGptAppTests(unittest.TestCase):
             "expose_sandbox_app",
             "deploy_sandbox_app",
             "scale_deployed_app",
+            "configure_deployed_app",
             "delete_deployed_app",
         }
         self.assertEqual(expected.difference(names), set())

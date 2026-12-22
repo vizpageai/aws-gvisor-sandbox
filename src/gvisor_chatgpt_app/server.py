@@ -53,9 +53,13 @@ from gvisor_sandbox import (
 
 from . import images as sandbox_images
 from .app_exposure import (
+    APP_PAUSED_ANNOTATION,
+    APP_SIZES,
     PublicApp,
     PublicAppResources,
     PublicAppStore,
+    app_rate_microusd_hour,
+    authorize_app_size,
     deployments_enabled,
     preview_expiration,
     previews_enabled,
@@ -202,7 +206,7 @@ GPU_IMAGE_DESCRIPTIONS = {
     ),
 }
 DEFAULT_CODEX_IMAGE = "045064753427.dkr.ecr.us-east-1.amazonaws.com/gvisor-sandbox-environments@sha256:ca7ee2bcd059fbeac67d706502611a1a1754f5668973b2b2e0f6e3a04bb1350f"
-TENANT_RESOURCES_VERSION = "20261221.1"
+TENANT_RESOURCES_VERSION = "20261222.1"
 NEUTRAL_POOL_NAMESPACE_DEFAULT = "gvisor-instant-pool"
 LEGACY_PROVIDER_ENVIRONMENT = (
     "AWS_REGION",
@@ -507,6 +511,25 @@ def _plan_ttl(selected: Plan, configured: int) -> int | None:
     if selected.max_run_seconds is None:
         return None
     return min(configured, selected.max_run_seconds)
+
+
+def _public_app_replica_ceiling() -> int:
+    maximum = int(os.getenv("GVISOR_APP_PUBLIC_APP_MAX_REPLICAS", "10"))
+    if not 1 <= maximum <= 20:
+        raise RuntimeError("public application replica limit must be between 1 and 20")
+    return maximum
+
+
+def _clear_app_pause(platform: SandboxPlatform, deployment: str) -> None:
+    """Let the app router wake an app again once its owner has acted on it."""
+
+    try:
+        platform._apps_api().patch_namespaced_deployment(
+            deployment, platform.namespace, {"metadata": {"annotations": {APP_PAUSED_ANNOTATION: None}}}
+        )
+    except Exception as exc:
+        if getattr(exc, "status", None) != 404:
+            raise
 
 
 def _active_sandbox_count(exclude_alias: str | None = None) -> int:
@@ -2364,7 +2387,13 @@ def _meter_running_sandboxes_once(now: int | None = None) -> int:
         if started_at is None:
             continue
         pod_labels = dict(pod.metadata.labels or {})
-        started = int(pod_labels.get("gvisor-sandbox/billing-started", int(started_at.timestamp())))
+        app_copy = pod_labels.get("gvisor-sandbox/public-app-kind") == "deployment"
+        if app_copy:
+            # App copies sleep and wake; billing starts at the current wake so
+            # the time a copy spent asleep is never charged.
+            started = int(started_at.timestamp())
+        else:
+            started = int(pod_labels.get("gvisor-sandbox/billing-started", int(started_at.timestamp())))
         selected = billing_plan(plan_name)
         expires = started + selected.max_run_seconds if selected.max_run_seconds is not None else None
         bill_through = min(through, expires) if expires is not None else through
@@ -2377,6 +2406,13 @@ def _meter_running_sandboxes_once(now: int | None = None) -> int:
         if funded and (expires is None or through < expires):
             continue
         try:
+            if app_copy and not funded:
+                # Keep the app router from waking it again until the owner acts.
+                apps.patch_namespaced_deployment(
+                    sandbox,
+                    pod.metadata.namespace,
+                    {"metadata": {"annotations": {APP_PAUSED_ANNOTATION: "credit"}}},
+                )
             apps.patch_namespaced_deployment_scale(sandbox, pod.metadata.namespace, {"spec": {"replicas": 0}})
         except Exception as exc:
             if getattr(exc, "status", None) != 404:
@@ -2723,7 +2759,9 @@ def _ensure_tenant_resources(
                         type="Container",
                         default={"cpu": "500m", "memory": "2Gi"},
                         default_request={"cpu": "500m", "memory": "2Gi"},
-                        max={"cpu": "4", "memory": "16Gi"},
+                        # Large enough for a 64 vCPU Advanced sandbox and a
+                        # 16 vCPU / 32 GiB app copy; plans cap sizes below this.
+                        max={"cpu": "64", "memory": "32Gi"},
                     )
                 ]
             ),
@@ -6370,8 +6408,22 @@ explicitly included in your subscription.
                 build_command: list[str] | None = None,
                 build_path: str | None = None,
                 health_path: str = "/",
+                cpu: float = 0.1,
+                always_on: bool = False,
+                autoscale: bool = False,
+                max_replicas: int = 3,
             ) -> dict[str, Any]:
                 """Publish an app from a sandbox as a production copy on a public URL that anyone can open.
+
+                Size: cpu is the vCPU reserved and billed per copy: 0.1 (default, 256 MiB), 0.25 (512 MiB),
+                0.5 (1 GiB) or 1 (2 GiB) on every plan; 2, 4, 8 or 16 (2 GiB per vCPU) on the Advanced plan
+                only. Copies under 1 vCPU may burst to 1 vCPU / 2 GiB when spare capacity allows, at no extra
+                charge. Copies are billed per second at the reserved vCPU rate only while running.
+
+                By default the app sleeps after 15 minutes without requests and wakes on the next request
+                (the first request waits a few seconds). Set always_on=true to keep one copy running. Set
+                autoscale=true to add copies under CPU load, up to max_replicas. Change these later with
+                configure_deployed_app.
 
                 Optionally runs build_command in the source sandbox first (it can change files there), packages
                 source_path, and starts the app in a separate restricted sandbox. Remove the public deployment with
@@ -6396,6 +6448,11 @@ explicitly included in your subscription.
                     or any(not value or len(value) > 4096 or "\x00" in value for value in build_command)
                 ):
                     raise ValueError("build_command must contain 1-32 valid arguments")
+                size_key = authorize_app_size(cpu, _effective_plan(_tenant_record()).name)
+                app_size = APP_SIZES[size_key]
+                replica_ceiling = _public_app_replica_ceiling()
+                if autoscale and not 2 <= int(max_replicas) <= replica_ceiling:
+                    raise ValueError(f"max_replicas must be between 2 and {replica_ceiling} when autoscale is on")
                 store = _public_app_store()
                 try:
                     store.get(_tenant_id(), name)
@@ -6474,8 +6531,6 @@ explicitly included in your subscription.
                 workspace_gib = int(os.getenv("GVISOR_APP_PUBLIC_APP_WORKSPACE_GIB", "4"))
                 if not 1 <= workspace_gib <= 20:
                     raise RuntimeError("production application workspace must be between 1 and 20 GiB")
-                memory = source_spec.resources.memory
-                memory_gib = int(memory.removesuffix("Gi")) if memory.endswith("Gi") else 2
                 production_start_command = _production_start_command(selected_source_path, start_command)
                 encoded_start_command = base64.b64encode(
                     f"exec {shlex.join(production_start_command)}".encode()
@@ -6497,19 +6552,17 @@ explicitly included in your subscription.
                     },
                     database_proxy=_database_proxy(target_record),
                     ephemeral_workspace=EphemeralWorkspace(size_gib=workspace_gib),
-                    resources=replace(
-                        source_spec.resources,
+                    resources=ComputeResources(
+                        cpu=app_size.cpu,
+                        memory=app_size.memory,
                         ephemeral_storage=f"{workspace_gib + 1}Gi",
+                        burst_cpu=app_size.burst_cpu,
+                        burst_memory=app_size.burst_memory,
                     ),
                     node_selector=dict(source_spec.node_selector),
                     labels={
                         **_sandbox_labels(),
-                        **_billing_labels(
-                            selected,
-                            hourly_rate_microusd(
-                                cpu=_billable_cpu(source_spec.resources.cpu), memory_gib=memory_gib
-                            ),
-                        ),
+                        **_billing_labels(selected, app_rate_microusd_hour(size_key)),
                         "gvisor-sandbox/startup-class": "application",
                         "gvisor-sandbox/storage": "ephemeral",
                         "gvisor-sandbox/public-app": public_id,
@@ -6552,6 +6605,11 @@ explicitly included in your subscription.
                     start_command=production_start_command,
                     storage=None,
                     replicas=1,
+                    size=size_key,
+                    always_on=bool(always_on),
+                    autoscale=bool(autoscale),
+                    min_replicas=1,
+                    max_replicas=int(max_replicas) if autoscale else 1,
                 )
                 try:
                     # A previous owner can finish between the initial name check
@@ -6604,9 +6662,7 @@ explicitly included in your subscription.
                     item = _public_app_store().get(_tenant_id(), app_name)
                     if item.kind != "deployment":
                         raise ValueError("temporary sandbox previews cannot be scaled")
-                    maximum = int(os.getenv("GVISOR_APP_PUBLIC_APP_MAX_REPLICAS", "10"))
-                    if not 1 <= maximum <= 20:
-                        raise RuntimeError("public application replica limit must be between 1 and 20")
+                    maximum = _public_app_replica_ceiling()
                     desired = int(replicas)
                     if not 1 <= desired <= maximum:
                         raise ValueError(f"replicas must be between 1 and {maximum}")
@@ -6634,6 +6690,19 @@ explicitly included in your subscription.
                         expected_replicas=item.replicas,
                     )
                     platform = _platform()
+                    if updated.routed:
+                        # A fixed count replaces autoscaling; sleeping still follows always_on.
+                        updated = store.update_settings(
+                            _tenant_id(),
+                            item.name,
+                            always_on=updated.always_on,
+                            autoscale=False,
+                            min_replicas=desired,
+                            max_replicas=desired,
+                            replicas=desired,
+                        )
+                        PublicAppResources.from_platform(platform).apply(updated)
+                        _clear_app_pause(platform, item.internal_sandbox)
                     try:
                         platform.scale_replicated(item.internal_sandbox, desired, wait=True, timeout_seconds=600)
                     except Exception:
@@ -6647,6 +6716,93 @@ explicitly included in your subscription.
                         except Exception:
                             LOGGER.exception("failed to roll back application desired replica count")
                         raise
+                    return updated.public()
+
+            if scaling_enabled():
+
+                @app.tool(
+                    title="Configure deployed app",
+                    annotations=OPEN_WORLD_WRITE,
+                    meta=write_auth,
+                    structured_output=True,
+                )
+                @_offload
+                def configure_deployed_app(
+                    app_name: str,
+                    always_on: bool | None = None,
+                    autoscale: bool | None = None,
+                    min_replicas: int | None = None,
+                    max_replicas: int | None = None,
+                ) -> dict[str, Any]:
+                    """Change whether a deployed app sleeps when idle and whether it autoscales.
+
+                    always_on=false (the default for new apps) lets the app sleep after 15 minutes without
+                    requests and wake on the next one; always_on=true keeps min_replicas copies running.
+                    autoscale=true adds copies under CPU load between min_replicas and max_replicas.
+                    Omitted settings keep their current values. To change the vCPU size, redeploy the app.
+                    """
+                    _require_scope(_write_scope())
+                    store = _public_app_store()
+                    item = store.get(_tenant_id(), app_name)
+                    if item.kind != "deployment":
+                        raise ValueError("temporary sandbox previews cannot be configured")
+                    if not item.routed:
+                        raise ValueError("this app was published before sleep and autoscale settings; redeploy it first")
+                    new_always_on = item.always_on if always_on is None else bool(always_on)
+                    new_autoscale = item.autoscale if autoscale is None else bool(autoscale)
+                    new_min = int(min_replicas) if min_replicas is not None else item.min_replicas
+                    ceiling = _public_app_replica_ceiling()
+                    if new_autoscale:
+                        default_max = item.max_replicas if item.autoscale else max(3, new_min + 1)
+                        new_max = int(max_replicas) if max_replicas is not None else default_max
+                        if not 1 <= new_min < new_max <= ceiling:
+                            raise ValueError(
+                                f"autoscale needs 1 <= min_replicas < max_replicas <= {ceiling}"
+                            )
+                        fixed = new_min
+                    else:
+                        if max_replicas is not None:
+                            raise ValueError("max_replicas applies only when autoscale is on")
+                        fixed = new_min if min_replicas is not None else (item.replicas if not item.autoscale else item.min_replicas)
+                        if not 1 <= fixed <= ceiling:
+                            raise ValueError(f"min_replicas must be between 1 and {ceiling}")
+                        new_min = new_max = fixed
+
+                    record = _tenant_record()
+                    selected = _effective_plan(record)
+                    if billing_enabled():
+                        _billing_store().require_credit(record)
+                    other_replicas = sum(
+                        max(0, public_app.replicas - 1)
+                        for public_app in store.list(_tenant_id())
+                        if public_app.kind == "deployment" and public_app.name != item.name
+                    )
+                    active_slots = _active_sandbox_count(exclude_alias=item.sandbox) + other_replicas
+                    if active_slots + new_max > selected.concurrent_sandboxes:
+                        raise PermissionError(
+                            f"{selected.name} permits {selected.concurrent_sandboxes} concurrent compute replicas"
+                        )
+
+                    updated = store.update_settings(
+                        _tenant_id(),
+                        item.name,
+                        always_on=new_always_on,
+                        autoscale=new_autoscale,
+                        min_replicas=new_min,
+                        max_replicas=new_max,
+                        replicas=fixed,
+                    )
+                    platform = _platform()
+                    PublicAppResources.from_platform(platform).apply(updated)
+                    _clear_app_pause(platform, item.internal_sandbox)
+                    scale = platform._apps_api().read_namespaced_deployment_scale(
+                        item.internal_sandbox, platform.namespace
+                    )
+                    current = int(scale.spec.replicas or 0)
+                    # Running copies move to the new fixed count; a sleeping app stays
+                    # asleep unless it must now be always on.
+                    if (current > 0 and not new_autoscale and current != fixed) or (current == 0 and new_always_on):
+                        platform.scale_replicated(item.internal_sandbox, fixed, wait=False)
                     return updated.public()
 
             @app.tool(title="Delete deployed app", annotations=DELETE, meta=write_auth, structured_output=True)

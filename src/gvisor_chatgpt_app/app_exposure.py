@@ -20,6 +20,90 @@ APP_DEPLOYMENT_RESERVATION_PREFIX = "APP_DEPLOYMENT#"
 SAFE_APP_RE = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,22}[a-z0-9])?")
 PUBLIC_ID_RE = re.compile(r"[a-f0-9]{16}")
 RESERVED_PORTS = {2375, 2376, 5432}
+
+# Published app copies are routed through the shared app router, which wakes a
+# sleeping copy on the first request and puts it back to sleep when idle.
+ROUTED_LABEL = "sandbox.gvisor.dev/app-routed"
+PUBLIC_APP_LABEL = "sandbox.gvisor.dev/public-app"
+ROUTE_HOSTNAME_ANNOTATION = "sandbox.gvisor.dev/app-hostname"
+ROUTE_DEPLOYMENT_ANNOTATION = "sandbox.gvisor.dev/app-deployment"
+ROUTE_ALWAYS_ON_ANNOTATION = "sandbox.gvisor.dev/app-always-on"
+ROUTE_MIN_REPLICAS_ANNOTATION = "sandbox.gvisor.dev/app-min-replicas"
+ROUTE_IDLE_SECONDS_ANNOTATION = "sandbox.gvisor.dev/app-idle-seconds"
+ROUTE_LAST_REQUEST_ANNOTATION = "sandbox.gvisor.dev/app-last-request"
+# Set on the app's Deployment when billing stopped it; the router will not wake
+# a paused app until its owner changes its settings or scale.
+APP_PAUSED_ANNOTATION = "sandbox.gvisor.dev/app-paused"
+
+
+@dataclass(frozen=True)
+class AppSize:
+    """A reserved app copy size; small sizes may burst to 1 vCPU / 2 GiB."""
+
+    cpu: str
+    memory: str
+    vcpu: float
+    burst_cpu: str | None = None
+    burst_memory: str | None = None
+
+
+APP_SIZES: dict[str, AppSize] = {
+    "0.1": AppSize("100m", "256Mi", 0.1, "1", "2Gi"),
+    "0.25": AppSize("250m", "512Mi", 0.25, "1", "2Gi"),
+    "0.5": AppSize("500m", "1Gi", 0.5, "1", "2Gi"),
+    "1": AppSize("1", "2Gi", 1.0),
+    "2": AppSize("2", "4Gi", 2.0),
+    "4": AppSize("4", "8Gi", 4.0),
+    "8": AppSize("8", "16Gi", 8.0),
+    "16": AppSize("16", "32Gi", 16.0),
+}
+DEFAULT_APP_SIZE = "0.1"
+
+
+def app_size_key(cpu: float | str) -> str:
+    """Normalize a requested vCPU amount to an APP_SIZES key."""
+
+    try:
+        value = float(cpu)
+    except (TypeError, ValueError):
+        raise ValueError("cpu must be a number") from None
+    for key, size in APP_SIZES.items():
+        if abs(size.vcpu - value) < 1e-9:
+            return key
+    raise ValueError("cpu must be one of " + ", ".join(APP_SIZES))
+
+
+def max_app_vcpu(plan_name: str) -> float:
+    """Every plan may reserve up to 1 vCPU per copy; Advanced up to 16."""
+
+    default = "16" if plan_name == "advanced" else "1"
+    value = float(os.getenv(f"GVISOR_APP_{plan_name.upper()}_MAX_APP_CPU", default))
+    if not 0.1 <= value <= 16:
+        raise ValueError("maximum app vCPU must be between 0.1 and 16")
+    return value
+
+
+def authorize_app_size(cpu: float | str, plan_name: str) -> str:
+    key = app_size_key(cpu)
+    limit = max_app_vcpu(plan_name)
+    if APP_SIZES[key].vcpu > limit:
+        hint = "" if plan_name == "advanced" else "; the Advanced plan allows up to 16"
+        raise PermissionError(f"this account allows at most {limit:g} vCPU per app copy{hint}")
+    return key
+
+
+def app_rate_microusd_hour(size_key: str) -> int:
+    """Per-copy price: the reserved vCPU, pro-rata, at the small vCPU-hour rate."""
+
+    per_vcpu = int(os.getenv("GVISOR_APP_CPU_SMALL_RATE_MICROUSD_HOUR", "80000"))
+    return max(1, round(APP_SIZES[size_key].vcpu * per_vcpu))
+
+
+def app_idle_seconds() -> int:
+    value = int(os.getenv("GVISOR_APP_PUBLIC_APP_IDLE_SECONDS", "900"))
+    if not 60 <= value <= 86400:
+        raise RuntimeError("public app idle timeout must be between 60 and 86400 seconds")
+    return value
 SENSITIVE_RELEASE_NAMES = {
     ".env",
     ".npmrc",
@@ -158,6 +242,17 @@ class PublicApp:
     replicas: int = 1
     expires_at: int | None = None
     created_at: str = ""
+    # Empty size marks a copy published before sizes existed: it keeps its
+    # original fixed size, dedicated route and always-on behaviour.
+    size: str = ""
+    always_on: bool = True
+    autoscale: bool = False
+    min_replicas: int = 1
+    max_replicas: int = 1
+
+    @property
+    def routed(self) -> bool:
+        return self.kind == "deployment" and bool(self.size)
 
     @property
     def resource_name(self) -> str:
@@ -182,6 +277,21 @@ class PublicApp:
             result["source_sandbox"] = self.source_sandbox
         if self.release_key:
             result["release"] = self.release_key.rsplit("/", 1)[-1].removesuffix(".tar.gz")
+        if self.routed:
+            size = APP_SIZES[self.size]
+            result.update(
+                {
+                    "cpu": size.vcpu,
+                    "memory": size.memory,
+                    "burst": {"cpu": size.burst_cpu, "memory": size.burst_memory} if size.burst_cpu else None,
+                    "always_on": self.always_on,
+                    "sleeps_after_idle_minutes": None if self.always_on else app_idle_seconds() // 60,
+                    "autoscale": self.autoscale,
+                    "min_replicas": self.min_replicas,
+                    "max_replicas": self.max_replicas if self.autoscale else self.replicas,
+                    "price_per_copy_hour_usd": app_rate_microusd_hour(self.size) / 1_000_000,
+                }
+            )
         return result
 
 
@@ -224,6 +334,11 @@ class PublicAppStore:
             "start_command": app.start_command or [],
             "storage": app.storage or "",
             "replicas": app.replicas,
+            "size": app.size,
+            "always_on": app.always_on,
+            "autoscale": app.autoscale,
+            "min_replicas": app.min_replicas,
+            "max_replicas": app.max_replicas,
             "expires_at": app.expires_at or 0,
             "created_at": app.created_at or datetime.now(timezone.utc).isoformat(),
             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -371,6 +486,39 @@ class PublicAppStore:
         )
         return self.get(tenant_id, name)
 
+    def update_settings(
+        self,
+        tenant_id: str,
+        name: str,
+        *,
+        always_on: bool,
+        autoscale: bool,
+        min_replicas: int,
+        max_replicas: int,
+        replicas: int,
+    ) -> PublicApp:
+        if not 1 <= min_replicas <= max_replicas or replicas < 1:
+            raise ValueError("replica settings are invalid")
+        self.table.update_item(
+            Key={"tenant_id": tenant_id, "resource_key": f"{APP_RESOURCE_PREFIX}{safe_app_name(name)}"},
+            UpdateExpression=(
+                "SET always_on=:always_on, autoscale=:autoscale, min_replicas=:min, "
+                "max_replicas=:max, #replicas=:replicas, updated_at=:updated"
+            ),
+            ConditionExpression="attribute_exists(resource_key) AND #kind=:deployment",
+            ExpressionAttributeNames={"#kind": "kind", "#replicas": "replicas"},
+            ExpressionAttributeValues={
+                ":always_on": always_on,
+                ":autoscale": autoscale,
+                ":min": min_replicas,
+                ":max": max_replicas,
+                ":replicas": replicas,
+                ":updated": datetime.now(timezone.utc).isoformat(),
+                ":deployment": "deployment",
+            },
+        )
+        return self.get(tenant_id, name)
+
     def expired(self, now: int, *, shards: int = 16, limit: int = 50) -> builtins.list[PublicApp]:
         items: builtins.list[PublicApp] = []
         for shard in range(shards):
@@ -430,15 +578,29 @@ class PublicAppStore:
             replicas=int(item.get("replicas") or 1),
             expires_at=int(item.get("expires_at") or 0) or None,
             created_at=str(item.get("created_at") or ""),
+            size=str(item.get("size") or ""),
+            always_on=bool(item.get("always_on", True)),
+            autoscale=bool(item.get("autoscale", False)),
+            min_replicas=int(item.get("min_replicas") or 1),
+            max_replicas=int(item.get("max_replicas") or 1),
         )
 
 
 class PublicAppResources:
     """Controller-owned Service, Ingress, and ingress-only NetworkPolicy."""
 
-    def __init__(self, core: Any, networking: Any) -> None:
+    def __init__(self, core: Any, networking: Any, autoscaling: Any | None = None) -> None:
         self.core = core
         self.networking = networking
+        self._autoscaling = autoscaling
+
+    @property
+    def autoscaling(self) -> Any:
+        if self._autoscaling is None:
+            from kubernetes import client
+
+            self._autoscaling = client.AutoscalingV2Api()
+        return self._autoscaling
 
     @classmethod
     def from_platform(cls, platform: Any) -> PublicAppResources:
@@ -460,10 +622,28 @@ class PublicAppResources:
 
         labels = {
             "app.kubernetes.io/managed-by": "gvisor-chatgpt-app",
-            "sandbox.gvisor.dev/public-app": app.public_id,
+            PUBLIC_APP_LABEL: app.public_id,
         }
+        service_labels = dict(labels)
+        service_annotations: dict[str, str] = {}
+        if app.routed:
+            service_labels[ROUTED_LABEL] = "true"
+            service_annotations = {
+                ROUTE_HOSTNAME_ANNOTATION: app.hostname,
+                ROUTE_DEPLOYMENT_ANNOTATION: app.internal_sandbox,
+                ROUTE_ALWAYS_ON_ANNOTATION: "true" if app.always_on else "false",
+                ROUTE_MIN_REPLICAS_ANNOTATION: str(app.min_replicas if app.autoscale else app.replicas),
+                ROUTE_IDLE_SECONDS_ANNOTATION: str(app_idle_seconds()),
+                # Any settings change counts as activity, so it never sleeps at once.
+                ROUTE_LAST_REQUEST_ANNOTATION: str(int(time.time())),
+            }
         service = client.V1Service(
-            metadata=client.V1ObjectMeta(name=app.resource_name, namespace=app.namespace, labels=labels),
+            metadata=client.V1ObjectMeta(
+                name=app.resource_name,
+                namespace=app.namespace,
+                labels=service_labels,
+                annotations=service_annotations or None,
+            ),
             spec=client.V1ServiceSpec(
                 type="ClusterIP",
                 selector={NAME_LABEL: app.internal_sandbox, KIND_LABEL: "sandbox"},
@@ -500,6 +680,12 @@ class PublicAppResources:
             lambda: self.networking.create_namespaced_network_policy(app.namespace, policy),
             lambda: self.networking.patch_namespaced_network_policy(app.resource_name, app.namespace, policy),
         )
+
+        if app.routed:
+            # The shared wildcard route reaches this Service through the app
+            # router, so a routed copy needs no load-balancer rule of its own.
+            self.apply_autoscaler(app)
+            return
 
         annotations = {
             "alb.ingress.kubernetes.io/group.name": os.getenv("GVISOR_APP_PUBLIC_APP_ALB_GROUP", "gvisor-public"),
@@ -547,7 +733,57 @@ class PublicAppResources:
             lambda: self.networking.patch_namespaced_ingress(app.resource_name, app.namespace, ingress),
         )
 
+    def apply_autoscaler(self, app: PublicApp) -> None:
+        """Create, update or remove the app's CPU autoscaler to match its settings."""
+
+        from kubernetes import client
+
+        if not app.autoscale:
+            self.delete_autoscaler(app)
+            return
+        target = int(os.getenv("GVISOR_APP_PUBLIC_APP_AUTOSCALE_CPU_PERCENT", "70"))
+        if not 10 <= target <= 1000:
+            raise RuntimeError("app autoscale CPU target must be between 10 and 1000 percent")
+        autoscaler = client.V2HorizontalPodAutoscaler(
+            metadata=client.V1ObjectMeta(
+                name=app.resource_name,
+                namespace=app.namespace,
+                labels={"app.kubernetes.io/managed-by": "gvisor-chatgpt-app", PUBLIC_APP_LABEL: app.public_id},
+            ),
+            spec=client.V2HorizontalPodAutoscalerSpec(
+                scale_target_ref=client.V2CrossVersionObjectReference(
+                    api_version="apps/v1", kind="Deployment", name=app.internal_sandbox
+                ),
+                min_replicas=app.min_replicas,
+                max_replicas=app.max_replicas,
+                metrics=[
+                    client.V2MetricSpec(
+                        type="Resource",
+                        resource=client.V2ResourceMetricSource(
+                            name="cpu",
+                            target=client.V2MetricTarget(type="Utilization", average_utilization=target),
+                        ),
+                    )
+                ],
+            ),
+        )
+        self._reconcile(
+            lambda: self.autoscaling.create_namespaced_horizontal_pod_autoscaler(app.namespace, autoscaler),
+            lambda: self.autoscaling.patch_namespaced_horizontal_pod_autoscaler(
+                app.resource_name, app.namespace, autoscaler
+            ),
+        )
+
+    def delete_autoscaler(self, app: PublicApp) -> None:
+        try:
+            self.autoscaling.delete_namespaced_horizontal_pod_autoscaler(app.resource_name, app.namespace)
+        except Exception as exc:
+            if getattr(exc, "status", None) != 404:
+                raise
+
     def delete(self, app: PublicApp) -> None:
+        if app.routed:
+            self.delete_autoscaler(app)
         operations = (
             lambda: self.networking.delete_namespaced_ingress(app.resource_name, app.namespace),
             lambda: self.networking.delete_namespaced_network_policy(app.resource_name, app.namespace),

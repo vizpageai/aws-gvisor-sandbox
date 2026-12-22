@@ -91,6 +91,27 @@ class PlatformResourceTests(unittest.TestCase):
                     f"{container.name}.{key} must be a fixed reservation",
                 )
 
+    def test_burst_ceilings_raise_only_the_limits(self) -> None:
+        spec = SandboxSpec(
+            resources=ComputeResources(cpu="100m", memory="256Mi", burst_cpu="1", burst_memory="2Gi")
+        )
+        sandbox = self.platform._deployment("app-copy", spec, replicas=1).spec.template.spec.containers[0]
+        self.assertEqual(sandbox.resources.requests["cpu"], "100m")
+        self.assertEqual(sandbox.resources.requests["memory"], "256Mi")
+        self.assertEqual(sandbox.resources.limits["cpu"], "1")
+        self.assertEqual(sandbox.resources.limits["memory"], "2Gi")
+
+    def test_legacy_stored_limits_do_not_become_burst_ceilings(self) -> None:
+        import json
+
+        from gvisor_sandbox.platform import SPEC_ANNOTATION
+
+        payload = self.platform._spec_payload(SandboxSpec())
+        payload["resources"].update({"cpu_limit": "2", "memory_limit": "4Gi"})
+        restored = self.platform._stored_spec({SPEC_ANNOTATION: json.dumps(payload)})
+        self.assertIsNone(restored.resources.burst_cpu)
+        self.assertIsNone(restored.resources.burst_memory)
+
     def test_cpu_auto_runtime_uses_gvisor(self) -> None:
         deployment = self.platform._deployment("cpu-agent", SandboxSpec(), replicas=1)
         pod_spec = deployment.spec.template.spec
