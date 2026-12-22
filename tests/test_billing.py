@@ -419,3 +419,34 @@ class StripeEventTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CustomCreditAmountTests(unittest.TestCase):
+    def test_amounts_from_one_to_ten_thousand_dollars_to_the_cent(self) -> None:
+        self.assertEqual(billing.credit_cents(1), 100)
+        self.assertEqual(billing.credit_cents(42.5), 4250)
+        self.assertEqual(billing.credit_cents("19.99"), 1999)
+        self.assertEqual(billing.credit_cents(10000), 1_000_000)
+        for bad in (0.99, 10000.01, 12.345, True, None, "abc", float("nan"), float("inf"), -5):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                billing.credit_cents(bad)
+
+    def test_packs_keep_their_price_and_other_amounts_are_priced_inline(self) -> None:
+        billing.credit_product_id.cache_clear()
+        env = {"GVISOR_APP_STRIPE_CREDIT_25_PRICE_ID": "price_25", "GVISOR_APP_STRIPE_CREDIT_PRODUCT_ID": "prod_c"}
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(billing.credit_line_item(2500), {"price": "price_25", "quantity": 1})
+            self.assertEqual(
+                billing.credit_line_item(1000)["price_data"],
+                {"currency": "usd", "unit_amount": 1000, "product": "prod_c"},
+            )
+        billing.credit_product_id.cache_clear()
+
+    def test_webhook_grants_any_allowed_amount_and_nothing_outside_it(self) -> None:
+        store = billing.BillingStore(MagicMock())
+        with patch.object(store, "_event_transaction", return_value=True) as transaction:
+            self.assertTrue(store.grant_purchased_credit("identity", "evt_1", "cus_1", 4250))
+            transaction.assert_called_once()
+            for cents in (99, 1_000_001, True):
+                with self.assertRaises(ValueError):
+                    store.grant_purchased_credit("identity", "evt_2", "cus_1", cents)

@@ -137,4 +137,25 @@ document.querySelectorAll(".buy-credit").forEach((button)=>button.addEventListen
   packs.forEach((pack)=>{pack.disabled=true;});
   openBilling("/dashboard/api/billing/credits",{amount_usd:Number(button.dataset.amount)},$("#credit-message"),packs);
 }));
+const SMALL_SANDBOX_USD_HOUR=0.08;
+function customCreditAmount(){
+  const raw=($("#credit-amount")?.value || "").trim();
+  if(!/^\d+(\.\d{1,2})?$/.test(raw)) return {error:"Enter an amount like 50 or 42.50."};
+  const amount=Number(raw);
+  if(amount<1 || amount>10000) return {error:"Enter an amount from $1 to $10,000."};
+  return {amount};
+}
+$("#credit-amount")?.addEventListener("input",()=>{
+  const hint=$("#credit-amount-hint"); const {amount}=customCreditAmount();
+  hint.classList.remove("error");
+  hint.textContent=amount ? `${formatMoney(amount)} · about ${Math.floor(amount/SMALL_SANDBOX_USD_HOUR).toLocaleString()} hours of a small sandbox.` : "$1 to $10,000.";
+});
+$("#credit-custom")?.addEventListener("submit",(event)=>{
+  event.preventDefault();
+  const hint=$("#credit-amount-hint"); const {amount,error}=customCreditAmount();
+  if(error){ hint.textContent=error; hint.classList.add("error"); $("#credit-amount").focus(); return; }
+  const controls=[...document.querySelectorAll(".buy-credit"), ...document.querySelectorAll("#credit-custom button")];
+  controls.forEach((control)=>{control.disabled=true;});
+  openBilling("/dashboard/api/billing/credits",{amount_usd:amount},$("#credit-message"),controls);
+});
 if($("#sandbox-rows")){ loadOverview(); loadS3(); }

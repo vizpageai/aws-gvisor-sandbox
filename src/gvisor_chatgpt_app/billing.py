@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import math
 import os
 import time
@@ -56,6 +57,9 @@ CREDIT_PRICE_ENV = {
     10: "GVISOR_APP_STRIPE_CREDIT_10_PRICE_ID",
     25: "GVISOR_APP_STRIPE_CREDIT_25_PRICE_ID",
 }
+# Custom credit purchases: any amount from $1.00 to $10,000.00, to the cent.
+CREDIT_MIN_CENTS = 100
+CREDIT_MAX_CENTS = 1_000_000
 ACTIVE_SUBSCRIPTION_STATUSES = {"active", "trialing"}
 MICRO_USD_PER_CENT = 10_000
 
@@ -319,8 +323,8 @@ class BillingStore:
     def grant_purchased_credit(
         self, identity_hash: str, event_id: str, customer: str, amount_cents: int
     ) -> bool:
-        if amount_cents % 100 or amount_cents // 100 not in CREDIT_PRICE_ENV:
-            raise ValueError("credit purchase amount is not an allowed pack")
+        if isinstance(amount_cents, bool) or not CREDIT_MIN_CENTS <= amount_cents <= CREDIT_MAX_CENTS:
+            raise ValueError("credit purchase amount is outside the allowed range")
         return self._event_transaction(
             identity_hash,
             event_id,
@@ -544,11 +548,64 @@ def subscription_plan(subscription: Any) -> PlanName:
     return matches[0]
 
 
+def credit_cents(amount_usd: object) -> int:
+    """Validate a requested credit amount in dollars and return whole cents.
+
+    Accepts $1.00 to $10,000.00 with at most two decimal places.
+    """
+
+    from decimal import Decimal, InvalidOperation
+
+    if isinstance(amount_usd, bool) or not isinstance(amount_usd, (int, float, str, Decimal)):
+        raise ValueError("amount_usd must be a number")
+    try:
+        value = Decimal(str(amount_usd).strip())
+    except InvalidOperation:
+        raise ValueError("amount_usd must be a number") from None
+    if not value.is_finite():
+        raise ValueError("amount_usd must be a number")
+    cents = value * 100
+    if cents != cents.to_integral_value():
+        raise ValueError("amount_usd can have at most two decimal places")
+    result = int(cents)
+    if not CREDIT_MIN_CENTS <= result <= CREDIT_MAX_CENTS:
+        raise ValueError("amount_usd must be between $1 and $10,000")
+    return result
+
+
 def credit_price_id(amount_usd: int) -> str:
     try:
         return os.environ[CREDIT_PRICE_ENV[amount_usd]]
     except KeyError as exc:
         raise ValueError("compute credits are sold in $5, $10, or $25 packs") from exc
+
+
+@functools.lru_cache(maxsize=1)
+def credit_product_id() -> str:
+    """The Stripe product custom credit amounts are sold under.
+
+    GVISOR_APP_STRIPE_CREDIT_PRODUCT_ID wins; otherwise the product of the $5
+    pack price is used, so custom amounts appear as the same item.
+    """
+
+    configured = os.getenv("GVISOR_APP_STRIPE_CREDIT_PRODUCT_ID", "").strip()
+    if configured:
+        return configured
+    price = stripe_client_module().Price.retrieve(credit_price_id(5))
+    product = price["product"]
+    return str(product["id"] if isinstance(product, dict) else product)
+
+
+def credit_line_item(amount_cents: int) -> dict[str, Any]:
+    """A Checkout line item: the fixed pack price when one exists, else an inline price."""
+
+    dollars, remainder = divmod(amount_cents, 100)
+    if not remainder and dollars in CREDIT_PRICE_ENV and os.getenv(CREDIT_PRICE_ENV[dollars]):
+        return {"price": credit_price_id(dollars), "quantity": 1}
+    return {
+        "price_data": {"currency": "usd", "unit_amount": amount_cents, "product": credit_product_id()},
+        "quantity": 1,
+    }
 
 
 def process_stripe_event(store: BillingStore, event: Any) -> bool:

@@ -974,7 +974,8 @@ class ChatGptAppTests(unittest.TestCase):
             dashboard = server._dashboard_html()
 
         self.assertIn('class="credit-band"', home.text)
-        self.assertEqual(home.text.count('href="/dashboard/credits"'), 3)
+        self.assertEqual(home.text.count('href="/dashboard/credits"'), 4)
+        self.assertIn('id="credit-amount"', dashboard)
         # Signed-out visitors sign in first and are remembered for the credits card.
         self.assertEqual(credits.status_code, 303)
         self.assertEqual(credits.headers["location"], "/dashboard/login")
@@ -1271,6 +1272,7 @@ class ChatGptAppTests(unittest.TestCase):
                     "GVISOR_APP_DASHBOARD_SESSION_SECRET": "d" * 32,
                     "GVISOR_APP_BILLING_ENABLED": "true",
                     "GVISOR_APP_STRIPE_CREDIT_10_PRICE_ID": "price_credit_10",
+                    "GVISOR_APP_STRIPE_CREDIT_PRODUCT_ID": "prod_credit",
                     "GVISOR_APP_BILLING_SUCCESS_URL": "https://sandbox.example/billing/success",
                     "GVISOR_APP_BILLING_CANCEL_URL": "https://sandbox.example/billing/cancel",
                     "STRIPE_SECRET_KEY": "rk_live_secret",
@@ -1289,7 +1291,15 @@ class ChatGptAppTests(unittest.TestCase):
                 origin = {"Origin": "https://sandbox.example"}
                 rejected = [
                     client.post("/dashboard/api/billing/credits", json=body, headers=origin).status_code
-                    for body in ({"amount_usd": 7}, {"amount_usd": True}, {"amount_usd": 10, "extra": 1}, {})
+                    for body in (
+                        {"amount_usd": 0.99},
+                        {"amount_usd": 10000.01},
+                        {"amount_usd": 12.345},
+                        {"amount_usd": "10"},
+                        {"amount_usd": True},
+                        {"amount_usd": 10, "extra": 1},
+                        {},
+                    )
                 ]
                 cross_site = client.post(
                     "/dashboard/api/billing/credits",
@@ -1298,14 +1308,25 @@ class ChatGptAppTests(unittest.TestCase):
                 )
                 # ...so the website is where credit is bought.
                 response = client.post("/dashboard/api/billing/credits", json={"amount_usd": 10}, headers=origin)
+                pack_checkout = stripe.checkout.Session.create.call_args.kwargs
+                custom = client.post("/dashboard/api/billing/credits", json={"amount_usd": 42.5}, headers=origin)
+                custom_checkout = stripe.checkout.Session.create.call_args.kwargs
 
-        self.assertEqual(rejected, [400, 400, 400, 400])
+        self.assertEqual(rejected, [400] * 7)
         self.assertEqual(cross_site.status_code, 403)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["checkout_url"], "https://checkout.stripe.com/credit")
-        checkout = stripe.checkout.Session.create.call_args.kwargs
-        self.assertEqual(stripe.checkout.Session.create.call_count, 1)
+        checkout = pack_checkout
+        self.assertEqual(stripe.checkout.Session.create.call_count, 2)
         self.assertEqual(checkout["line_items"], [{"price": "price_credit_10", "quantity": 1}])
+        # Any other amount is priced inline on the same credit product.
+        self.assertEqual(custom.status_code, 200)
+        self.assertEqual(custom.json()["credit_usd"], 42.5)
+        self.assertEqual(
+            custom_checkout["line_items"],
+            [{"price_data": {"currency": "usd", "unit_amount": 4250, "product": "prod_credit"}, "quantity": 1}],
+        )
+        self.assertEqual(custom_checkout["metadata"]["credit_cents"], "4250")
         self.assertEqual(checkout["metadata"]["credit_cents"], "1000")
         self.assertEqual(checkout["metadata"]["kind"], "compute_credit")
 

@@ -700,7 +700,7 @@ td strong { color: var(--ink); font-weight: 600; }
 .credit-band h3, .credit-card h3 { margin: 6px 0 6px; font: 600 22px/1.25 var(--sans); letter-spacing: -0.02em; }
 .credit-band p { color: var(--muted); font-size: 14.5px; margin: 0; }
 .credit-card .lede { margin: 0; font-size: 14.5px; }
-.credit-packs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.credit-packs { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; }
 .credit-pack {
   display: grid; gap: 4px; padding: 16px 18px; text-align: left; font: inherit; color: var(--ink); text-decoration: none;
   background: var(--bg-elev); border: 1px solid var(--line-strong); border-radius: 14px; cursor: pointer;
@@ -723,3 +723,15 @@ td strong { color: var(--ink); font-weight: 600; }
 .credit-message { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 14px; }
 .credit-message:empty { display: none; }
 .credit-message.error { color: var(--danger); }
+.credit-custom { grid-column: 2; display: grid; gap: 8px; }
+.credit-custom label { font-size: 14px; font-weight: 600; }
+.credit-custom-row { display: flex; gap: 10px; flex-wrap: wrap; }
+.amount-field { flex: 1 1 160px; display: flex; align-items: center; gap: 6px; padding: 0 14px; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--bg-elev); }
+.amount-field:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.amount-field span { color: var(--muted); font-weight: 600; }
+.amount-field input { flex: 1; min-width: 0; padding: 11px 0; border: 0; outline: 0; background: transparent; color: var(--ink); font: 600 17px/1.2 var(--sans); }
+.amount-field input::-webkit-inner-spin-button, .amount-field input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+.amount-field input[type=number] { -moz-appearance: textfield; appearance: textfield; }
+.credit-hint { margin: 0; color: var(--muted); font-size: 13px; }
+.credit-hint.error { color: var(--danger); }
+@media (max-width: 860px) { .credit-custom { grid-column: 1; } }
