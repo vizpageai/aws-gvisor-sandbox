@@ -57,9 +57,9 @@ CREDIT_PRICE_ENV = {
     10: "GVISOR_APP_STRIPE_CREDIT_10_PRICE_ID",
     25: "GVISOR_APP_STRIPE_CREDIT_25_PRICE_ID",
 }
-# Custom credit purchases: any amount from $1.00 to $10,000.00, to the cent.
+# Custom credit purchases: any amount from $1.00 to $1,000.00, to the cent.
 CREDIT_MIN_CENTS = 100
-CREDIT_MAX_CENTS = 1_000_000
+CREDIT_MAX_CENTS = 100_000
 ACTIVE_SUBSCRIPTION_STATUSES = {"active", "trialing"}
 MICRO_USD_PER_CENT = 10_000
 
@@ -551,7 +551,7 @@ def subscription_plan(subscription: Any) -> PlanName:
 def credit_cents(amount_usd: object) -> int:
     """Validate a requested credit amount in dollars and return whole cents.
 
-    Accepts $1.00 to $10,000.00 with at most two decimal places.
+    Accepts $1.00 to $1,000.00 with at most two decimal places.
     """
 
     from decimal import Decimal, InvalidOperation
@@ -569,7 +569,7 @@ def credit_cents(amount_usd: object) -> int:
         raise ValueError("amount_usd can have at most two decimal places")
     result = int(cents)
     if not CREDIT_MIN_CENTS <= result <= CREDIT_MAX_CENTS:
-        raise ValueError("amount_usd must be between $1 and $10,000")
+        raise ValueError("amount_usd must be between $1 and $1,000")
     return result
 
 

@@ -422,12 +422,12 @@ if __name__ == "__main__":
 
 
 class CustomCreditAmountTests(unittest.TestCase):
-    def test_amounts_from_one_to_ten_thousand_dollars_to_the_cent(self) -> None:
+    def test_amounts_from_one_to_one_thousand_dollars_to_the_cent(self) -> None:
         self.assertEqual(billing.credit_cents(1), 100)
         self.assertEqual(billing.credit_cents(42.5), 4250)
         self.assertEqual(billing.credit_cents("19.99"), 1999)
-        self.assertEqual(billing.credit_cents(10000), 1_000_000)
-        for bad in (0.99, 10000.01, 12.345, True, None, "abc", float("nan"), float("inf"), -5):
+        self.assertEqual(billing.credit_cents(1000), 100_000)
+        for bad in (0.99, 1000.01, 10000, 12.345, True, None, "abc", float("nan"), float("inf"), -5):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 billing.credit_cents(bad)
 
@@ -447,6 +447,6 @@ class CustomCreditAmountTests(unittest.TestCase):
         with patch.object(store, "_event_transaction", return_value=True) as transaction:
             self.assertTrue(store.grant_purchased_credit("identity", "evt_1", "cus_1", 4250))
             transaction.assert_called_once()
-            for cents in (99, 1_000_001, True):
+            for cents in (99, 100_001, True):
                 with self.assertRaises(ValueError):
                     store.grant_purchased_credit("identity", "evt_2", "cus_1", cents)

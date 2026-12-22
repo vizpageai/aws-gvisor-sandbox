@@ -142,13 +142,13 @@ function customCreditAmount(){
   const raw=($("#credit-amount")?.value || "").trim();
   if(!/^\d+(\.\d{1,2})?$/.test(raw)) return {error:"Enter an amount like 50 or 42.50."};
   const amount=Number(raw);
-  if(amount<1 || amount>10000) return {error:"Enter an amount from $1 to $10,000."};
+  if(amount<1 || amount>1000) return {error:"Enter an amount from $1 to $1,000."};
   return {amount};
 }
 $("#credit-amount")?.addEventListener("input",()=>{
   const hint=$("#credit-amount-hint"); const {amount}=customCreditAmount();
   hint.classList.remove("error");
-  hint.textContent=amount ? `${formatMoney(amount)} · about ${Math.floor(amount/SMALL_SANDBOX_USD_HOUR).toLocaleString()} hours of a small sandbox.` : "$1 to $10,000.";
+  hint.textContent=amount ? `${formatMoney(amount)} · about ${Math.floor(amount/SMALL_SANDBOX_USD_HOUR).toLocaleString()} hours of a small sandbox.` : "$1 to $1,000.";
 });
 $("#credit-custom")?.addEventListener("submit",(event)=>{
   event.preventDefault();

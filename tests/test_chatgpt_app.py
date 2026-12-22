@@ -1293,7 +1293,7 @@ class ChatGptAppTests(unittest.TestCase):
                     client.post("/dashboard/api/billing/credits", json=body, headers=origin).status_code
                     for body in (
                         {"amount_usd": 0.99},
-                        {"amount_usd": 10000.01},
+                        {"amount_usd": 1000.01},
                         {"amount_usd": 12.345},
                         {"amount_usd": "10"},
                         {"amount_usd": True},
