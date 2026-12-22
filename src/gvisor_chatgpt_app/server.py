@@ -21,7 +21,7 @@ import urllib.request
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, ParamSpec, TypeVar
 
@@ -51,6 +51,7 @@ from gvisor_sandbox import (
     SecurityProfile,
 )
 
+from . import email_prefs
 from . import images as sandbox_images
 from .app_exposure import (
     APP_PAUSED_ANNOTATION,
@@ -78,9 +79,12 @@ from .billing import (
     BillingStore,
     Plan,
     billing_enabled,
+    billing_interval,
     credit_cents,
     credit_line_item,
     hourly_rate_microusd,
+    launch_offer_coupon,
+    launch_offer_public,
     max_sandbox_cpu,
     process_stripe_event,
     stripe_client_module,
@@ -892,6 +896,13 @@ def _icon(name: str) -> str:
     )
 
 
+def _offer_deadline_label(ends_at: int) -> str:
+    """The last day of an offer that ends at midnight US Pacific time, e.g. 'January 4'."""
+
+    last = datetime.fromtimestamp(ends_at - 1, timezone(timedelta(hours=-8)))
+    return f"{last:%B} {last.day}"
+
+
 def _landing_html() -> str:
     features = [
         ("compute", "Run real code", "Python, Node, C++, Rust and Blender environments, or any public container image in developer mode."),
@@ -911,15 +922,43 @@ def _landing_html() -> str:
         ("Builder", "$25", "$20 compute credit", "250 small CPU hours", ["10 concurrent sandboxes", "GPU access and 25 schedules", "25 GB workspace and 50 GB object storage", "5 GB PostgreSQL", "5 published sites", "24-hour maximum run"], "Choose Builder", False),
         ("Advanced", "$40", "$35 compute credit", "437.5 small CPU hours", ["20 concurrent sandboxes", "Unlimited single-run duration", "Unlimited schedules", "50 GB workspace and 100 GB object storage", "20 GB PostgreSQL", "20 published sites"], "Choose Advanced", False),
     ]
+    offer = launch_offer_public()
+
+    def _usd(value: float) -> str:
+        return f"${value:,.2f}".replace(".00", "")
+
+    def _billing_lines(name: str) -> str:
+        key = name.lower()
+        if key == "free":
+            return '<p class="price-annual">Free forever</p>'
+        yearly = PLANS[key].yearly_price_cents / 100  # type: ignore[index]
+        line = f'<p class="price-annual">or {_usd(yearly)}/year, billed annually · 2 months free</p>'
+        if offer:
+            deal = offer["prices"][key]
+            line += (
+                f'<p class="price-offer"><strong>Launch offer:</strong> {_usd(deal["monthly_usd"])}/month for '
+                f'{offer["monthly_discount_months"]} months, or {_usd(deal["first_year_usd"])} for the first year</p>'
+            )
+        return line
+
     price_cards = "".join(
         f'<article class="price-card{" featured" if featured else ""}">'
         + ('<div class="popular">Most popular</div>' if featured else "")
-        + f'<div class="price-top"><span class="plan-name">{name}</span><p><strong>{price}</strong><span>/month</span></p></div>'
+        + f'<div class="price-top"><span class="plan-name">{name}</span><p><strong>{price}</strong><span>/month</span></p>{_billing_lines(name)}</div>'
         f'<div class="credit">{credit} <span>{hours}</span></div>'
         f'<ul>{"".join(f"<li>{item}</li>" for item in items)}</ul>'
         f'<a class="button{"" if featured else " secondary"} price-action" href="/dashboard/login">{action}</a></article>'
         for name, price, credit, hours, items, action, featured in plans
     )
+    offer_band = ""
+    if offer:
+        offer_band = (
+            '<div class="offer-band" role="note"><span class="eyebrow">Launch offer</span>'
+            f'<p><strong>Subscribe by {_offer_deadline_label(offer["ends_at"])}:</strong> '
+            f'{offer["monthly_percent_off"]}% off monthly plans for {offer["monthly_discount_months"]} months, '
+            f'or {offer["yearly_saving_vs_monthly_percent"]}% off your first year when you pay annually. '
+            "Applied automatically at checkout on your first subscription.</p></div>"
+        )
     use_cases = [
         (
             "apps", "App Builder", "an app builder",
@@ -1118,9 +1157,9 @@ def _landing_html() -> str:
 
 <section id="pricing" class="section pricing-section"><div class="shell">
 <div class="section-head"><span class="eyebrow">Pricing</span><h2>Start free. Add power when you need it.</h2><p>Compute is prepaid with no surprise overages. Small CPU usage is $0.08 per hour; GPU and larger CPU profiles use credit at current service rates.</p></div>
-<div class="pricing-grid">{price_cards}</div>
+{offer_band}<div class="pricing-grid">{price_cards}</div>
 <div class="credit-band"><div><span class="eyebrow">Compute credits</span><h3>Need more compute? Add credits any time.</h3><p>Top up on any plan, including Free. Packs never expire and are used after your plan&#39;s monthly credit.</p></div><div class="credit-packs"><a class="credit-pack" href="/dashboard/credits"><strong>$5</strong><span>about 62 hours of a small sandbox</span></a><a class="credit-pack featured" href="/dashboard/credits"><strong>$10</strong><span>about 125 hours of a small sandbox</span></a><a class="credit-pack" href="/dashboard/credits"><strong>$25</strong><span>about 312 hours of a small sandbox</span></a><a class="credit-pack" href="/dashboard/credits"><strong>Custom</strong><span>any amount from $1 to $1,000</span></a></div></div>
-<p class="pricing-note">Credits are metered in 60-second increments. Purchased credit, any amount from $1 to $1,000, does not expire. Advanced removes the run-duration limit; compute still stops when available credit is exhausted.</p>
+<p class="pricing-note">Annual plans are paid once a year and still receive their compute credit every month. Credits are metered in 60-second increments. Purchased credit, any amount from $1 to $1,000, does not expire. Advanced removes the run-duration limit; compute still stops when available credit is exhausted.</p>
 <div class="cta-band"><h2>Your agent is ready when you are.</h2><div class="actions"><a class="button accent" href="/dashboard/login">Create your free account</a><a class="button secondary" href="/support">Talk to us</a></div></div>
 </div></section>
 </main>
@@ -1138,7 +1177,7 @@ def _dashboard_html() -> str:
 <section class="stats"><div class="stat"><span>Sandboxes</span><strong id="sandbox-count">—</strong></div><div class="stat"><span>Persistent volumes</span><strong id="storage-count">—</strong></div><div class="stat"><span>Current plan</span><strong id="plan-name">—</strong></div><div class="stat stat-credit"><span>Credit remaining</span><strong id="credit-remaining">—</strong><a class="button accent stat-action" id="add-credits-stat" href="#credits">Add credits</a></div></section>
 <div class="tabs" role="tablist"><button class="tab active" data-panel="sandboxes-panel">Sandboxes</button><button class="tab" data-panel="billing-panel">Billing &amp; credits</button><button class="tab" data-panel="ebs-panel">Persistent storage</button><button class="tab" data-panel="s3-panel">Object files</button></div>
 <section id="sandboxes-panel" class="panel active"><div class="toolbar"><div><h2>Compute</h2><p class="lede">Sandboxes created from ChatGPT, Claude, or scheduled jobs.</p></div></div><div class="table-wrap"><table><thead><tr><th>Name</th><th>State</th><th>Storage profile</th><th>Accelerator</th></tr></thead><tbody id="sandbox-rows"><tr><td colspan="4" class="empty">Loading sandboxes…</td></tr></tbody></table></div></section>
-<section id="billing-panel" class="panel"><div class="toolbar"><div><h2>Billing and credits</h2><p class="lede">Compute stops when remaining prepaid credit reaches zero. No automatic overage charges.</p></div><button id="manage-subscription" class="button secondary" hidden>Manage subscription</button></div><div id="credits" class="credit-card" tabindex="-1"><div><span class="eyebrow">Add credits</span><h3>Top up compute credit</h3><p class="lede">Works on every plan, including Free. Packs never expire and are used after your plan&#39;s monthly credit. Secure checkout by Stripe.</p></div><div class="credit-packs"><button class="credit-pack buy-credit" data-amount="5"><strong>$5</strong><span>about 62 hours of a small sandbox</span></button><button class="credit-pack buy-credit featured" data-amount="10"><strong>$10</strong><span>about 125 hours of a small sandbox</span></button><button class="credit-pack buy-credit" data-amount="25"><strong>$25</strong><span>about 312 hours of a small sandbox</span></button></div><form id="credit-custom" class="credit-custom" novalidate><label for="credit-amount">Or enter any amount</label><div class="credit-custom-row"><div class="amount-field"><span aria-hidden="true">$</span><input id="credit-amount" name="amount" type="number" inputmode="decimal" min="1" max="1000" step="0.01" placeholder="e.g. 50" aria-describedby="credit-amount-hint"></div><button class="button accent" type="submit">Add credit</button></div><p id="credit-amount-hint" class="credit-hint">$1 to $1,000.</p></form><p id="credit-message" class="credit-message" role="status" aria-live="polite"></p></div><div class="billing-grid"><article class="billing-card"><span class="eyebrow">Plan</span><strong id="billing-plan">—</strong><p id="billing-status">Loading subscription status…</p></article><article class="billing-card"><span class="eyebrow">Used this period</span><strong id="billing-used">—</strong><p id="billing-period">Current billing period</p></article><article class="billing-card"><span class="eyebrow">Remaining credit</span><strong id="billing-remaining">—</strong><p><span id="billing-included">—</span> included + <span id="billing-purchased">—</span> purchased</p></article></div><div class="usage-track" role="meter" aria-label="Compute credit used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="usage-fill"></span></div><p id="billing-message" class="lede"></p><div id="plan-actions"><div class="promo-entry"><label for="promotion-code">Promo code <span>(optional)</span></label><input id="promotion-code" maxlength="80" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Enter code before choosing Advanced"></div><div class="plan-actions"><button class="button secondary subscribe-plan" data-plan="personal">Personal · $10/mo</button><button class="button secondary subscribe-plan" data-plan="builder">Builder · $25/mo</button><button class="button subscribe-plan" data-plan="advanced">Advanced · $40/mo</button></div></div></section>
+<section id="billing-panel" class="panel"><div class="toolbar"><div><h2>Billing and credits</h2><p class="lede">Compute stops when remaining prepaid credit reaches zero. No automatic overage charges.</p></div><button id="manage-subscription" class="button secondary" hidden>Manage subscription</button></div><div id="credits" class="credit-card" tabindex="-1"><div><span class="eyebrow">Add credits</span><h3>Top up compute credit</h3><p class="lede">Works on every plan, including Free. Packs never expire and are used after your plan&#39;s monthly credit. Secure checkout by Stripe.</p></div><div class="credit-packs"><button class="credit-pack buy-credit" data-amount="5"><strong>$5</strong><span>about 62 hours of a small sandbox</span></button><button class="credit-pack buy-credit featured" data-amount="10"><strong>$10</strong><span>about 125 hours of a small sandbox</span></button><button class="credit-pack buy-credit" data-amount="25"><strong>$25</strong><span>about 312 hours of a small sandbox</span></button></div><form id="credit-custom" class="credit-custom" novalidate><label for="credit-amount">Or enter any amount</label><div class="credit-custom-row"><div class="amount-field"><span aria-hidden="true">$</span><input id="credit-amount" name="amount" type="number" inputmode="decimal" min="1" max="1000" step="0.01" placeholder="e.g. 50" aria-describedby="credit-amount-hint"></div><button class="button accent" type="submit">Add credit</button></div><p id="credit-amount-hint" class="credit-hint">$1 to $1,000.</p></form><p id="credit-message" class="credit-message" role="status" aria-live="polite"></p></div><div class="billing-grid"><article class="billing-card"><span class="eyebrow">Plan</span><strong id="billing-plan">—</strong><p id="billing-status">Loading subscription status…</p></article><article class="billing-card"><span class="eyebrow">Used this period</span><strong id="billing-used">—</strong><p id="billing-period">Current billing period</p></article><article class="billing-card"><span class="eyebrow">Remaining credit</span><strong id="billing-remaining">—</strong><p><span id="billing-included">—</span> included + <span id="billing-purchased">—</span> purchased</p></article></div><div class="usage-track" role="meter" aria-label="Compute credit used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="usage-fill"></span></div><p id="billing-message" class="lede"></p><div id="plan-actions"><div class="promo-entry"><label for="promotion-code">Promo code <span>(optional)</span></label><input id="promotion-code" maxlength="80" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Enter code before choosing Advanced"></div><fieldset class="interval-toggle"><legend>Billing</legend><label><input type="radio" name="billing-interval" value="month" checked> Monthly</label><label><input type="radio" name="billing-interval" value="year"> Annual <span>2 months free</span></label></fieldset><p id="launch-offer" class="price-offer" hidden></p><div class="plan-actions"><button class="button secondary subscribe-plan" data-plan="personal" data-month="10" data-year="100">Personal · $10/mo</button><button class="button secondary subscribe-plan" data-plan="builder" data-month="25" data-year="250">Builder · $25/mo</button><button class="button subscribe-plan" data-plan="advanced" data-month="40" data-year="400">Advanced · $40/mo</button></div></div></section>
 <section id="ebs-panel" class="panel"><div class="toolbar"><div><h2>Persistent workspaces</h2><p class="lede">Volumes are visible only through sandboxes that currently own the attachment.</p></div></div><div class="table-wrap"><table><thead><tr><th>Storage</th><th>Size</th><th>State</th><th>Attached sandbox</th></tr></thead><tbody id="storage-rows"><tr><td colspan="4" class="empty">Loading storage…</td></tr></tbody></table></div><div class="toolbar spaced"><div><h2>Read workspace text</h2><p class="lede">Preview a text file from a running sandbox with persistent storage.</p></div><div class="controls"><select id="workspace-sandbox" aria-label="Sandbox"><option value="">Select a sandbox</option></select><input id="workspace-path" value="README.md" aria-label="Workspace path"><button id="workspace-open" class="button">Open</button></div></div><pre id="workspace-viewer" class="viewer">Choose a running sandbox and enter a relative path inside /workspace.</pre></section>
 <section id="s3-panel" class="panel"><div class="toolbar"><div><h2>Object files</h2><p class="lede">Private files saved by your sandboxes and assistant.</p></div><div class="controls"><input id="s3-prefix" placeholder="Optional prefix" aria-label="Object prefix"><button id="s3-refresh" class="button">Browse</button></div></div><div class="table-wrap"><table><thead><tr><th>Path</th><th>Size</th><th>Modified</th></tr></thead><tbody id="s3-rows"><tr><td colspan="3" class="empty">Loading files…</td></tr></tbody></table></div><pre id="s3-viewer" class="viewer">Select a UTF-8 text object to preview up to 1 MB.</pre></section>
 </main>
@@ -3494,9 +3533,12 @@ def create_app() -> FastMCP:
             "credit_added_only_after_signed_webhook": True,
         }
 
-    def create_subscription_session(selected_name: str, promotion_code: str = "") -> dict[str, Any]:
+    def create_subscription_session(
+        selected_name: str, promotion_code: str = "", interval: str = "month"
+    ) -> dict[str, Any]:
         record = _tenant_record()
         selected = billing_plan(selected_name)
+        cadence = billing_interval(interval)
         if selected.name == "free":
             raise ValueError("free does not use Stripe Checkout")
         if record.get("stripe_subscription_id") and record.get("billing_subscription_status") in {
@@ -3507,13 +3549,18 @@ def create_app() -> FastMCP:
             raise PermissionError("an existing subscription must be changed in the billing portal")
         customer = _stripe_customer(record)
         normalized_code = promotion_code.strip().upper()
-        checkout_discount: dict[str, Any]
+        # At most one discount per checkout, always chosen by this server.
+        # Customers cannot type codes into Stripe Checkout, so a code from
+        # another product on the same Stripe account can never be applied,
+        # and the launch offer cannot be combined with a promotion code.
+        checkout_discount: dict[str, Any] = {}
         offer_key = "standard"
         if normalized_code:
             configured_code = os.environ.get("GVISOR_APP_STRIPE_ADVANCED_PROMOTION_CODE", "").strip().upper()
             configured_id = os.environ.get("GVISOR_APP_STRIPE_ADVANCED_PROMOTION_CODE_ID", "").strip()
             if (
                 selected.name != "advanced"
+                or cadence != "month"
                 or not configured_code
                 or not secrets.compare_digest(normalized_code, configured_code)
                 or not configured_id.startswith("promo_")
@@ -3521,36 +3568,46 @@ def create_app() -> FastMCP:
                 raise ValueError("promotion code is not valid for this plan")
             checkout_discount = {"discounts": [{"promotion_code": configured_id}]}
             offer_key = hashlib.sha256(normalized_code.encode()).hexdigest()[:12]
-        else:
-            checkout_discount = {"allow_promotion_codes": True}
+        elif not record.get("stripe_subscription_id"):
+            # The launch offer is for a customer's first ATL subscription only.
+            coupon = launch_offer_coupon(cadence)
+            if coupon:
+                checkout_discount = {"discounts": [{"coupon": coupon}]}
+                offer_key = "launch"
+        price_id = subscription_price_id(selected.name, cadence)
         session = stripe_client_module().checkout.Session.create(
             mode="subscription",
             customer=customer,
             client_reference_id=record["identity_hash"],
-            line_items=[{"price": subscription_price_id(selected.name), "quantity": 1}],
+            line_items=[{"price": price_id, "quantity": 1}],
             metadata={
                 "service": "sandbox",
                 "kind": "subscription",
                 "identity_hash": record["identity_hash"],
                 "plan": selected.name,
+                "billing_interval": cadence,
+                "offer": offer_key if offer_key == "launch" else "",
             },
             subscription_data={
                 "metadata": {
                     "service": "sandbox",
                     "identity_hash": record["identity_hash"],
                     "plan": selected.name,
+                    "billing_interval": cadence,
                 }
             },
             success_url=os.environ["GVISOR_APP_BILLING_SUCCESS_URL"],
             cancel_url=os.environ["GVISOR_APP_BILLING_CANCEL_URL"],
             **checkout_discount,
             idempotency_key=(
-                f"sandbox-subscription-checkout-{record['identity_hash']}-{selected.name}-"
+                f"sandbox-subscription-checkout-{record['identity_hash']}-{selected.name}-{cadence}-"
                 f"{offer_key}-{datetime.now(timezone.utc).strftime('%Y%m%d')}"
             ),
         )
         return {
             "plan": selected.name,
+            "billing_interval": cadence,
+            "launch_offer_applied": offer_key == "launch",
             "checkout_url": str(session["url"]),
             "expires_at": session.get("expires_at"),
             "fulfilled_only_after_signed_webhook": True,
@@ -4018,7 +4075,15 @@ def create_app() -> FastMCP:
         def payload() -> dict[str, Any]:
             record = _tenant_record()
             account = _billing_store().public_account(record) if billing_enabled() else {"plan": "advanced"}
-            return {"sandboxes": dashboard_sandboxes(), "storage": dashboard_ebs_storage(), "account": account}
+            offer = launch_offer_public() if billing_enabled() else None
+            if offer and record.get("stripe_subscription_id"):
+                offer = None
+            return {
+                "sandboxes": dashboard_sandboxes(),
+                "storage": dashboard_ebs_storage(),
+                "account": account,
+                "launch_offer": offer,
+            }
 
         return await dashboard_call(request, payload)
 
@@ -4041,7 +4106,7 @@ def create_app() -> FastMCP:
             body = None
         if (
             not isinstance(body, dict)
-            or not set(body).issubset({"plan", "promotion_code"})
+            or not set(body).issubset({"plan", "promotion_code", "billing_interval"})
             or set(body) == set()
             or body.get("plan")
             not in {
@@ -4051,15 +4116,18 @@ def create_app() -> FastMCP:
             }
             or not isinstance(body.get("promotion_code", ""), str)
             or len(body.get("promotion_code", "")) > 80
+            or body.get("billing_interval", "month") not in {"month", "year"}
         ):
             return JSONResponse(
-                {"error": "plan must be personal, builder, or advanced"},
+                {"error": "plan must be personal, builder, or advanced, billed by month or year"},
                 status_code=400,
                 headers=_dashboard_headers(),
             )
         return await dashboard_call(
             request,
-            lambda: create_subscription_session(str(body["plan"]), str(body.get("promotion_code", ""))),
+            lambda: create_subscription_session(
+                str(body["plan"]), str(body.get("promotion_code", "")), str(body.get("billing_interval", "month"))
+            ),
         )
 
     @app.custom_route(
@@ -4258,6 +4326,63 @@ explicitly included in your subscription.
             ),
             media_type="text/html",
             headers=_dashboard_headers(html_response=True),
+        )
+
+    def _unsubscribe_form(sid: str, signature: str) -> str:
+        return (
+            _page_head("Unsubscribe — ATL Sandbox")
+            + _site_header(bordered=True)
+            + '<main class="shell notice"><h1>Unsubscribe from ATL Sandbox emails</h1>'
+            "<p>Stop receiving news and offers from ATL Sandbox. You will still get messages you need to use "
+            "your account, such as sign-in codes and receipts.</p>"
+            '<form method="post" action="/email/unsubscribe" class="actions">'
+            f'<input type="hidden" name="u" value="{html.escape(sid)}">'
+            f'<input type="hidden" name="t" value="{html.escape(signature)}">'
+            '<button class="button" type="submit">Unsubscribe</button>'
+            '<a class="button secondary" href="/">Keep me subscribed</a></form></main>\n'
+            + _site_footer()
+        )
+
+    @app.custom_route(
+        "/email/unsubscribe",
+        methods=["GET", "POST"],
+        name="email-unsubscribe",
+        include_in_schema=False,
+    )
+    async def email_unsubscribe(request: Request) -> Response:
+        headers = _dashboard_headers(html_response=True)
+        if request.method == "GET":
+            # Showing a button, rather than unsubscribing on GET, keeps link
+            # scanners in mail filters from unsubscribing people.
+            sid = request.query_params.get("u", "")
+            signature = request.query_params.get("t", "")
+            if not email_prefs.verify(sid, signature):
+                return Response(
+                    _notice_html("Link not valid", "This unsubscribe link is incomplete or has been changed."),
+                    status_code=400, media_type="text/html", headers=headers,
+                )
+            return Response(_unsubscribe_form(sid, signature), media_type="text/html", headers=headers)
+        # POST: the confirmation form above, or a one-click unsubscribe from
+        # the mail client (RFC 8058), which posts to the List-Unsubscribe URL
+        # with u and t in its query string.
+        raw = await request.body()
+        form = urllib.parse.parse_qs(raw[:2048].decode("utf-8", "replace")) if raw else {}
+        sid = (form.get("u") or [request.query_params.get("u", "")])[0]
+        signature = (form.get("t") or [request.query_params.get("t", "")])[0]
+        if not email_prefs.verify(sid, signature):
+            return Response(
+                _notice_html("Link not valid", "This unsubscribe link is incomplete or has been changed."),
+                status_code=400, media_type="text/html", headers=headers,
+            )
+        await asyncio.to_thread(email_prefs.record_opt_out, _tenant_table(), sid)
+        return Response(
+            _notice_html(
+                "You are unsubscribed",
+                "You will no longer receive news or offers from ATL Sandbox. Account messages, such as sign-in "
+                "codes and receipts, still arrive.",
+            ),
+            media_type="text/html",
+            headers=headers,
         )
 
     @app.custom_route(
@@ -4676,6 +4801,8 @@ explicitly included in your subscription.
             },
             "credit_packs_usd": sorted([5, 10, 25]),
             "custom_credit_usd": {"minimum": 1, "maximum": 1000},
+            "billing_intervals": ["month", "year"],
+            "launch_offer": launch_offer_public(),
             "overage_enabled_by_default": False,
         }
 
@@ -4688,17 +4815,22 @@ explicitly included in your subscription.
             return {"enabled": False, "message": "billing is not enabled for this deployment"}
         account = _billing_store().public_account(_tenant_record())
         # Plan prices are shown on the website only, never inside the assistant.
-        account["plan"] = {key: value for key, value in account["plan"].items() if key != "monthly_price_usd"}
+        account["plan"] = {
+            key: value
+            for key, value in account["plan"].items()
+            if key not in {"monthly_price_usd", "yearly_price_usd"}
+        }
         return {"enabled": True, **account}
 
     @app.tool(title="Subscribe to sandbox plan", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload
     def create_subscription_checkout(
         selected_plan: Literal["personal", "builder", "advanced"],
+        billing_interval: Literal["month", "year"] = "month",
     ) -> dict[str, Any]:
-        """Create a Stripe-hosted checkout URL for a paid monthly sandbox plan."""
+        """Create a Stripe-hosted checkout URL for a paid sandbox plan, billed monthly or yearly."""
         _require_scope(_write_scope())
-        return create_subscription_session(selected_plan)
+        return create_subscription_session(selected_plan, interval=billing_interval)
 
     @app.tool(title="Purchase compute credits", annotations=WRITE, meta=write_auth, structured_output=True)
     @_offload

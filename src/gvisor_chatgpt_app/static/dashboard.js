@@ -34,7 +34,8 @@ function renderOverview(data) {
   const percent=funded>0 ? Math.min(100, Math.max(0, used/funded*100)) : 0;
   $("#credit-remaining").textContent=formatMoney(remaining);
   $("#billing-plan").textContent=String(plan.name || plan || "free").replace(/^./,(value)=>value.toUpperCase());
-  $("#billing-status").textContent=`Subscription: ${account.subscription_status || "none"}`;
+  const cadence=account.billing_interval==="year" ? " · billed yearly" : account.has_active_subscription ? " · billed monthly" : "";
+  $("#billing-status").textContent=`Subscription: ${account.subscription_status || "none"}${cadence}`;
   $("#billing-used").textContent=formatMoney(used);
   $("#billing-remaining").textContent=formatMoney(remaining);
   $("#billing-included").textContent=formatMoney(account.included_credit_remaining_usd);
@@ -45,6 +46,8 @@ function renderOverview(data) {
   $("#billing-message").textContent=account.overage_enabled ? "Usage beyond credit may be billed." : "No overage billing. Running compute stops when credit is exhausted.";
   $("#manage-subscription").hidden=!account.can_manage_subscription;
   $("#plan-actions").hidden=Boolean(account.has_active_subscription);
+  state.launchOffer=data.launch_offer || null;
+  renderPlanPrices();
   $("#credit-remaining").closest(".stat")?.classList.toggle("low", remaining<1);
   const sandboxBody=$("#sandbox-rows");
   sandboxBody.innerHTML=data.sandboxes.length ? data.sandboxes.map((item)=>{
@@ -112,9 +115,37 @@ $("#s3-refresh")?.addEventListener("click",loadS3);
 $("#s3-rows")?.addEventListener("click",(event)=>{const button=event.target.closest(".s3-open");if(button)viewS3(button.dataset.path);});
 $("#workspace-open")?.addEventListener("click",viewWorkspace);
 $("#manage-subscription")?.addEventListener("click",()=>openBilling("/dashboard/api/billing/portal"));
+function billingInterval(){
+  return document.querySelector('input[name="billing-interval"]:checked')?.value==="year" ? "year" : "month";
+}
+function planMoney(value){
+  const amount=Number(value);
+  return Number.isInteger(amount) ? `$${amount.toLocaleString("en-US")}` : `$${amount.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2})}`;
+}
+function renderPlanPrices(){
+  const yearly=billingInterval()==="year";
+  const offer=state.launchOffer;
+  document.querySelectorAll(".subscribe-plan").forEach((button)=>{
+    const name=button.textContent.split(" · ")[0];
+    const deal=offer?.prices?.[button.dataset.plan];
+    let label=yearly ? `${planMoney(button.dataset.year)}/yr` : `${planMoney(button.dataset.month)}/mo`;
+    if(deal) label=yearly ? `${planMoney(deal.first_year_usd)} first year` : `${planMoney(deal.monthly_usd)}/mo`;
+    button.textContent=`${name} · ${label}`;
+  });
+  const note=$("#launch-offer");
+  if(!note) return;
+  note.hidden=!offer;
+  if(offer){
+    const ends=new Date(offer.ends_at*1000-1000).toLocaleDateString("en-US",{month:"long",day:"numeric",timeZone:"America/Los_Angeles"});
+    note.innerHTML=yearly
+      ? `<strong>Launch offer until ${escapeHtml(ends)}:</strong> first year at ${offer.yearly_saving_vs_monthly_percent}% off twelve monthly payments, then the standard annual price. Applied at checkout; a promo code replaces it.`
+      : `<strong>Launch offer until ${escapeHtml(ends)}:</strong> ${offer.monthly_percent_off}% off for your first ${offer.monthly_discount_months} months, then the standard monthly price. Applied at checkout; a promo code replaces it.`;
+  }
+}
+document.querySelectorAll('input[name="billing-interval"]').forEach((input)=>input.addEventListener("change",renderPlanPrices));
 document.querySelectorAll(".subscribe-plan").forEach((button)=>button.addEventListener("click",()=>{
   const promotionCode=$("#promotion-code")?.value.trim() || "";
-  openBilling("/dashboard/api/billing/checkout",{plan:button.dataset.plan,promotion_code:promotionCode});
+  openBilling("/dashboard/api/billing/checkout",{plan:button.dataset.plan,promotion_code:promotionCode,billing_interval:billingInterval()});
 }));
 function showTab(panelId){
   document.querySelectorAll(".tab,.panel").forEach((element)=>element.classList.remove("active"));

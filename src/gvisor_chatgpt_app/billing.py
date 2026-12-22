@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 PlanName = Literal["free", "personal", "builder", "advanced"]
 CreditAction = Literal["none", "reset", "upgrade"]
+BillingInterval = Literal["month", "year"]
 
 
 @dataclass(frozen=True)
@@ -27,9 +28,14 @@ class Plan:
     instant: bool
     gpu: bool
 
+    @property
+    def yearly_price_cents(self) -> int:
+        return self.monthly_price_cents * YEARLY_MONTHS_CHARGED
+
     def public(self) -> dict[str, Any]:
         value = asdict(self)
         value["monthly_price_usd"] = self.monthly_price_cents / 100
+        value["yearly_price_usd"] = self.yearly_price_cents / 100
         value["included_credit_usd"] = self.included_credit_cents / 100
         value["max_run_hours"] = (
             None if self.max_run_seconds is None else self.max_run_seconds // 3600
@@ -52,6 +58,14 @@ SUBSCRIPTION_PRICE_ENV: dict[PlanName, str] = {
     "builder": "GVISOR_APP_STRIPE_BUILDER_PRICE_ID",
     "advanced": "GVISOR_APP_STRIPE_ADVANCED_PRICE_ID",
 }
+# Annual plans are billed once a year at ten times the monthly price (two
+# months free). Included credit is still granted month by month.
+SUBSCRIPTION_YEARLY_PRICE_ENV: dict[PlanName, str] = {
+    "personal": "GVISOR_APP_STRIPE_PERSONAL_YEARLY_PRICE_ID",
+    "builder": "GVISOR_APP_STRIPE_BUILDER_YEARLY_PRICE_ID",
+    "advanced": "GVISOR_APP_STRIPE_ADVANCED_YEARLY_PRICE_ID",
+}
+YEARLY_MONTHS_CHARGED = 10
 CREDIT_PRICE_ENV = {
     5: "GVISOR_APP_STRIPE_CREDIT_5_PRICE_ID",
     10: "GVISOR_APP_STRIPE_CREDIT_10_PRICE_ID",
@@ -120,7 +134,61 @@ class BillingStore:
             current = self.table.get_item(
                 Key={"identity_hash": identity_hash}, ConsistentRead=True
             ).get("Item", current)
-        return current
+        return self._refill_annual_credit(current)
+
+    def _annual_refill_due(self, item: dict[str, Any]) -> bool:
+        return (
+            item.get("billing_interval") == "year"
+            and str(item.get("billing_plan", "free")) in PLANS
+            and str(item.get("billing_plan", "free")) != "free"
+            and str(item.get("billing_subscription_status", "none")) in ACTIVE_SUBSCRIPTION_STATUSES
+            and int(item.get("billing_paid_through", 0)) > int(time.time())
+            and item.get("billing_credit_period") != _month()
+        )
+
+    def _refill_annual_credit(self, item: dict[str, Any]) -> dict[str, Any]:
+        """Grant an annual subscriber's included credit once per calendar month.
+
+        Annual plans are invoiced once a year, so the invoice webhook alone
+        would grant a single month of credit. The refill only happens while
+        the paid period lasts and the subscription is active, and the
+        condition on billing_credit_period makes concurrent refills a no-op.
+        """
+
+        if not self._annual_refill_due(item):
+            return item
+        from botocore.exceptions import ClientError
+
+        credit = plan(str(item["billing_plan"])).included_credit_cents * MICRO_USD_PER_CENT
+        period = _month()
+        try:
+            self.table.update_item(
+                Key={"identity_hash": item["identity_hash"]},
+                UpdateExpression=(
+                    "SET billing_included_microusd=:credit, billing_plan_credit_allocation_microusd=:credit, "
+                    "billing_period_consumed_microusd=:zero, billing_credit_period=:period, "
+                    "billing_version=if_not_exists(billing_version,:zero)+:one"
+                ),
+                ConditionExpression=(
+                    "billing_interval=:year AND billing_plan=:plan AND billing_paid_through>:now "
+                    "AND (attribute_not_exists(billing_credit_period) OR billing_credit_period<>:period)"
+                ),
+                ExpressionAttributeValues={
+                    ":credit": credit,
+                    ":zero": 0,
+                    ":one": 1,
+                    ":period": period,
+                    ":year": "year",
+                    ":plan": str(item["billing_plan"]),
+                    ":now": int(time.time()),
+                },
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+        return self.table.get_item(Key={"identity_hash": item["identity_hash"]}, ConsistentRead=True).get(
+            "Item", item
+        )
 
     def public_account(self, tenant: dict[str, str]) -> dict[str, Any]:
         item = self.ensure_account(tenant)
@@ -150,6 +218,7 @@ class BillingStore:
             "included_credit_remaining_usd": round(included / 1_000_000, 6),
             "purchased_credit_remaining_usd": round(purchased / 1_000_000, 6),
             "credit_period": item.get("billing_credit_period"),
+            "billing_interval": str(item.get("billing_interval", "month")),
             "can_manage_subscription": bool(item.get("stripe_customer_id")),
             "has_active_subscription": str(
                 item.get("billing_subscription_status", "none")
@@ -225,6 +294,9 @@ class BillingStore:
                 except ClientError as exc:
                     if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
                         raise
+                continue
+            if self._annual_refill_due(item):
+                self._refill_annual_credit(item)
                 continue
             version = int(item.get("billing_version", 0))
             metered = dict(item.get("billing_metered_through", {}))
@@ -352,8 +424,12 @@ class BillingStore:
         *,
         credit_action: CreditAction = "none",
         period: str | None = None,
+        interval: BillingInterval | None = None,
+        paid_through: int | None = None,
     ) -> bool:
         selected = plan(requested_plan)
+        if interval is not None and interval not in {"month", "year"}:
+            raise ValueError("unknown billing interval")
         if selected.name == "free":
             raise ValueError("free does not have a Stripe subscription")
         effective = selected.name if status in ACTIVE_SUBSCRIPTION_STATUSES else "free"
@@ -370,6 +446,8 @@ class BillingStore:
                 selected,
                 status,
                 period or _month(),
+                interval,
+                paid_through,
             )
 
         included = selected.included_credit_cents * MICRO_USD_PER_CENT
@@ -386,6 +464,7 @@ class BillingStore:
             ":zero": 0,
             ":one": 1,
         }
+        expression, values = _with_billing_term(expression, values, interval, paid_through)
         if credit_action == "reset":
             expression += (
                 ", billing_included_microusd=:credit, billing_credit_period=:period, "
@@ -411,6 +490,8 @@ class BillingStore:
         selected: Plan,
         status: str,
         period: str,
+        interval: BillingInterval | None = None,
+        paid_through: int | None = None,
     ) -> bool:
         """Top up only a paid plan's allowance difference for the current period.
 
@@ -460,18 +541,24 @@ class BillingStore:
             }
             if stored_allocation is not None:
                 values[":previous_allocation"] = previous
+            expression, values = _with_billing_term(
+                (
+                    "SET stripe_customer_id=:customer, stripe_subscription_id=:subscription, "
+                    "billing_plan=:plan, billing_subscription_status=:status, "
+                    "billing_included_microusd=if_not_exists(billing_included_microusd,:zero)+:delta, "
+                    "billing_plan_credit_allocation_microusd=:allocation, "
+                    "billing_credit_period=:period, "
+                    "billing_version=if_not_exists(billing_version,:zero)+:one"
+                ),
+                values,
+                interval,
+                paid_through,
+            )
             try:
                 return self._event_transaction(
                     identity_hash,
                     event_id,
-                    (
-                        "SET stripe_customer_id=:customer, stripe_subscription_id=:subscription, "
-                        "billing_plan=:plan, billing_subscription_status=:status, "
-                        "billing_included_microusd=if_not_exists(billing_included_microusd,:zero)+:delta, "
-                        "billing_plan_credit_allocation_microusd=:allocation, "
-                        "billing_credit_period=:period, "
-                        "billing_version=if_not_exists(billing_version,:zero)+:one"
-                    ),
+                    expression,
                     values,
                     names={"#allocation": "billing_plan_credit_allocation_microusd"},
                     condition_expression=(
@@ -487,6 +574,21 @@ class BillingStore:
                 if marker:
                     return False
         raise RuntimeError("subscription credit allocation changed too frequently; retry webhook")
+
+
+def _with_billing_term(
+    expression: str,
+    values: dict[str, Any],
+    interval: BillingInterval | None,
+    paid_through: int | None,
+) -> tuple[str, dict[str, Any]]:
+    if interval is not None:
+        expression += ", billing_interval=:interval"
+        values = {**values, ":interval": interval}
+    if paid_through is not None:
+        expression += ", billing_paid_through=:paid_through"
+        values = {**values, ":paid_through": int(paid_through)}
+    return expression, values
 
 
 def max_sandbox_cpu(plan: Plan) -> int:
@@ -527,25 +629,114 @@ def stripe_client_module():
     return stripe
 
 
-def subscription_price_id(selected: PlanName) -> str:
+def billing_interval(value: object) -> BillingInterval:
+    if value not in {"month", "year"}:
+        raise ValueError("billing_interval must be month or year")
+    return value  # type: ignore[return-value]
+
+
+def subscription_price_id(selected: PlanName, interval: BillingInterval = "month") -> str:
     if selected == "free":
         raise ValueError("free does not require checkout")
-    return os.environ[SUBSCRIPTION_PRICE_ENV[selected]]
+    table = SUBSCRIPTION_YEARLY_PRICE_ENV if billing_interval(interval) == "year" else SUBSCRIPTION_PRICE_ENV
+    price_id = os.getenv(table[selected], "").strip()
+    if not price_id:
+        raise ValueError(f"{interval}ly billing is not available for this plan yet")
+    return price_id
 
 
-def subscription_plan(subscription: Any) -> PlanName:
+def _subscription_price(subscription: Any) -> tuple[PlanName, BillingInterval]:
     items = list((subscription.get("items") or {}).get("data") or [])
     if len(items) != 1:
         raise ValueError("sandbox subscription must contain exactly one plan price")
     price_id = str(items[0]["price"]["id"])
+    # Only prices ATL configured are recognised; anything else is refused
+    # rather than guessed, so a stray price can never unlock a plan.
     matches = [
-        selected
-        for selected, env_name in SUBSCRIPTION_PRICE_ENV.items()
+        (selected, interval)
+        for interval, table in (("month", SUBSCRIPTION_PRICE_ENV), ("year", SUBSCRIPTION_YEARLY_PRICE_ENV))
+        for selected, env_name in table.items()
         if selected != "free" and os.getenv(env_name) == price_id
     ]
     if len(matches) != 1:
         raise ValueError("sandbox subscription contains an unrecognized plan price")
-    return matches[0]
+    return matches[0]  # type: ignore[return-value]
+
+
+def subscription_plan(subscription: Any) -> PlanName:
+    return _subscription_price(subscription)[0]
+
+
+def subscription_interval(subscription: Any) -> BillingInterval:
+    return _subscription_price(subscription)[1]
+
+
+def subscription_paid_through(subscription: Any) -> int | None:
+    """End of the subscription's current paid period, as a Unix timestamp."""
+
+    items = list((subscription.get("items") or {}).get("data") or [])
+    for source in (items[0] if items else {}, subscription):
+        value = source.get("current_period_end") if hasattr(source, "get") else None
+        if value:
+            return int(value)
+    return None
+
+
+# Launch offer: a new customer's first subscription, started before the
+# deadline, gets 25% off the monthly price for six months, or pays 72% of the
+# annual price for the first year (the same as 40% off twelve monthly
+# payments). The coupons are attached by the server; they have no promotion
+# codes, so they cannot be typed in, shared, or combined with another code.
+LAUNCH_MONTHLY_PERCENT_OFF = 25
+LAUNCH_MONTHLY_MONTHS = 6
+LAUNCH_YEARLY_PERCENT_OFF = 28
+
+
+def launch_offer_ends_at() -> int:
+    try:
+        return int(os.getenv("GVISOR_APP_LAUNCH_OFFER_ENDS_AT", "0") or 0)
+    except ValueError:
+        return 0
+
+
+def launch_offer_active(now: int | None = None) -> bool:
+    return (
+        int(now if now is not None else time.time()) < launch_offer_ends_at()
+        and bool(os.getenv("GVISOR_APP_LAUNCH_OFFER_MONTHLY_COUPON_ID", "").strip())
+        and bool(os.getenv("GVISOR_APP_LAUNCH_OFFER_YEARLY_COUPON_ID", "").strip())
+    )
+
+
+def launch_offer_coupon(interval: BillingInterval, now: int | None = None) -> str | None:
+    """The Stripe coupon for this billing interval while the offer runs, else None."""
+
+    if not launch_offer_active(now):
+        return None
+    env_name = (
+        "GVISOR_APP_LAUNCH_OFFER_YEARLY_COUPON_ID"
+        if billing_interval(interval) == "year"
+        else "GVISOR_APP_LAUNCH_OFFER_MONTHLY_COUPON_ID"
+    )
+    return os.environ[env_name].strip()
+
+
+def launch_offer_public(now: int | None = None) -> dict[str, Any] | None:
+    if not launch_offer_active(now):
+        return None
+    prices = {}
+    for name in ("personal", "builder", "advanced"):
+        selected = PLANS[name]  # type: ignore[index]
+        monthly = selected.monthly_price_cents * (100 - LAUNCH_MONTHLY_PERCENT_OFF) // 100
+        yearly = selected.yearly_price_cents * (100 - LAUNCH_YEARLY_PERCENT_OFF) // 100
+        prices[name] = {"monthly_usd": monthly / 100, "first_year_usd": yearly / 100}
+    return {
+        "ends_at": launch_offer_ends_at(),
+        "monthly_percent_off": LAUNCH_MONTHLY_PERCENT_OFF,
+        "monthly_discount_months": LAUNCH_MONTHLY_MONTHS,
+        "yearly_saving_vs_monthly_percent": 40,
+        "new_customers_only": True,
+        "prices": prices,
+    }
 
 
 def credit_cents(amount_usd: object) -> int:
@@ -671,6 +862,8 @@ def process_stripe_event(store: BillingStore, event: Any) -> bool:
             str(subscription["status"]),
             credit_action=credit_action,
             period=period,
+            interval=subscription_interval(subscription),
+            paid_through=subscription_paid_through(subscription),
         )
 
     if event_type in {

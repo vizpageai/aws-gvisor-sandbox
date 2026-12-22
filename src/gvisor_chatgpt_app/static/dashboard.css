@@ -735,3 +735,15 @@ td strong { color: var(--ink); font-weight: 600; }
 .credit-hint { margin: 0; color: var(--muted); font-size: 13px; }
 .credit-hint.error { color: var(--danger); }
 @media (max-width: 860px) { .credit-custom { grid-column: 1; } }
+
+.interval-toggle{display:flex;flex-wrap:wrap;gap:8px;align-items:center;border:0;padding:0;margin:16px 0 8px}
+.interval-toggle legend{font-weight:600;margin-right:8px;float:left}
+.interval-toggle label{display:inline-flex;gap:6px;align-items:center;padding:6px 12px;border:1px solid var(--line, #d8d8d8);border-radius:999px;cursor:pointer}
+.interval-toggle label:has(input:checked){border-color:currentColor;font-weight:600}
+.interval-toggle label span{font-size:.82em;opacity:.75;font-weight:400}
+.price-offer{margin:6px 0 10px;font-size:.92em}
+.price-annual { margin: 8px 0 0; color: var(--muted); font-size: 13.5px; }
+.price-top .price-offer { margin: 8px 0 0; padding: 6px 10px; border-radius: 8px; background: var(--accent-soft); color: var(--accent-ink); font-size: 13px; line-height: 1.4; }
+.offer-band { margin: 0 0 22px; padding: 16px 22px; border: 1px solid var(--accent); border-radius: 14px; background: var(--accent-soft); }
+.offer-band p { margin: 4px 0 0; font-size: 15px; }
+.offer-band .eyebrow { color: var(--accent-ink); }

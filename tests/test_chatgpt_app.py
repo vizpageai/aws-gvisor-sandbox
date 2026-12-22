@@ -986,7 +986,7 @@ class ChatGptAppTests(unittest.TestCase):
         self.assertIn('id="add-credits-stat"', dashboard)
         self.assertIn('id="credits"', dashboard)
         for amount in (5, 10, 25):
-            self.assertIn(f'class="credit-pack buy-credit', dashboard)
+            self.assertIn('class="credit-pack buy-credit', dashboard)
             self.assertIn(f'data-amount="{amount}"', dashboard)
         # The credits card sits above the usage cards so it is seen first.
         self.assertLess(dashboard.index('id="credits"'), dashboard.index('class="billing-grid"'))
@@ -1253,6 +1253,93 @@ class ChatGptAppTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"], "promotion code is not valid for this plan")
         stripe.checkout.Session.create.assert_not_called()
+
+    def _launch_checkout(self, body, *, record_extra=None, now=1_799_000_000, extra_env=None):
+        record = {
+            "identity_hash": "identity",
+            "tenant_id": "a" * 24,
+            "namespace": "tenant-" + "a" * 24,
+            "stripe_customer_id": "cus_live",
+            **(record_extra or {}),
+        }
+        stripe = MagicMock()
+        stripe.checkout.Session.create.return_value = {"url": "https://checkout.stripe.com/live", "expires_at": 1}
+        env = {
+            "GVISOR_APP_RESOURCE_URL": "https://sandbox.example/mcp",
+            "GVISOR_APP_DEV_TOKEN": "secret",
+            "GVISOR_APP_DASHBOARD_SESSION_SECRET": "d" * 32,
+            "GVISOR_APP_BILLING_ENABLED": "true",
+            "GVISOR_APP_STRIPE_PERSONAL_PRICE_ID": "price_personal_month",
+            "GVISOR_APP_STRIPE_PERSONAL_YEARLY_PRICE_ID": "price_personal_year",
+            "GVISOR_APP_STRIPE_ADVANCED_PRICE_ID": "price_advanced_month",
+            "GVISOR_APP_STRIPE_ADVANCED_YEARLY_PRICE_ID": "price_advanced_year",
+            "GVISOR_APP_STRIPE_ADVANCED_PROMOTION_CODE": "ADVANCED-FREE",
+            "GVISOR_APP_STRIPE_ADVANCED_PROMOTION_CODE_ID": "promo_advanced",
+            "GVISOR_APP_LAUNCH_OFFER_ENDS_AT": "1799136000",
+            "GVISOR_APP_LAUNCH_OFFER_MONTHLY_COUPON_ID": "launch-monthly",
+            "GVISOR_APP_LAUNCH_OFFER_YEARLY_COUPON_ID": "launch-yearly",
+            "GVISOR_APP_BILLING_SUCCESS_URL": "https://sandbox.example/billing/success",
+            "GVISOR_APP_BILLING_CANCEL_URL": "https://sandbox.example/billing/cancel",
+            "STRIPE_SECRET_KEY": "rk_live_secret",
+            **(extra_env or {}),
+        }
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(server, "_tenant_record", return_value=record),
+            patch.object(server, "stripe_client_module", return_value=stripe),
+            patch("gvisor_chatgpt_app.billing.time.time", return_value=now),
+        ):
+            app = server.create_app()
+            sealed = server._dashboard_seal({"access_token": "secret"})
+            with TestClient(app.streamable_http_app(), base_url="https://sandbox.example") as client:
+                client.cookies.set(server._DASHBOARD_SESSION_COOKIE, sealed, path="/dashboard")
+                response = client.post(
+                    "/dashboard/api/billing/checkout", json=body, headers={"Origin": "https://sandbox.example"}
+                )
+        call = stripe.checkout.Session.create.call_args
+        return response, (call.kwargs if call else None)
+
+    def test_annual_checkout_applies_the_yearly_launch_coupon_only(self) -> None:
+        response, checkout = self._launch_checkout({"plan": "personal", "billing_interval": "year"})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["launch_offer_applied"])
+        self.assertEqual(checkout["line_items"], [{"price": "price_personal_year", "quantity": 1}])
+        self.assertEqual(checkout["discounts"], [{"coupon": "launch-yearly"}])
+        self.assertNotIn("allow_promotion_codes", checkout)
+        self.assertEqual(checkout["subscription_data"]["metadata"]["billing_interval"], "year")
+
+    def test_monthly_checkout_applies_the_monthly_launch_coupon(self) -> None:
+        _, checkout = self._launch_checkout({"plan": "personal"})
+        self.assertEqual(checkout["line_items"][0]["price"], "price_personal_month")
+        self.assertEqual(checkout["discounts"], [{"coupon": "launch-monthly"}])
+
+    def test_launch_offer_is_for_a_first_subscription_only(self) -> None:
+        _, checkout = self._launch_checkout(
+            {"plan": "personal"}, record_extra={"stripe_subscription_id": "sub_old", "billing_subscription_status": "canceled"}
+        )
+        self.assertNotIn("discounts", checkout)
+        self.assertNotIn("allow_promotion_codes", checkout)
+
+    def test_launch_offer_ends_at_the_deadline(self) -> None:
+        response, checkout = self._launch_checkout({"plan": "personal", "billing_interval": "year"}, now=1_799_136_000)
+        self.assertFalse(response.json()["launch_offer_applied"])
+        self.assertNotIn("discounts", checkout)
+        self.assertNotIn("allow_promotion_codes", checkout)
+
+    def test_promotion_code_replaces_the_launch_offer_and_never_stacks(self) -> None:
+        _, checkout = self._launch_checkout({"plan": "advanced", "promotion_code": "advanced-free"})
+        self.assertEqual(checkout["discounts"], [{"promotion_code": "promo_advanced"}])
+        response, checkout = self._launch_checkout(
+            {"plan": "advanced", "promotion_code": "advanced-free", "billing_interval": "year"}
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIsNone(checkout)
+
+    def test_checkout_rejects_unknown_billing_interval(self) -> None:
+        for interval in ("week", 12, None, "YEAR"):
+            response, checkout = self._launch_checkout({"plan": "personal", "billing_interval": interval})
+            self.assertEqual(response.status_code, 400, interval)
+            self.assertIsNone(checkout)
 
     def test_dashboard_sells_credit_packs_without_the_mcp_tool(self) -> None:
         record = {

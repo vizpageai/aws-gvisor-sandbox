@@ -450,3 +450,127 @@ class CustomCreditAmountTests(unittest.TestCase):
             for cents in (99, 100_001, True):
                 with self.assertRaises(ValueError):
                     store.grant_purchased_credit("identity", "evt_2", "cus_1", cents)
+
+
+class AnnualBillingTests(unittest.TestCase):
+    PRICES = {
+        "GVISOR_APP_STRIPE_PERSONAL_PRICE_ID": "price_personal_month",
+        "GVISOR_APP_STRIPE_PERSONAL_YEARLY_PRICE_ID": "price_personal_year",
+        "GVISOR_APP_STRIPE_ADVANCED_PRICE_ID": "price_advanced_month",
+        "GVISOR_APP_STRIPE_ADVANCED_YEARLY_PRICE_ID": "price_advanced_year",
+    }
+
+    def test_yearly_price_is_ten_months(self) -> None:
+        self.assertEqual(billing.PLANS["personal"].yearly_price_cents, 10_000)
+        self.assertEqual(billing.PLANS["advanced"].public()["yearly_price_usd"], 400)
+
+    def test_subscription_price_and_interval_come_only_from_configured_prices(self) -> None:
+        sub = {"items": {"data": [{"price": {"id": "price_advanced_year"}, "current_period_end": 1_900_000_000}]}}
+        with patch.dict(os.environ, self.PRICES, clear=True):
+            self.assertEqual(billing.subscription_plan(sub), "advanced")
+            self.assertEqual(billing.subscription_interval(sub), "year")
+            self.assertEqual(billing.subscription_paid_through(sub), 1_900_000_000)
+            self.assertEqual(billing.subscription_price_id("personal", "year"), "price_personal_year")
+            with self.assertRaises(ValueError):
+                billing.subscription_price_id("builder", "year")
+            with self.assertRaises(ValueError):
+                billing.subscription_price_id("personal", "week")  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                billing.subscription_plan({"items": {"data": [{"price": {"id": "price_other_app"}}]}})
+
+    def test_yearly_invoice_records_interval_and_paid_through(self) -> None:
+        store = MagicMock()
+        store.apply_subscription.return_value = True
+        stripe = MagicMock()
+        stripe.Subscription.retrieve.return_value = {
+            "id": "sub_year",
+            "customer": "cus_test",
+            "status": "active",
+            "metadata": {"service": "sandbox", "identity_hash": "identity"},
+            "items": {"data": [{"price": {"id": "price_personal_year"}, "current_period_end": 1_900_000_000}]},
+        }
+        event = {
+            "id": "evt_year",
+            "type": "invoice.paid",
+            "data": {"object": {
+                "billing_reason": "subscription_create",
+                "parent": {"subscription_details": {"subscription": "sub_year", "metadata": {"service": "sandbox"}}},
+            }},
+        }
+        with (
+            patch.dict(os.environ, self.PRICES, clear=True),
+            patch.object(billing, "stripe_client_module", return_value=stripe),
+        ):
+            self.assertTrue(billing.process_stripe_event(store, event))
+        call = store.apply_subscription.call_args
+        self.assertEqual(call.args[4], "personal")
+        self.assertEqual(call.kwargs["credit_action"], "reset")
+        self.assertEqual(call.kwargs["interval"], "year")
+        self.assertEqual(call.kwargs["paid_through"], 1_900_000_000)
+
+    def _annual(self, **changes):
+        item = {
+            "identity_hash": "identity",
+            "billing_plan": "builder",
+            "billing_interval": "year",
+            "billing_subscription_status": "active",
+            "billing_paid_through": 2_000_000_000,
+            "billing_credit_period": "2027-01",
+        }
+        item.update(changes)
+        return item
+
+    def test_annual_credit_refills_once_per_month_while_paid(self) -> None:
+        table = MagicMock()
+        item = self._annual()
+        table.get_item.return_value = {"Item": item}
+        with patch.object(billing, "_month", return_value="2027-02"), patch.object(billing.time, "time", return_value=1_800_000_000):
+            billing.BillingStore(table)._refill_annual_credit(item)
+        kwargs = table.update_item.call_args.kwargs
+        self.assertEqual(kwargs["ExpressionAttributeValues"][":credit"], 2000 * billing.MICRO_USD_PER_CENT)
+        self.assertEqual(kwargs["ExpressionAttributeValues"][":period"], "2027-02")
+        # The condition makes a second, concurrent refill in the same month a no-op.
+        self.assertIn("billing_credit_period<>:period", kwargs["ConditionExpression"])
+        self.assertIn("billing_paid_through>:now", kwargs["ConditionExpression"])
+
+    def test_annual_credit_does_not_refill_when_not_due(self) -> None:
+        cases = [
+            self._annual(billing_credit_period="2027-02"),  # already granted this month
+            self._annual(billing_paid_through=1_700_000_000),  # paid period over
+            self._annual(billing_subscription_status="canceled"),
+            self._annual(billing_interval="month"),  # monthly plans refill via invoices
+            self._annual(billing_plan="free"),
+        ]
+        for item in cases:
+            table = MagicMock()
+            with patch.object(billing, "_month", return_value="2027-02"), patch.object(billing.time, "time", return_value=1_800_000_000):
+                billing.BillingStore(table)._refill_annual_credit(item)
+            table.update_item.assert_not_called()
+
+
+class LaunchOfferTests(unittest.TestCase):
+    ENV = {
+        "GVISOR_APP_LAUNCH_OFFER_ENDS_AT": "1799136000",
+        "GVISOR_APP_LAUNCH_OFFER_MONTHLY_COUPON_ID": "launch-monthly",
+        "GVISOR_APP_LAUNCH_OFFER_YEARLY_COUPON_ID": "launch-yearly",
+    }
+
+    def test_coupon_per_interval_until_deadline(self) -> None:
+        with patch.dict(os.environ, self.ENV, clear=True):
+            self.assertEqual(billing.launch_offer_coupon("month", now=1_799_135_999), "launch-monthly")
+            self.assertEqual(billing.launch_offer_coupon("year", now=1_799_135_999), "launch-yearly")
+            self.assertIsNone(billing.launch_offer_coupon("month", now=1_799_136_000))
+            self.assertIsNone(billing.launch_offer_public(now=1_799_136_000))
+
+    def test_offer_is_off_unless_fully_configured(self) -> None:
+        with patch.dict(os.environ, {**self.ENV, "GVISOR_APP_LAUNCH_OFFER_YEARLY_COUPON_ID": ""}, clear=True):
+            self.assertIsNone(billing.launch_offer_coupon("month", now=0))
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(billing.launch_offer_coupon("year", now=0))
+
+    def test_offer_prices_match_the_campaign(self) -> None:
+        with patch.dict(os.environ, self.ENV, clear=True):
+            prices = billing.launch_offer_public(now=0)["prices"]
+        self.assertEqual(prices["personal"], {"monthly_usd": 7.5, "first_year_usd": 72})
+        self.assertEqual(prices["builder"], {"monthly_usd": 18.75, "first_year_usd": 180})
+        self.assertEqual(prices["advanced"], {"monthly_usd": 30, "first_year_usd": 288})
