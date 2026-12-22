@@ -151,6 +151,10 @@ module "eks" {
   # networking as a side effect of any apply that touches the cluster, including
   # targeted applies, which pull module.eks in as a dependency. Bump deliberately.
   cluster_addons = {
+    # Resource metrics for published app autoscaling.
+    metrics-server = {
+      addon_version = "v0.9.2-eksbuild.1"
+    }
     coredns = {
       addon_version = "v1.14.3-eksbuild.16"
     }
@@ -170,6 +174,14 @@ module "eks" {
   # EC2 worker ENIs. Permit DNS from the VPC without attaching the EKS cluster
   # security group to nodes, which breaks load-balancer SG discovery.
   node_security_group_additional_rules = {
+    ingress_cluster_metrics_server = {
+      description                   = "Control plane to metrics-server"
+      protocol                      = "tcp"
+      from_port                     = 10251
+      to_port                       = 10251
+      type                          = "ingress"
+      source_cluster_security_group = true
+    }
     ingress_cluster_dns_tcp = {
       description = "CoreDNS TCP from EKS Fargate pods"
       protocol    = "tcp"
@@ -259,4 +271,17 @@ resource "kubernetes_pod_v1" "smoke" {
   }
 
   depends_on = [kubernetes_runtime_class_v1.gvisor]
+}
+
+# The app router runs on Fargate with the EKS-managed cluster security group
+# and forwards visitors to published app ports on the nodes. Tenant
+# NetworkPolicies still admit only each app's own port.
+resource "aws_security_group_rule" "app_router_to_app_ports" {
+  description              = "Fargate app router to published app ports"
+  type                     = "ingress"
+  protocol                 = "tcp"
+  from_port                = 1024
+  to_port                  = 65535
+  security_group_id        = module.eks.node_security_group_id
+  source_security_group_id = module.eks.cluster_primary_security_group_id
 }
